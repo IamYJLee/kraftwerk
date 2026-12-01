@@ -276,6 +276,7 @@ Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
 struct Region {
   uint64_t addr, size;
   std::vector<uint8_t> initial;
+  bool emulatorOnly = false; // below mmap_min_addr: Unicorn's own memory
 };
 
 class Harness {
@@ -299,6 +300,18 @@ public:
       uint64_t hi = (seg.addr + seg.bytes.size() + kPage - 1) & ~(kPage - 1);
       if (!regions.empty() && lo < regions.back().addr + regions.back().size)
         lo = regions.back().addr + regions.back().size;
+      // Shared objects are linked at 0, so their first pages (.rodata
+      // included) can lie below the lowest address this process may map
+      // (vm.mmap_min_addr). Unicorn gets its own copy of those; the lifted
+      // code mostly reads them through folded constants, and a load it
+      // does make there faults (reported as a lifted fault).
+      if (lo < hi && lo < minHostAddr()) {
+        uint64_t top = std::min(hi, minHostAddr());
+        if (uc_mem_map(uc, lo, top - lo, UC_PROT_ALL) != UC_ERR_OK)
+          return fail("cannot map 0x" + utohexstr(lo) + " in unicorn");
+        regions.push_back({lo, top - lo, std::vector<uint8_t>(top - lo), true});
+        lo = top;
+      }
       if (lo < hi) {
         if (!mapBoth(lo, hi - lo))
           return false;
@@ -642,6 +655,20 @@ private:
     return Mismatch;
   }
 
+  static uint64_t minHostAddr() {
+    static uint64_t v = [] {
+      uint64_t m = 0x10000;
+      if (FILE *f = fopen("/proc/sys/vm/mmap_min_addr", "r")) {
+        unsigned long long x;
+        if (fscanf(f, "%llu", &x) == 1)
+          m = (x + kPage - 1) & ~(kPage - 1);
+        fclose(f);
+      }
+      return m;
+    }();
+    return v;
+  }
+
   bool mapBoth(uint64_t addr, uint64_t size) {
     void *p = mmap(reinterpret_cast<void *>(addr), size,
                    PROT_READ | PROT_WRITE,
@@ -670,7 +697,10 @@ private:
 
   void resetMemory(const std::vector<uint8_t> &scratchInit) {
     for (const Region &r : regions) {
-      std::memcpy(reinterpret_cast<void *>(r.addr), r.initial.data(), r.size);
+      if (r.emulatorOnly)
+        uc_mem_write(uc, r.addr, r.initial.data(), r.size);
+      else
+        std::memcpy(reinterpret_cast<void *>(r.addr), r.initial.data(), r.size);
       uc_ctl_remove_cache(uc, r.addr, r.addr + r.size);
     }
     std::memset(reinterpret_cast<void *>(stack), 0, kStackSize);

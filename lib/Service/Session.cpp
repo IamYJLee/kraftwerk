@@ -176,7 +176,19 @@ void Session::setName(uint64_t addr, const std::string &name) {
 }
 
 void Session::setDataType(uint64_t addr, unsigned size) {
-  if (size != 0 && size != 1 && size != 2 && size != 4 && size != 8)
+  if (size == kStringType) {
+    // UTF-16 when it starts like one ("a\0b\0").
+    auto img = image();
+    for (const auto &sg : img->segments())
+      if (addr >= sg.addr && addr + 4 <= sg.addr + sg.bytes.size()) {
+        const uint8_t *p = sg.bytes.data() + (addr - sg.addr);
+        if (p[0] >= 0x20 && p[0] < 0x7f && p[1] == 0 && p[2] >= 0x20 &&
+            p[2] < 0x7f && p[3] == 0)
+          size = kWideStringType;
+      }
+  }
+  if (size != 0 && size != 1 && size != 2 && size != 4 && size != 8 &&
+      size != kStringType && size != kWideStringType)
     return;
   {
     std::lock_guard<std::mutex> g(mu);
@@ -659,7 +671,52 @@ std::string quoteForListing(llvm::StringRef s) {
 }
 } // namespace
 
-std::vector<Insn> Session::listing(uint64_t addr, unsigned count) {
+std::vector<Insn> Session::listingBefore(uint64_t addr, unsigned count) {
+  auto img = image();
+  const auto &segs = img->segments();
+  // The segment the items end in: the one holding addr - 1.
+  const BinaryImage::Segment *seg = nullptr;
+  for (const auto &sg : segs)
+    if (addr > sg.addr && addr <= sg.addr + sg.bytes.size())
+      seg = &sg;
+  if (!seg) {
+    // addr starts a segment (or lies in a gap): the end of the segment
+    // before it.
+    for (const auto &sg : segs)
+      if (sg.addr + sg.bytes.size() <= addr &&
+          (!seg || sg.addr > seg->addr))
+        seg = &sg;
+    if (!seg)
+      return {};
+    addr = seg->addr + seg->bytes.size();
+  }
+  uint64_t span = std::max<uint64_t>(64, uint64_t(count) * (seg->executable ? 6 : 8));
+  for (unsigned grow = 0; grow < 4; ++grow, span *= 4) {
+    uint64_t base = addr - std::min<uint64_t>(span, addr - seg->addr);
+    // Variable-length code: some start lines up (x86 resynchronizes within
+    // a few instructions); 4-byte code and data need one try.
+    unsigned tries = base == seg->addr ? 1 : 16;
+    for (unsigned t = 0; t < tries && base + t < addr; ++t) {
+      auto items = listing(base + t, 1u << 20, addr);
+      if (items.empty())
+        continue;
+      const Insn &last = items.back();
+      if (last.addr + last.length != addr)
+        continue;
+      if (items.size() > count)
+        items.erase(items.begin(), items.end() - count);
+      if (items.size() >= count || base == seg->addr)
+        return items;
+      break; // too few items: look further back
+    }
+    if (base == seg->addr)
+      break;
+  }
+  return {};
+}
+
+std::vector<Insn> Session::listing(uint64_t addr, unsigned count,
+                                   uint64_t stop) {
   auto img = image();
   strings(); // build the string index before taking the lock below
   std::vector<Insn> out;
@@ -686,16 +743,59 @@ std::vector<Insn> Session::listing(uint64_t addr, unsigned count) {
       next = std::min(next, it->first);
     return next;
   };
+  // A user-defined item starts in (lo, hi): automatic items give way.
+  auto userItemIn = [&](uint64_t lo, uint64_t hi) {
+    std::lock_guard<std::mutex> g(mu);
+    auto it = userDataTypes.upper_bound(lo);
+    return it != userDataTypes.end() && it->first < hi;
+  };
   uint64_t a = addr;
-  while (out.size() < count) {
+  while (out.size() < count && a < stop) {
     if (!seg || a < seg->addr || a >= seg->addr + seg->bytes.size())
       seg = segFor(a);
-    if (!seg)
-      break;
-    uint64_t segEnd = seg->addr + seg->bytes.size();
+    if (!seg) {
+      // An unmapped gap: go on with the next segment.
+      const BinaryImage::Segment *next = nullptr;
+      for (const auto &sg : img->segments())
+        if (sg.addr > a && !sg.bytes.empty() && (!next || sg.addr < next->addr))
+          next = &sg;
+      if (!next || next->addr >= stop)
+        break;
+      a = next->addr;
+      seg = next;
+    }
+    uint64_t segEnd = std::min(seg->addr + seg->bytes.size(), stop);
     const uint8_t *p = seg->bytes.data() + (a - seg->addr);
     uint64_t avail = segEnd - a;
 
+    // A string the user defined (a), up to its terminator.
+    if (auto ty = dataTypeAt(a);
+        ty && !seg->executable && (*ty == kStringType || *ty == kWideStringType)) {
+      bool wide = *ty == kWideStringType;
+      unsigned unit = wide ? 2 : 1;
+      std::string text;
+      uint64_t len = 0;
+      bool term = false;
+      while (len + unit <= avail && len < 0x10000) {
+        uint32_t ch = p[len] | (wide ? uint32_t(p[len + 1]) << 8 : 0);
+        len += unit;
+        if (!ch) {
+          term = true;
+          break;
+        }
+        text += ch < 0x80 ? char(ch) : '?';
+      }
+      Insn d;
+      d.addr = a;
+      d.kind = Insn::Kind::Data;
+      d.length = unsigned(len);
+      d.mnemonic = wide ? "du" : "db";
+      d.text = d.mnemonic + " " + quoteForListing(text) + (term ? ", 0" : "");
+      d.bytes.assign(p, p + std::min<uint64_t>(len, 16));
+      out.push_back(std::move(d));
+      a += len;
+      continue;
+    }
     // A data item the user defined (d cycles db/dw/dd/dq, u undefines).
     if (auto size = dataTypeAt(a); size && !seg->executable && *size <= avail) {
       Insn d;
@@ -720,7 +820,9 @@ std::vector<Insn> Session::listing(uint64_t addr, unsigned count) {
     }
     // A detected string (in code only where referenced or asked for).
     if (auto str = stringAt(a);
-        str && (!seg->executable || a == addr || hasDataRef(a))) {
+        str && (!seg->executable || a == addr || hasDataRef(a)) &&
+        (str->wide ? 2 : 1) * str->text.size() <= avail &&
+        !userItemIn(a, a + (str->wide ? 2 : 1) * (str->text.size() + 1))) {
       Insn d;
       d.addr = a;
       d.kind = Insn::Kind::Data;
@@ -748,7 +850,7 @@ std::vector<Insn> Session::listing(uint64_t addr, unsigned count) {
     d.addr = a;
     d.kind = Insn::Kind::Data;
     // Pointer into the image.
-    if (a % 8 == 0 && avail >= 8) {
+    if (a % 8 == 0 && avail >= 8 && !userItemIn(a, a + 8)) {
       uint64_t v = 0;
       for (int j = 0; j < 8; ++j)
         v |= uint64_t(p[j]) << (8 * j);
@@ -765,7 +867,8 @@ std::vector<Insn> Session::listing(uint64_t addr, unsigned count) {
     }
     // Aligned 32-bit value: an RVA into the image (PE tables), or a small
     // integer (upper byte zero).
-    if (a % 4 == 0 && avail >= 4 && p[0] | p[1] | p[2] | p[3]) {
+    if (a % 4 == 0 && avail >= 4 && (p[0] | p[1] | p[2] | p[3]) &&
+        !userItemIn(a, a + 4)) {
       uint32_t v = uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 |
                    uint32_t(p[3]) << 24;
       uint64_t base = imageBase();

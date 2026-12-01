@@ -215,6 +215,17 @@ expressions with bit-index variables (x0[31], from its shift handling):
 `getZ3ExprFromString` now throws z3::exception (callers abstain) instead of
 report_fatal_error/exit (simba-core `ShuttingYard.cpp`, uncommitted there).
 
+After A7, on libCoreADI-style flattening: a table index spilled to the
+stack becomes constant only after stack promotion, so the read-only table
+load (FoldImageLoads) runs again after it in the resolver's simplification;
+before, a `br` to the next instruction (0xa3c04 in `vdfut768ig`) stayed
+unresolved and the lift ended there (~1500 instead of ~32600 instructions).
+What is left there are dispatchers whose state comes from calls or memory
+(`w19 = w6 + w21 + 0x5fa; blr x9; br table[w19]`): the next step is a
+path-sensitive state analysis (or emulation of the dispatcher), not a fold.
+The AArch64 difftest maps pages below vm.mmap_min_addr (shared objects
+linked at 0) in Unicorn only.
+
 Open after A7: Mach-O and PE ARM64, the Pseudo C printer for vector
 intrinsics, switch defaults of complete tables, half-precision vectors.
 

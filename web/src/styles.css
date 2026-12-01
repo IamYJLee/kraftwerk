@@ -138,6 +138,12 @@ input[type='checkbox'] { accent-color: var(--accent); }
 }
 .pane-header input[type='text'] { flex: 1; min-width: 80px; }
 .pane-body { flex: 1; min-height: 0; overflow: auto; position: relative; }
+/* Navigation band above the listing. */
+.navband { position: relative; height: 10px; flex: none; cursor: pointer; background: var(--bg3); border-bottom: 1px solid var(--border); }
+.navband-seg { position: absolute; top: 1px; bottom: 1px; background: var(--fg-dim); opacity: 0.45; border-right: 1px solid var(--bg3); }
+.navband-seg.exec { background: var(--mnemonic); opacity: 0.75; }
+.navband-window { position: absolute; top: 0; bottom: 0; background: var(--hl); border: 1px solid var(--accent); pointer-events: none; }
+.navband-cursor { position: absolute; top: -1px; bottom: -1px; width: 2px; margin-left: -1px; background: var(--accent); pointer-events: none; }
 .empty { padding: 20px; color: var(--fg-dim); text-align: center; }
 .mono { font-family: var(--font-mono); font-size: 12.5px; }
 

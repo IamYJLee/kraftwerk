@@ -652,6 +652,10 @@ void addSimplify(OpPassManager &pm, const BinaryImage &image,
   for (int round = 0; round < 2; ++round) {
     pm.addNestedPass<func::FuncOp>(createPromoteStackPass(stack));
     canon();
+    // Addresses that became constant through promotion (a table index
+    // spilled to the stack and reloaded) can be read from the image now.
+    pm.addNestedPass<func::FuncOp>(createFoldImageLoadsPass(image));
+    canon();
   }
 }
 

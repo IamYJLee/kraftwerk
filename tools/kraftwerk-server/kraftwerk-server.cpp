@@ -1824,7 +1824,8 @@ void addRoutes(httplib::Server &svr) {
     sendJson(res, std::move(out));
   });
 
-  // Define/undefine data items (keys d / u): {addr, size} with size 1, 2, 4, 8 (0 undefines).
+  // Define/undefine data items (keys d / a / u): {addr, size} with size 1, 2, 4, 8 (0
+  // undefines), or {addr, type: "string"}.
   svr.Post("/api/data-type", [](const httplib::Request &req, httplib::Response &res) {
     NEED_SESSION(s);
     auto body = parseBody(req, res);
@@ -1832,8 +1833,11 @@ void addRoutes(httplib::Server &svr) {
       return;
     auto addr = parseAddr(body->getString("addr").value_or(""));
     int64_t size = body->getInteger("size").value_or(-1);
-    if (!addr || (size != 0 && size != 1 && size != 2 && size != 4 && size != 8))
-      return sendError(res, "need addr and size 0, 1, 2, 4 or 8");
+    if (body->getString("type").value_or("") == "string")
+      size = Session::kStringType;
+    if (!addr || (size != 0 && size != 1 && size != 2 && size != 4 &&
+                  size != 8 && size != Session::kStringType))
+      return sendError(res, "need addr and size 0, 1, 2, 4, 8 or type string");
     s->setDataType(*addr, unsigned(size));
     sendJson(res, json::Object{{"ok", true}});
   });
@@ -2068,7 +2072,10 @@ void addRoutes(httplib::Server &svr) {
     auto img = s->image();
     auto comments = s->comments();
     json::Array arr;
-    for (const Insn &in : s->listing(*addr, count))
+    // before=1: the items that end at addr (scrolling up).
+    bool before = req.get_param_value("before") == "1";
+    for (const Insn &in : before ? s->listingBefore(*addr, count)
+                                 : s->listing(*addr, count))
       arr.push_back(insnJson(*s, in, comments));
     sendJson(res, std::move(arr));
   });

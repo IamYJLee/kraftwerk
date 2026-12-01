@@ -101,6 +101,8 @@ export const api = {
   open: (path: string) => req<SessionInfo>('POST', '/api/open', { path }),
   /** Define or undefine data: 1, 2, 4, 8 bytes (db/dw/dd/dq), 0 undefines. */
   setDataType: (addr: Hex, size: number) => req<{ ok: boolean }>('POST', '/api/data-type', { addr, size }),
+  /** Define a string (C string, or UTF-16 if it looks like one) at addr. */
+  makeString: (addr: Hex) => req<{ ok: boolean }>('POST', '/api/data-type', { addr, type: 'string' }),
   upload: async (file: File) => {
     const fd = new FormData();
     fd.append('file', file);
@@ -119,6 +121,10 @@ export const api = {
     req<{ addr: Hex; hex: string }>('GET', `/api/bytes?addr=${hex(addr)}&len=${len}`),
   disasm: (addr: bigint, count: number) =>
     req<Insn[]>('GET', `/api/disasm?addr=${hex(addr)}&count=${count}`),
+  /** Up to `count` items that end at `addr` (scrolling up; at a segment
+   *  start, the end of the previous segment). */
+  disasmBefore: (addr: bigint, count: number) =>
+    req<Insn[]>('GET', `/api/disasm?addr=${hex(addr)}&count=${count}&before=1`),
   imports: () => req<{ imports: ImportInfo[] }>('GET', '/api/imports').then((r) => r.imports),
   exports: () => req<{ exports: ExportInfo[] }>('GET', '/api/exports').then((r) => r.exports),
   cfg: (addr: Hex, resolution?: Resolution) =>

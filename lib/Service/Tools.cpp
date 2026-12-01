@@ -156,12 +156,14 @@ std::string defaultAbi(ToolContext &ctx, const json::Object &a) {
   return abi;
 }
 
-std::string disasmLines(ToolContext &ctx, uint64_t addr, unsigned count) {
+std::string disasmLines(ToolContext &ctx, uint64_t addr, unsigned count,
+                        bool before = false) {
   auto img = ctx.session.image();
   auto comments = ctx.session.comments();
   std::string out;
   llvm::raw_string_ostream os(out);
-  for (const Insn &in : ctx.session.listing(addr, count)) {
+  for (const Insn &in : before ? ctx.session.listingBefore(addr, count)
+                               : ctx.session.listing(addr, count)) {
     std::string label = ctx.session.nameAt(in.addr);
     if (!label.empty())
       os << label << ":\n";
@@ -600,12 +602,48 @@ std::vector<Tool> makeTools() {
                "sections (Intel syntax), data elsewhere (strings, pointers, "
                "bytes), with names and comments.",
                schema({{"addr", prop("string", kAddrDesc)},
-                       {"count", prop("integer", "default 40, at most 400")}},
+                       {"count", prop("integer", "default 40, at most 400")},
+                       {"before", prop("boolean", "the lines that end at addr "
+                                                  "(what comes before it)")}},
                       {"addr"}),
                [](ToolContext &ctx, const json::Object &a) {
                  uint64_t addr = argAddr(ctx, a, "addr");
                  unsigned count = unsigned(std::clamp<int64_t>(argInt(a, "count", 40), 1, 400));
-                 return disasmLines(ctx, addr, count);
+                 return disasmLines(ctx, addr, count, argBool(a, "before", false));
+               }});
+
+  t.push_back({"define_data",
+               "Define a data item in a data section (d / a / u): "
+               "\"db\", \"dw\", \"dd\", \"dq\", \"string\" (to its "
+               "terminator; UTF-16 when it looks like one) or \"undefine\" "
+               "(back to the automatic view). Shown in the user's listing.",
+               schema({{"addr", prop("string", kAddrDesc)},
+                       {"type", prop("string", "db, dw, dd, dq, string or undefine")}},
+                      {"addr", "type"}),
+               [](ToolContext &ctx, const json::Object &a) {
+                 uint64_t addr = argAddr(ctx, a, "addr");
+                 std::string ty = argStr(a, "type");
+                 unsigned code = ty == "db"       ? 1
+                                 : ty == "dw"     ? 2
+                                 : ty == "dd"     ? 4
+                                 : ty == "dq"     ? 8
+                                 : ty == "string" ? Session::kStringType
+                                 : ty == "undefine"
+                                     ? 0
+                                     : ~0u;
+                 if (code == ~0u)
+                   throw ToolError{"type is one of db, dw, dd, dq, string, undefine"};
+                 auto img = ctx.session.image();
+                 bool data = false;
+                 for (const auto &sg : img->segments())
+                   if (addr >= sg.addr && addr < sg.addr + sg.bytes.size())
+                     data = !sg.executable;
+                 if (!data)
+                   throw ToolError{hex(addr) + " is not in a data section"};
+                 ctx.session.setDataType(addr, code);
+                 if (ctx.emit)
+                   ctx.emit("annotate", json::Object{{"addr", hex(addr)}});
+                 return disasmLines(ctx, addr, 1);
                }});
 
   t.push_back({"read_bytes", "Hex dump of memory in the image.",

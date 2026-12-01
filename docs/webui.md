@@ -154,9 +154,13 @@ With "MBA" on, the LLVM views get two more steps after -O2 (`lib/Service/LLVMMBA
 - Per function the model gets the C view at -O2 (exact call arguments, callees under their current names), the signature, referenced strings and imports, and answers `{"name", "comment", "confidence"}` (JSON mode where the server supports it; the first `{...}` of the reply otherwise). Thunks (`jmp named`) become `j_named` without a request.
 - Names are sanitized and made unique, stored with the comment (`[AI, 0.70]`) in the project database, and the UI picks them up while the job runs. Options: only unnamed functions, comments, a limit, parallel requests (each function waits for its earlier-ordered callees, so callers still see the new names; needs `llama-server -np N`), a minimum confidence. A failed connection stops the job.
 
-## Data items (d / u)
+## Scrolling the whole binary
 
-In the listing, on a data item outside code: `d` cycles its size db -> dw -> dd -> dq -> db, `u` undefines it (back to the automatic view: strings, pointers, zero runs). Stored per address in the project database (table `data_types`, `Session::setDataType`), applied by `Session::listing` (a user item also ends zero runs and strings before it); `POST /api/data-type {addr, size}` (0 undefines).
+The listing scrolls through the whole image: it loads more below and above the window (`GET /api/disasm?before=1`: `Session::listingBefore`, the items that end exactly at an address, searching the start so variable-length code lines up; at a segment start, the end of the previous segment), continues across unmapped gaps between segments, and trims the far end beyond 12000 items while keeping the view still. The cursor is revealed when it moves, not when scrolling loads rows. The navigation band above the listing shows the segments side by side in proportion to their size (code and data in their own colors), the loaded window and the cursor; a click goes there.
+
+## Data items (d / a / u)
+
+In the listing, on a data item outside code: `d` cycles its size db -> dw -> dd -> dq -> db, `a` makes a string from there to its terminator (UTF-16 when the bytes look like it), `u` undefines it (back to the automatic view: strings, pointers, zero runs). Stored per address in the project database (table `data_types`, `Session::setDataType`), applied by `Session::listing`; automatic items (strings, pointers, zero runs) give way to a user item that starts inside them. `POST /api/data-type {addr, size}` (0 undefines) or `{addr, type: "string"}`; agents have the `define_data` tool, and `disassemble` takes `before`. `test/Service/listing.test`.
 
 ## Android native libraries and JNI
 

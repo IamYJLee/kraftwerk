@@ -99,9 +99,12 @@ public:
   std::optional<uint64_t> addressOf(const std::string &nameOrHex) const;
   void setName(uint64_t addr, const std::string &name);
   void setComment(uint64_t addr, const std::string &text);
-  /// A data item the user defined (d / u): 1, 2, 4 or 8 bytes shown
-  /// as db/dw/dd/dq at `addr` in non-executable sections; 0 removes it.
-  void setDataType(uint64_t addr, unsigned size);
+  /// A data item the user defined (d / a / u): 1, 2, 4 or 8 bytes
+  /// shown as db/dw/dd/dq at `addr` in non-executable sections, a string
+  /// (kStringType: C string, or UTF-16 when the bytes look like it); 0
+  /// removes it.
+  static constexpr unsigned kStringType = 0x101, kWideStringType = 0x102;
+  void setDataType(uint64_t addr, unsigned type);
   std::optional<unsigned> dataTypeAt(uint64_t addr) const;
   std::map<uint64_t, std::string> names() const;
   std::map<uint64_t, std::string> comments() const;
@@ -125,7 +128,14 @@ public:
   /// data elsewhere (strings as db/du, pointers as dq, runs of zeros
   /// folded, single bytes otherwise). Strings inside code sections are
   /// shown as data where they are referenced or where the listing starts.
-  std::vector<Insn> listing(uint64_t addr, unsigned count);
+  /// Up to `count` items from `addr` on; items do not cross `stop`. The
+  /// listing continues at the next segment across unmapped gaps.
+  std::vector<Insn> listing(uint64_t addr, unsigned count,
+                            uint64_t stop = ~0ull);
+  /// Up to `count` items that end exactly at `addr` (scrolling up): the
+  /// start is searched so that the items line up with `addr` (variable
+  /// length code); at a segment start, the end of the previous segment.
+  std::vector<Insn> listingBefore(uint64_t addr, unsigned count);
 
   ~Session();
 

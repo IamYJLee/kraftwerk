@@ -1,0 +1,43 @@
+# The linear listing as the Studio scrolls it: across the unmapped gap
+# between segments, backwards (items that end at an address), and with data
+# items the user defined (d / a / u, stored in the project database).
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=aarch64-linux-gnu -O2 -fPIC -shared -nostdlib -fuse-ld=lld %S/../Inputs/jni/native.c -o %t/lib.so
+# RUN: llvm-strip %t/lib.so
+
+# Forward from the end of the read-only data into .text (0x10000 apart).
+# RUN: kraftwerk-server %t/lib.so --tool=disassemble --tool-args='{"addr":"0x430","count":3}' | FileCheck %s --check-prefix=GAP
+# GAP: 0x430
+# GAP: 0x434 db 0x8 dup(0)
+# GAP-NEXT: Java_kw_jni_Native_checksum:
+# GAP-NEXT: 0x1043c sub w8, w2, w3
+
+# Backwards from the start of .text: the end of the segment before it.
+# RUN: kraftwerk-server %t/lib.so --tool=disassemble --tool-args='{"addr":"0x1043c","count":2,"before":true}' | FileCheck %s --check-prefix=BEFORE
+# BEFORE: 0x430
+# BEFORE-NEXT: 0x434 db 0x8 dup(0)
+# BEFORE-NOT: 0x1043c
+
+# The method table's strings: "greet" is found automatically.
+# RUN: kraftwerk-server %t/lib.so --tool=disassemble --tool-args='{"addr":"0x388","count":1}' | FileCheck %s --check-prefix=AUTO
+# AUTO: 0x388 db "greet", 0
+
+# A string defined inside it wins over the automatic one; dw splits the
+# next string; both persist into the next run.
+# RUN: kraftwerk-server %t/lib.so --tool=define_data --tool-args='{"addr":"0x389","type":"string"}' | FileCheck %s --check-prefix=DEF
+# DEF: 0x389 db "reet", 0
+# RUN: kraftwerk-server %t/lib.so --tool=define_data --tool-args='{"addr":"0x38e","type":"dw"}'
+# RUN: kraftwerk-server %t/lib.so --tool=disassemble --tool-args='{"addr":"0x388","count":4}' | FileCheck %s --check-prefix=USER
+# USER: 0x388 db 0x67
+# USER-NEXT: 0x389 db "reet", 0
+# USER-NEXT: 0x38e dw 0x4628
+# USER-NEXT: 0x390 dd 0x462944
+
+# Code is not data; undefine restores the automatic view.
+# RUN: kraftwerk-server %t/lib.so --tool=define_data --tool-args='{"addr":"0x1043c","type":"dd"}' 2>&1 | FileCheck %s --check-prefix=CODE
+# CODE: not in a data section
+# RUN: kraftwerk-server %t/lib.so --tool=define_data --tool-args='{"addr":"0x389","type":"undefine"}'
+# RUN: kraftwerk-server %t/lib.so --tool=define_data --tool-args='{"addr":"0x38e","type":"undefine"}'
+# RUN: kraftwerk-server %t/lib.so --tool=disassemble --tool-args='{"addr":"0x388","count":2}' | FileCheck %s --check-prefix=AUTO2
+# AUTO2: 0x388 db "greet", 0
+# AUTO2-NEXT: 0x38e db "(FD)F", 0

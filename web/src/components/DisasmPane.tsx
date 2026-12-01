@@ -2,8 +2,8 @@
 // loc_ labels for jump targets, clickable branch targets and references,
 // comments, and a marker for instructions present in the current lift.
 
-import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { api, big, hex, type Insn } from '../api';
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { api, big, hex, type Insn, type Segment } from '../api';
 import { followAddress, getState, knownName, navigate, segmentOf, setCursorLen, setState, useStore, displayName } from '../store';
 import { VirtualList, type VirtualListHandle } from './VirtualList';
 
@@ -161,12 +161,51 @@ export function DisasmPane() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [annotationsVersion]);
 
+  // Scrolling through the whole binary: more items load below
+  // and above the window (across segments); the far end is trimmed so the
+  // window stays bounded. Changes above the view keep it still: the first
+  // item in view is the anchor, restored after the rows change.
+  const MAX_ITEMS = 12000, TRIM = 3000;
+  const anchorRef = useRef<{ addr: string; offset: number } | null>(null);
+  const keepView = () => {
+    const a = list.current?.anchor();
+    if (!a) return;
+    for (let r = a.row; r < rows.length; ++r) {
+      const row = rows[r];
+      if (row.t === 'insn') { anchorRef.current = { addr: row.insn.addr, offset: (r - a.row) * -20 + a.offset }; return; }
+    }
+  };
   const loadMore = () => {
-    if (loading.current || !insns.length || insns.length > 50000) return;
+    if (loading.current || !insns.length) return;
     const lastI = insns[insns.length - 1];
     loading.current = true;
     api.disasm(big(lastI.addr) + BigInt(lastI.len), 500)
-      .then((r) => { if (r.length) setInsns((old) => [...old, ...r]); })
+      .then((r) => {
+        if (!r.length) return;
+        setInsns((old) => {
+          let next = [...old, ...r];
+          if (next.length > MAX_ITEMS) { keepView(); next = next.slice(TRIM); }
+          return next;
+        });
+      })
+      .finally(() => { loading.current = false; });
+  };
+  const loadPrev = () => {
+    if (loading.current || !insns.length) return;
+    loading.current = true;
+    api.disasmBefore(big(insns[0].addr), 500)
+      .then((r) => {
+        if (!r.length) return;
+        keepView();
+        setInsns((old) => {
+          // A defined item may have changed lengths since: drop overlap.
+          const first = big(old[0].addr);
+          const add = r.filter((x) => big(x.addr) + BigInt(x.len) <= first);
+          let next = [...add, ...old];
+          if (next.length > MAX_ITEMS) next = next.slice(0, next.length - TRIM);
+          return next;
+        });
+      })
       .finally(() => { loading.current = false; });
   };
 
@@ -198,11 +237,26 @@ export function DisasmPane() {
     return m;
   }, [rows]);
 
+  useLayoutEffect(() => {
+    const a = anchorRef.current;
+    if (!a) return;
+    anchorRef.current = null;
+    const r = rowOf.get(a.addr);
+    if (r !== undefined) list.current?.restore(r, a.offset);
+  }, [rowOf]);
+
   const cursorHex = cursor !== null ? hex(cursor) : '';
+  // Reveal the cursor once after it moves (when its row is there), not on
+  // every change of the rows: those come from scrolling, which must not
+  // jump back to the cursor.
+  const revealed = useRef('');
   useEffect(() => {
     const r = rowOf.get(cursorHex);
     if (r !== undefined) {
-      list.current?.reveal(r);
+      if (revealed.current !== cursorHex) {
+        list.current?.reveal(r);
+        revealed.current = cursorHex;
+      }
       const i = index.get(cursorHex);
       if (i !== undefined) setCursorLen(insns[i].len);
     }
@@ -230,6 +284,14 @@ export function DisasmPane() {
         .catch(() => {});
       e.preventDefault();
     }
+    else if (e.key === 'a' && insns[i].kind === 'data' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      // Define a string from here to its terminator (u undefines it).
+      api.makeString(insns[i].addr)
+        .then(() => api.disasm(big(insns[0].addr), insns.length))
+        .then(setInsns)
+        .catch(() => {});
+      e.preventDefault();
+    }
     else if (e.key === 'Enter') {
       const x = insns[i];
       const t = x.target ?? x.ref;
@@ -249,11 +311,14 @@ export function DisasmPane() {
         <span style={{ flex: 1 }} />
         <label style={{ color: 'var(--fg-dim)' }}><input type="checkbox" checked={showBytes} onChange={(e) => setShowBytes(e.target.checked)} /> bytes</label>
       </div>
+      <NavBand segments={session.segments} cursor={cursor}
+               window={insns.length ? [big(insns[0].addr), big(insns[insns.length - 1].addr)] : null} />
       <div className="pane-body mono">
         <VirtualList
           ref={list}
           count={rows.length}
           onNearEnd={loadMore}
+          onNearStart={loadPrev}
           onKeyDown={onKeyDown}
           render={(i, style) => {
             const r = rows[i];
@@ -304,4 +369,49 @@ export function DisasmPane() {
 export function openXrefs() {
   const c = getState().cursor;
   if (c !== null) setState({ xrefsFor: getState().func ? big(getState().func!.addr) : c });
+}
+
+/** Navigation band: the segments side by side (gaps left out) in
+ *  proportion to their size, code and data in their own colors, with the
+ *  loaded window and the cursor marked; a click goes there. */
+function NavBand({ segments, cursor, window: win }: {
+  segments: Segment[];
+  cursor: bigint | null; window: [bigint, bigint] | null;
+}) {
+  const segs = useMemo(() => {
+    let total = 0;
+    const out = segments.filter((x) => x.size > 0)
+      .map((x) => ({ lo: big(x.addr), size: x.size, name: x.name ?? '', exec: x.exec }))
+      .sort((a, b) => (a.lo < b.lo ? -1 : 1))
+      .map((x) => { const r = { ...x, start: total }; total += x.size; return r; });
+    return { list: out, total };
+  }, [segments]);
+  if (!segs.total) return null;
+  const pos = (a: bigint): number | null => {
+    for (const x of segs.list)
+      if (a >= x.lo && a < x.lo + BigInt(x.size)) return (x.start + Number(a - x.lo)) / segs.total;
+    return null;
+  };
+  const cur = cursor !== null ? pos(cursor) : null;
+  const w0 = win ? pos(win[0]) : null, w1 = win ? pos(win[1]) : null;
+  const onClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const f = Math.min(Math.max((e.clientX - r.left) / r.width, 0), 0.999999);
+    const off = f * segs.total;
+    const x = segs.list.find((s) => off >= s.start && off < s.start + s.size);
+    if (x) navigate(x.lo + BigInt(Math.floor(off - x.start)) & ~3n);
+  };
+  return (
+    <div className="navband" onClick={onClick} title="Click to go there (segments in proportion to their size)">
+      {segs.list.map((x) => (
+        <div key={x.lo.toString()} className={'navband-seg' + (x.exec ? ' exec' : '')}
+             style={{ left: `${(100 * x.start) / segs.total}%`, width: `${(100 * x.size) / segs.total}%` }}
+             title={`${x.name || 'segment'} ${hex(x.lo)} (${x.exec ? 'code' : 'data'})`} />
+      ))}
+      {w0 !== null && w1 !== null && (
+        <div className="navband-window" style={{ left: `${100 * w0}%`, width: `max(2px, ${100 * (w1 - w0)}%)` }} />
+      )}
+      {cur !== null && <div className="navband-cursor" style={{ left: `${100 * cur}%` }} />}
+    </div>
+  );
 }
