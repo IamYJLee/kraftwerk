@@ -17,7 +17,7 @@ export interface AgentConfig {
   endpoint: string; model: string; temperature: number; maxSteps: number;
   maxToolChars: number; hasApiKey: boolean;
 }
-export interface FunctionRow { addr: Hex; name: string; size: number; insns: number }
+export interface FunctionRow { addr: Hex; name: string; size: number; insns: number; demangled?: string }
 export interface Insn {
   addr: Hex; len: number; bytes: string; text: string; mnemonic: string;
   kind: 'other' | 'jump' | 'cjump' | 'call' | 'ret' | 'ijump' | 'icall' | 'invalid' | 'trap' | 'data';
@@ -50,6 +50,8 @@ export interface LiftOptions {
   abi: string; resolve: boolean; mba: boolean; optimize: boolean; optLevel: number;
   returns?: 'state' | 'rax';
   calleeArity?: boolean;
+  /** Lift again instead of using the result stored in the project database. */
+  fresh?: boolean;
 }
 export interface Summary { addr: Hex; intArgs: number; fpArgs: number; stackArgs: number; returnsRax: boolean; complete: boolean; source: string; proto: string; returnsFP?: number }
 export interface AnalysisStatus { running: boolean; phase?: string; total?: number; done?: number; incomplete?: number; failed?: number; seconds?: number }
@@ -101,6 +103,9 @@ export const api = {
   open: (path: string) => req<SessionInfo>('POST', '/api/open', { path }),
   /** Define or undefine data: 1, 2, 4, 8 bytes (db/dw/dd/dq), 0 undefines. */
   setDataType: (addr: Hex, size: number) => req<{ ok: boolean }>('POST', '/api/data-type', { addr, size }),
+  /** Define a function at addr (its end from walking its code). */
+  createFunction: (addr: Hex) =>
+    req<{ addr: Hex; end: Hex; size: number; instructions: number; name: string }>('POST', '/api/function/create', { addr }),
   /** Define a string (C string, or UTF-16 if it looks like one) at addr. */
   makeString: (addr: Hex) => req<{ ok: boolean }>('POST', '/api/data-type', { addr, type: 'string' }),
   upload: async (file: File) => {
@@ -114,8 +119,8 @@ export const api = {
   loader: (args: string, stopAt: string, anyway: boolean) =>
     req<any>('POST', '/api/loader', { args, stopAt, anyway }),
   functions: async () => {
-    const rows = await req<[Hex, string, number, number][]>('GET', '/api/functions');
-    return rows.map(([addr, name, size, insns]) => ({ addr, name, size, insns }));
+    const rows = await req<[Hex, string, number, number, string?][]>('GET', '/api/functions');
+    return rows.map(([addr, name, size, insns, demangled]) => ({ addr, name, size, insns, demangled }));
   },
   bytes: (addr: bigint, len: number) =>
     req<{ addr: Hex; hex: string }>('GET', `/api/bytes?addr=${hex(addr)}&len=${len}`),

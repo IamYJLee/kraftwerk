@@ -37,9 +37,13 @@ enum class Convention {
   /// stack, results in eax/edx, ebx/esi/edi/ebp preserved, the caller pops
   /// the arguments.
   Cdecl,
+  /// Arm AAPCS (32-bit, soft-float as Android armeabi-v7a): arguments in
+  /// r0-r3 (floats too), results in r0/r1, r4-r11 and d8-d15 preserved,
+  /// the return address in lr.
+  AAPCS,
 };
 
-/// "none", "sysv", "win64", "aapcs64", "cdecl".
+/// "none", "sysv", "win64", "aapcs64", "cdecl", "aapcs".
 std::optional<Convention> parseConvention(llvm::StringRef s);
 llvm::StringRef conventionName(Convention c);
 

@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <map>
+#include <set>
 #include <optional>
 #include <string>
 #include <vector>
@@ -23,7 +24,7 @@ namespace kraftwerk {
 /// ELF, PE/COFF and Mach-O through llvm::object.
 class BinaryImage {
 public:
-  enum class Arch { X86_64, AArch64, Unknown, X86_32 };
+  enum class Arch { X86_64, AArch64, Unknown, X86_32, ARM };
 
   struct Segment {
     uint64_t addr = 0;
@@ -41,6 +42,13 @@ public:
   Arch arch() const { return archKind; }
   /// PE/COFF (else ELF or Mach-O).
   bool isPE() const { return peFormat; }
+  /// ARM: code at `addr` is Thumb (T32); else A32. From the function
+  /// symbols (bit 0 / mapping symbols $t) and code pointers seen.
+  bool isThumb(uint64_t addr) const;
+  void markThumb(uint64_t addr) { thumbStarts.insert(addr); }
+  /// ARM mapping symbols in address order: 't' (Thumb), 'a' (ARM), 'd'
+  /// (data) from each address on.
+  const std::map<uint64_t, char> &armMapping() const { return mapping; }
   const std::vector<Segment> &segments() const { return segs; }
 
   /// Bytes from `addr` to the end of its segment, or empty if unmapped.
@@ -116,6 +124,8 @@ public:
 private:
   Arch archKind = Arch::Unknown;
   bool peFormat = false;
+  std::set<uint64_t> thumbStarts;
+  std::map<uint64_t, char> mapping;
   /// Writable sections the dynamic linker fills once and protects (RELRO:
   /// .got, .data.rel.ro); read-only for folding.
   std::vector<std::pair<uint64_t, uint64_t>> relro;

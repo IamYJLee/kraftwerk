@@ -18,6 +18,7 @@
 #include "llvm/Support/Error.h"
 
 #include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -110,6 +111,31 @@ public:
   /// removes it.
   static constexpr unsigned kStringType = 0x101, kWideStringType = 0x102;
   void setDataType(uint64_t addr, unsigned type);
+  /// A function the user defines at `addr` (p): kept in the project
+  /// database; its extent comes from walking its code (the end analysis).
+  /// Nullopt if `addr` is not code.
+  std::optional<FunctionInfo> createFunction(uint64_t addr);
+
+  /// Lift results kept in the project database (table lifts), keyed by the
+  /// address and the lift's options. `deps` are the addresses whose names
+  /// the result contains: renaming one rewrites the stored text (whole
+  /// identifiers), or drops the entry when the old name is not found.
+  std::optional<std::string> cachedLift(const std::string &key) const;
+  void storeLift(const std::string &key, uint64_t addr,
+                 const std::set<uint64_t> &deps, const std::string &json);
+  void clearLifts();
+  /// 0: the image as loaded, 1: after the loader emulation (kept apart in
+  /// summaries and stored lifts).
+  int stateOfImage() const {
+    std::lock_guard<std::mutex> g(mu);
+    return imageState;
+  }
+
+private:
+  void renameInLifts(uint64_t addr, const std::string &from,
+                     const std::string &to);
+
+public:
   std::optional<unsigned> dataTypeAt(uint64_t addr) const;
   std::map<uint64_t, std::string> names() const;
   std::map<uint64_t, std::string> comments() const;
@@ -162,6 +188,7 @@ private:
   mutable std::mutex mu;
   std::map<uint64_t, std::string> userNames, userComments;
   std::map<uint64_t, unsigned> userDataTypes;
+  std::set<uint64_t> userFunctions;
   std::map<std::string, std::string> extras;
   /// Summaries by (convention, image state: 0 as loaded, 1 after the loader
   /// emulation) -> address.

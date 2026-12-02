@@ -220,7 +220,11 @@ struct Job {
   uint64_t addr = 0;
   std::chrono::steady_clock::time_point started;
   LiftResult result;
+  /// The finished response, from the project database (a stored lift).
+  std::string stored;
 };
+
+json::Object liftResultJson(const Job &job);
 
 struct AgentConfig {
   std::string endpoint;
@@ -1824,6 +1828,25 @@ void addRoutes(httplib::Server &svr) {
     sendJson(res, std::move(out));
   });
 
+  // Define a function at addr (key p); its end from walking its code.
+  svr.Post("/api/function/create", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    auto addr = parseAddr(body->getString("addr").value_or(""));
+    if (!addr)
+      return sendError(res, "bad addr");
+    auto f = s->createFunction(*addr);
+    if (!f)
+      return sendError(res, "not code");
+    sendJson(res, json::Object{{"addr", hex(f->addr)},
+                               {"end", hex(f->addr + f->size)},
+                               {"size", f->size},
+                               {"instructions", f->instructions},
+                               {"name", f->name}});
+  });
+
   // Define/undefine data items (keys d / a / u): {addr, size} with size 1, 2, 4, 8 (0
   // undefines), or {addr, type: "string"}.
   svr.Post("/api/data-type", [](const httplib::Request &req, httplib::Response &res) {
@@ -2041,9 +2064,15 @@ void addRoutes(httplib::Server &svr) {
   svr.Get("/api/functions", [](const httplib::Request &, httplib::Response &res) {
     NEED_SESSION(s);
     json::Array arr;
-    for (const FunctionInfo &f : s->functions())
-      arr.push_back(json::Array{hex(f.addr), f.name, int64_t(f.size),
-                                int64_t(f.instructions)});
+    for (const FunctionInfo &f : s->functions()) {
+      // The demangled name (C++ Itanium/MSVC), when it differs.
+      std::string dm = llvm::demangle(f.name);
+      json::Array row{hex(f.addr), f.name, int64_t(f.size),
+                      int64_t(f.instructions)};
+      if (dm != f.name)
+        row.push_back(dm);
+      arr.push_back(std::move(row));
+    }
     sendJson(res, std::move(arr));
   });
 
@@ -2268,7 +2297,34 @@ void addRoutes(httplib::Server &svr) {
     lr.returnRax = body->getString("returns").value_or("state") == "rax";
     lr.llvmOptLevel = unsigned(body->getInteger("optLevel").value_or(2));
     lr.cancel = &job->cancel;
-    lr.nameOf = [s](uint64_t t) { return s->nameAt(t); };
+    // The names the result contains (kept with the stored lift, so renames
+    // update it).
+    auto deps = std::make_shared<std::pair<std::mutex, std::set<uint64_t>>>();
+    deps->second.insert(*addr);
+    lr.nameOf = [s, deps](uint64_t t) {
+      {
+        std::lock_guard<std::mutex> g(deps->first);
+        deps->second.insert(t);
+      }
+      return s->nameAt(t);
+    };
+    bool calleeArityOpt = body->getBoolean("calleeArity").value_or(true);
+    unsigned calleeDepthOpt =
+        unsigned(body->getInteger("calleeDepth").value_or(2));
+    // Stored lifts: the address and every option that changes the result.
+    std::string key = formatv("api:{0}:{1}:{2}:{3}:{4}:{5}:{6}:{7}:{8}:{9}:{10}:"
+                              "{11}",
+                              s->stateOfImage(), *addr, lr.abi, lr.optimize,
+                              lr.resolve, lr.resolveIterations, lr.mba,
+                              lr.vectorize, lr.returnRax, lr.llvmOptLevel,
+                              calleeArityOpt, calleeDepthOpt)
+                          .str();
+    bool fresh = body->getBoolean("fresh").value_or(false);
+    if (!fresh)
+      if (auto stored = s->cachedLift(key)) {
+        job->stored = std::move(*stored);
+        job->done = true;
+      }
     std::string id;
     {
       std::lock_guard<std::mutex> g(state.mu);
@@ -2287,8 +2343,11 @@ void addRoutes(httplib::Server &svr) {
     bool calleeArity = body->getBoolean("calleeArity").value_or(true);
     unsigned calleeDepth =
         unsigned(body->getInteger("calleeDepth").value_or(2));
+    if (job->done)
+      return sendJson(res, json::Object{{"job", id}, {"cached", true}});
     auto img = s->image();
-    std::thread([job, img, lr, s, calleeArity, calleeDepth]() mutable {
+    std::thread([job, img, lr, s, calleeArity, calleeDepth, key,
+                 deps]() mutable {
       auto conv = common::parseConvention(lr.abi);
       if (lr.returnRax && calleeArity && conv &&
           *conv != x86::Convention::None) {
@@ -2312,6 +2371,14 @@ void addRoutes(httplib::Server &svr) {
         lr.callees = [s, c](uint64_t t) { return s->summary(c, t); };
       }
       job->result = runLift(*img, lr);
+      if (job->result.ok && !job->cancel) {
+        json::Object o = liftResultJson(*job);
+        std::string text;
+        llvm::raw_string_ostream os(text);
+        os << json::Value(std::move(o));
+        std::lock_guard<std::mutex> g(deps->first);
+        s->storeLift(key, job->addr, deps->second, text);
+      }
       job->done = true;
     }).detach();
     sendJson(res, json::Object{{"job", id}});
@@ -2343,45 +2410,16 @@ void addRoutes(httplib::Server &svr) {
                          .str();
       return sendJson(res, std::move(o));
     }
-    const LiftResult &r = job->result;
-    json::Array diags;
-    for (auto &d : r.diagnostics)
-      diags.push_back(json::Object{{"addr", d.addr ? hex(d.addr) : std::string()},
-                                   {"kind", d.kind},
-                                   {"message", d.message}});
-    sendJson(res, json::Object{
-                      {"done", true},
-                      {"ok", r.ok},
-                      {"error", r.error},
-                      {"addr", hex(job->addr)},
-                      {"mach", viewJson(r.mach)},
-                      {"llvm", viewJson(r.llvm)},
-                      {"llvmOpt", viewJson(r.llvmOpt)},
-                      {"asm", viewJson(r.assembly)},
-                      {"pseudoC", viewJson(r.pseudoC)},
-                      {"diagnostics", std::move(diags)},
-                      {"stats", json::Object{{"iterations", r.stats.iterations},
-                                             {"tables", r.stats.tables},
-                                             {"constantTargets", r.stats.constantTargets},
-                                             {"foldedBranches", r.stats.foldedBranches},
-                                             {"provenBranches", r.stats.provenBranches},
-                                             {"unresolved", r.stats.unresolved},
-                                             {"revoked", r.stats.revoked}}},
-                      {"mba", json::Object{{"ran", r.mba.ran},
-                                           {"candidates", r.mba.candidates},
-                                           {"simplified", r.mba.simplified},
-                                           {"rejected", r.mba.rejected},
-                                           {"llvmSimplified", r.mba.llvmSimplified},
-                                           {"llvmOpaque", r.mba.llvmOpaque},
-                                           {"small", r.mba.small}}},
-                      // Only when resolution ran (otherwise every indirect
-                      // jump would look unresolved).
-                      {"resolution", r.stats.iterations
-                                         ? json::Value(resolutionJson(r.stats))
-                                         : json::Value(nullptr)},
-                      {"instructions", r.instructions},
-                      {"ops", r.ops},
-                      {"seconds", r.seconds}});
+    if (!job->stored.empty()) {
+      auto v = json::parse(job->stored);
+      if (v) {
+        if (auto *o = v->getAsObject())
+          (*o)["cached"] = true;
+        return sendJson(res, std::move(*v));
+      }
+      consumeError(v.takeError());
+    }
+    sendJson(res, liftResultJson(*job));
   });
 
   svr.Delete(R"(/api/jobs/(\d+))", [](const httplib::Request &req, httplib::Response &res) {
@@ -2712,6 +2750,50 @@ void addRoutes(httplib::Server &svr) {
   });
 }
 
+} // namespace
+
+namespace {
+json::Object liftResultJson(const Job &job) {
+    const LiftResult &r = job.result;
+  json::Array diags;
+  for (auto &d : r.diagnostics)
+    diags.push_back(json::Object{{"addr", d.addr ? hex(d.addr) : std::string()},
+                                 {"kind", d.kind},
+                                 {"message", d.message}});
+  return json::Object{
+                    {"done", true},
+                    {"ok", r.ok},
+                    {"error", r.error},
+                    {"addr", hex(job.addr)},
+                    {"mach", viewJson(r.mach)},
+                    {"llvm", viewJson(r.llvm)},
+                    {"llvmOpt", viewJson(r.llvmOpt)},
+                    {"asm", viewJson(r.assembly)},
+                    {"pseudoC", viewJson(r.pseudoC)},
+                    {"diagnostics", std::move(diags)},
+                    {"stats", json::Object{{"iterations", r.stats.iterations},
+                                           {"tables", r.stats.tables},
+                                           {"constantTargets", r.stats.constantTargets},
+                                           {"foldedBranches", r.stats.foldedBranches},
+                                           {"provenBranches", r.stats.provenBranches},
+                                           {"unresolved", r.stats.unresolved},
+                                           {"revoked", r.stats.revoked}}},
+                    {"mba", json::Object{{"ran", r.mba.ran},
+                                         {"candidates", r.mba.candidates},
+                                         {"simplified", r.mba.simplified},
+                                         {"rejected", r.mba.rejected},
+                                         {"llvmSimplified", r.mba.llvmSimplified},
+                                         {"llvmOpaque", r.mba.llvmOpaque},
+                                         {"small", r.mba.small}}},
+                    // Only when resolution ran (otherwise every indirect
+                    // jump would look unresolved).
+                    {"resolution", r.stats.iterations
+                                       ? json::Value(resolutionJson(r.stats))
+                                       : json::Value(nullptr)},
+                    {"instructions", r.instructions},
+                    {"ops", r.ops},
+                    {"seconds", r.seconds}};
+}
 } // namespace
 
 int main(int argc, char **argv) {

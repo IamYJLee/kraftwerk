@@ -16,6 +16,8 @@ std::optional<Convention> common::parseConvention(llvm::StringRef s) {
     return Convention::AAPCS64;
   if (s == "cdecl")
     return Convention::Cdecl;
+  if (s == "aapcs")
+    return Convention::AAPCS;
   return std::nullopt;
 }
 
@@ -26,6 +28,7 @@ llvm::StringRef common::conventionName(Convention c) {
   case Convention::Win64: return "win64";
   case Convention::AAPCS64: return "aapcs64";
   case Convention::Cdecl: return "cdecl";
+  case Convention::AAPCS: return "aapcs";
   }
   return "none";
 }
@@ -37,6 +40,7 @@ std::optional<Arch> common::conventionArch(Convention c) {
   case Convention::Win64: return Arch::X86_64;
   case Convention::AAPCS64: return Arch::AArch64;
   case Convention::Cdecl: return Arch::X86_32;
+  case Convention::AAPCS: return Arch::ARM;
   }
   return std::nullopt;
 }
@@ -116,6 +120,27 @@ void initX86(ConventionInfo &info, Convention c) {
   }
 }
 
+// ARM state indices (Target/Common/ArchState.cpp).
+void initArm(ConventionInfo &info, Convention c) {
+  constexpr unsigned kSp = 13, kD0 = 20, kTpidr = 52;
+  for (unsigned i : {kSp, kTpidr, info.arch->memIdx})
+    info.calleeSaved.set(i);
+  if (c != Convention::AAPCS)
+    return;
+  for (unsigned r = 4; r <= 11; ++r)
+    info.calleeSaved.set(r);
+  for (unsigned d = 8; d < 16; ++d) // whole 64-bit d registers
+    info.calleeSaved.set(kD0 + d);
+  for (unsigned r = 0; r < 4; ++r) {
+    info.arguments.set(r);
+    info.intArgs.push_back(r);
+  }
+  for (unsigned r = 0; r < 2; ++r) {
+    info.returned.set(r);
+    info.intRets.push_back(r);
+  }
+}
+
 void initA64(ConventionInfo &info, Convention c) {
   using namespace a64i;
   for (unsigned i : {kSp, kTpidr, info.arch->memIdx})
@@ -157,6 +182,8 @@ ConventionInfo common::conventionInfo(Convention c, Arch arch) {
   info.arguments.resize(n);
   if (arch == Arch::X86_64 || arch == Arch::X86_32)
     initX86(info, c);
+  else if (arch == Arch::ARM)
+    initArm(info, c);
   else
     initA64(info, c);
   return info;

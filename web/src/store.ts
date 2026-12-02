@@ -196,11 +196,20 @@ export async function loadSession(session: SessionInfo | null) {
 
 export async function refreshAnnotations() {
   const a = await api.annotations();
+  const names = new Map(Object.entries(a.names).map(([k, v]) => [big(k), v]));
+  const old = state.names;
+  const renamed = names.size !== old.size || [...names].some(([k, v]) => old.get(k) !== v);
   setState((s) => ({
-    names: new Map(Object.entries(a.names).map(([k, v]) => [big(k), v])),
+    names,
     comments: new Map(Object.entries(a.comments).map(([k, v]) => [big(k), v])),
     annotationsVersion: s.annotationsVersion + 1,
   }));
+  // Renames (the user's or the agent's) rewrite the lifts stored in the
+  // project database: show the updated text (no new lift).
+  if (renamed) {
+    clearLiftCache();
+    if (state.lift?.result) void liftCurrent(false);
+  }
 }
 
 export async function refreshFunctions() {
@@ -311,7 +320,9 @@ export async function liftCurrent(force = false) {
   if (s.lift?.running && s.lift.job) api.cancelJob(s.lift.job).catch(() => {});
   setState({ lift: { key, addr, running: true, elapsed: 0 } });
   try {
-    const { job } = await api.lift(addr, s.liftOptions);
+    // F5 (force) lifts again instead of using the result stored in the
+    // project database.
+    const { job } = await api.lift(addr, force ? { ...s.liftOptions, fresh: true } : s.liftOptions);
     setState((st) => ({ lift: st.lift && st.lift.key === key ? { ...st.lift, job } : st.lift }));
     for (;;) {
       await new Promise((r) => setTimeout(r, 250));

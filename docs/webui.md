@@ -158,6 +158,12 @@ With "MBA" on, the LLVM views get two more steps after -O2 (`lib/Service/LLVMMBA
 
 The listing scrolls through the whole image: it loads more below and above the window (`GET /api/disasm?before=1`: `Session::listingBefore`, the items that end exactly at an address, searching the start so variable-length code lines up; at a segment start, the end of the previous segment), continues across unmapped gaps between segments, and trims the far end beyond 12000 items while keeping the view still. The cursor is revealed when it moves, not when scrolling loads rows. The navigation band above the listing shows the segments side by side in proportion to their size (code and data in their own colors), the loaded window and the cursor; a click goes there.
 
+## Stored lifts, p, demangled names
+
+- Lifts are stored in the project database (table `lifts`: the address and every lift option as the key, the finished result, and the addresses whose names it contains). Asking again answers from the database (`"cached": true` on the job); F5 lifts again (`fresh`). A rename (the user's or the agent's) rewrites the stored results that contain the old name (whole identifiers); where the old name is not found as such (printed transformed), the entry is dropped and lifted again next time. The Studio reloads the shown lift after renames (from the database). Results before and after the loader emulation are kept apart.
+- `p` in the listing defines a function at the cursor (`POST /api/function/create`, table `user_functions`); its end comes from walking its code, as for known functions.
+- The functions pane has a "demangle" toggle (C++ Itanium/MSVC names through LLVM's demangler, served as a fifth field of `/api/functions`); the filter matches both forms.
+
 ## Data items (d / a / u)
 
 In the listing, on a data item outside code: `d` cycles its size db -> dw -> dd -> dq -> db, `a` makes a string from there to its terminator (UTF-16 when the bytes look like it), `u` undefines it (back to the automatic view: strings, pointers, zero runs). Stored per address in the project database (table `data_types`, `Session::setDataType`), applied by `Session::listing`; automatic items (strings, pointers, zero runs) give way to a user item that starts inside them. `POST /api/data-type {addr, size}` (0 undefines) or `{addr, type: "string"}`; agents have the `define_data` tool, and `disassemble` takes `before`. `test/Service/listing.test`.

@@ -149,6 +149,8 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
   case Triple::x86_64: img.archKind = Arch::X86_64; break;
   case Triple::aarch64: img.archKind = Arch::AArch64; break;
   case Triple::x86: img.archKind = Arch::X86_32; break;
+  case Triple::arm:
+  case Triple::thumb: img.archKind = Arch::ARM; break;
   default: img.archKind = Arch::Unknown; break;
   }
   img.peFormat = isa<COFFObjectFile>(obj);
@@ -209,13 +211,26 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
     {
       StringRef n = *name;
       if (n.size() >= 2 && n[0] == '$' && StringRef("xdat").contains(n[1]) &&
-          (n.size() == 2 || n[2] == '.'))
+          (n.size() == 2 || n[2] == '.')) {
+        if (img.archKind == Arch::ARM)
+          img.mapping[*addr] = n[1];
         return;
+      }
     }
     if (img.symbols.try_emplace(*name, *addr).second)
       img.byAddr.push_back({*addr, name->str()});
-    if (*type == SymbolRef::ST_Function)
+    if (*type == SymbolRef::ST_Function) {
       img.funcs.push_back(*addr);
+      // ARM: Thumb functions (LLVM clears bit 0 of the address and reports
+      // it as a flag).
+      if (img.archKind == Arch::ARM) {
+        auto fl = sym.getFlags();
+        if (fl && (*fl & SymbolRef::SF_Thumb))
+          img.thumbStarts.insert(*addr);
+        else if (!fl)
+          consumeError(fl.takeError());
+      }
+    }
   };
   for (const SymbolRef &sym : obj->symbols())
     addSymbol(sym);
@@ -289,11 +304,15 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
     for (const SectionRef &sec : obj->sections())
       for (const RelocationRef &r : sec.relocations()) {
         uint64_t type = r.getType();
-        if (img.archKind == Arch::X86_32) {
-          // REL: the addend is in the slot. RELATIVE slots already hold
-          // their value at base 0; R_386_32 against a defined symbol adds
-          // its address.
-          if (type == ELF::R_386_32) {
+        if (img.archKind == Arch::X86_32 || img.archKind == Arch::ARM) {
+          // REL (i386 and ARM): the addend is in the slot. RELATIVE slots
+          // already hold their value at base 0; absolute 32-bit
+          // relocations against a defined symbol add its address.
+          bool arm = img.archKind == Arch::ARM;
+          uint64_t kAbs32 = arm ? ELF::R_ARM_ABS32 : ELF::R_386_32,
+                   kSlot = arm ? ELF::R_ARM_JUMP_SLOT : ELF::R_386_JUMP_SLOT,
+                   kGlob = arm ? ELF::R_ARM_GLOB_DAT : ELF::R_386_GLOB_DAT;
+          if (type == kAbs32) {
             auto sym = r.getSymbol();
             if (sym == obj->symbol_end())
               continue;
@@ -317,15 +336,14 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
               continue;
             }
           }
-          if (type != ELF::R_386_JUMP_SLOT && type != ELF::R_386_GLOB_DAT &&
-              type != ELF::R_386_32)
+          if (type != kSlot && type != kGlob && type != kAbs32)
             continue;
           auto sym = r.getSymbol();
           if (sym == obj->symbol_end())
             continue;
           // A slot for a symbol the image defines (exported data or
           // functions in a shared object): its address.
-          if (type != ELF::R_386_32) {
+          if (type != kAbs32) {
             Expected<uint64_t> sv = sym->getAddress();
             Expected<uint32_t> fl = sym->getFlags();
             bool defined = sv && fl && !(*fl & SymbolRef::SF_Undefined) && *sv;
@@ -965,3 +983,22 @@ std::optional<std::string> BinaryImage::symbolAt(uint64_t addr) const {
 }
 
 } // namespace kraftwerk
+
+bool kraftwerk::BinaryImage::isThumb(uint64_t addr) const {
+  if (archKind != Arch::ARM)
+    return false;
+  if (thumbStarts.count(addr))
+    return true;
+  // The mapping symbol in force at addr ($t / $a), if any.
+  auto it = mapping.upper_bound(addr);
+  if (it != mapping.begin()) {
+    char k = std::prev(it)->second;
+    if (k == 't' || k == 'a')
+      return k == 't';
+  }
+  // The nearest function symbol at or before addr.
+  auto f = std::upper_bound(funcs.begin(), funcs.end(), addr);
+  if (f != funcs.begin())
+    return thumbStarts.count(*std::prev(f)) != 0;
+  return false;
+}

@@ -4,7 +4,7 @@
 
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api, big, hex, type Insn, type Segment } from '../api';
-import { followAddress, getState, knownName, navigate, segmentOf, setCursorLen, setState, useStore, displayName } from '../store';
+import { followAddress, getState, knownName, navigate, refreshFunctions, segmentOf, setCursorLen, setState, useStore, displayName } from '../store';
 import { VirtualList, type VirtualListHandle } from './VirtualList';
 
 type Row =
@@ -281,6 +281,18 @@ export function DisasmPane() {
       api.setDataType(x.addr, size)
         .then(() => api.disasm(big(insns[0].addr), insns.length))
         .then(setInsns)
+        .catch(() => {});
+      e.preventDefault();
+    }
+    else if (e.key === 'p' && insns[i].kind !== 'data' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      // Define a function here; the server walks its code for the end.
+      const at = insns[i].addr;
+      api.createFunction(at)
+        .then(async () => {
+          await refreshFunctions();
+          await api.disasm(big(insns[0].addr), insns.length).then(setInsns);
+          navigate(big(at));
+        })
         .catch(() => {});
       e.preventDefault();
     }

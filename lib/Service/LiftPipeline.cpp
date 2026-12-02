@@ -1110,12 +1110,12 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
         // its container.
         bool i386Low = false;
         if (auto sl = saved.getDefiningOp<mach::SliceOp>();
-            sl && sl.getOffset() == 0 && arch->arch == common::Arch::X86_32 &&
+            sl && sl.getOffset() == 0 && arch->pointerBytes == 4 &&
             sl.getType().getIntOrFloatBitWidth() == 32) {
           saved = sl.getInput();
           i386Low = true;
         } else if (auto tr = saved.getDefiningOp<arith::TruncIOp>();
-                   tr && arch->arch == common::Arch::X86_32 &&
+                   tr && arch->pointerBytes == 4 &&
                    tr.getType().getIntOrFloatBitWidth() == 32) {
           saved = tr.getIn();
           i386Low = true;
@@ -1318,7 +1318,7 @@ bool addCWrapper(llvm::Module &m, const std::string &name,
     llvm::Type *t = j < sig.paramTypes.size() ? cType(sig.paramTypes[j].second)
                                               : nullptr;
     // i386 registers hold 32-bit values.
-    if (!t && arch.arch == common::Arch::X86_32 && sig.params[j] < 16)
+    if (!t && arch.pointerBytes == 4 && sig.params[j] < arch.numGPRs)
       t = llvm::Type::getInt32Ty(ctx);
     types.push_back(t ? t : st->getFunctionType()->getParamType(sig.params[j]));
   }
@@ -1444,6 +1444,7 @@ bool addCWrapper(llvm::Module &m, const std::string &name,
   ConventionInfo wci = common::conventionInfo(
       arch.arch == common::Arch::AArch64  ? x86::Convention::AAPCS64
       : arch.arch == common::Arch::X86_32 ? x86::Convention::Cdecl
+      : arch.arch == common::Arch::ARM    ? x86::Convention::AAPCS
                                           : x86::Convention::SysV);
   if (sig.returnsRax) {
     unsigned r0 = wci.intRets[0];

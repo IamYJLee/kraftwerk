@@ -68,6 +68,27 @@ const ArchInfo kX86_32 = {Arch::X86_32,
                           x86l::kFlags,
                           /*pointerBytes=*/4};
 
+// ARMv7: r0-r12, sp, lr (pc is not state), the flags n z c v q, d0-d31
+// (64 bits; s and q registers are views of them), tpidruro, memory.
+namespace arml {
+constexpr unsigned kGPRs = 15, kFlags = 5, kD = 32;
+constexpr unsigned kSp = 13, kLr = 14, kFlag0 = kGPRs, kD0 = kFlag0 + kFlags,
+                   kTpidr = kD0 + kD, kMem = kTpidr + 1;
+const char *const kFlagNames[] = {"n", "z", "c", "v", "q"};
+} // namespace arml
+
+const ArchInfo kArm = {Arch::ARM,
+                       "arm",
+                       arml::kMem + 1,
+                       arml::kMem,
+                       arml::kSp,
+                       /*linkReg=*/arml::kLr,
+                       /*callPushBytes=*/0,
+                       arml::kGPRs,
+                       arml::kFlag0,
+                       arml::kFlags,
+                       /*pointerBytes=*/4};
+
 const ArchInfo kA64 = {Arch::AArch64,
                        "aarch64",
                        a64l::kMem + 1,
@@ -85,6 +106,7 @@ const ArchInfo &common::archInfo(Arch a) {
   switch (a) {
   case Arch::AArch64: return kA64;
   case Arch::X86_32: return kX86_32;
+  case Arch::ARM: return kArm;
   case Arch::X86_64: break;
   }
   return kX86;
@@ -102,6 +124,8 @@ StateRole ArchInfo::role(unsigned i) const {
   if (isX86())
     return i >= x86l::kSeg0 && i < x86l::kYmmh0 ? StateRole::Special
                                                 : StateRole::Vector;
+  if (arch == Arch::ARM)
+    return i == arml::kTpidr ? StateRole::Special : StateRole::Vector;
   return i == a64l::kTpidr ? StateRole::Special : StateRole::Vector;
 }
 
@@ -122,6 +146,20 @@ std::string ArchInfo::valueName(unsigned i) const {
     if (i < kYmmh0)
       return kSegNames[i - kSeg0];
     return "ymmh" + std::to_string(i - kYmmh0);
+  }
+  if (arch == Arch::ARM) {
+    using namespace arml;
+    if (i < kSp)
+      return "r" + std::to_string(i);
+    if (i == kSp)
+      return "sp";
+    if (i == kLr)
+      return "lr";
+    if (i < kD0)
+      return kFlagNames[i - kFlag0];
+    if (i < kTpidr)
+      return "d" + std::to_string(i - kD0);
+    return "tpidruro";
   }
   using namespace a64l;
   if (i < kX)
@@ -146,7 +184,7 @@ SmallVector<Type> ArchInfo::types(MLIRContext *ctx) const {
       out.push_back(IntegerType::get(ctx, 1));
       break;
     case StateRole::Vector:
-      out.push_back(IntegerType::get(ctx, 128));
+      out.push_back(IntegerType::get(ctx, arch == Arch::ARM ? 64 : 128));
       break;
     default:
       out.push_back(IntegerType::get(ctx, 64));
@@ -176,5 +214,7 @@ std::optional<Arch> common::parseArch(StringRef name) {
     return Arch::AArch64;
   if (name == "i386" || name == "x86" || name == "i686")
     return Arch::X86_32;
+  if (name == "arm" || name == "armv7" || name == "thumb")
+    return Arch::ARM;
   return std::nullopt;
 }

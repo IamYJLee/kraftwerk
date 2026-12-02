@@ -331,7 +331,7 @@ private:
   int64_t escapeFloor = INT64_MAX;
 
   unsigned runImpl() {
-    if (arch->arch == common::Arch::X86_32)
+    if (arch->pointerBytes == 4) // i386, ARM
       unwrapI386Addresses(fn);
     removeTrivialBlockArgs(fn);
     bool hasCall = false;
@@ -507,7 +507,7 @@ private:
     // containers, so every 32-bit operation on esp and every address goes
     // through truncation and zero extension. The stack does not wrap at
     // 4 GiB: those keep a stack address one.
-    if (arch->arch == common::Arch::X86_32) {
+    if (arch->pointerBytes == 4) {
       Value in;
       if (auto t = dyn_cast<arith::TruncIOp>(op);
           t && t.getType().isInteger(32))
@@ -601,7 +601,7 @@ private:
   /// was proven.
   bool proveHiddenOffsets() {
     if (!opts.proveStackOffset || opts.convention == Convention::None ||
-        arch->arch == common::Arch::X86_32) // Win32: 4-byte alignment only
+        arch->pointerBytes == 4) // Win32: 4-byte, AAPCS: 8-byte alignment
       return false;
     int64_t bias = arch->arch == common::Arch::AArch64 ? 0 : -8;
     auto leafKind = [&](Value leaf, int64_t &off) {

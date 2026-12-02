@@ -189,6 +189,7 @@ std::optional<uint64_t> Session::addressOf(const std::string &s) const {
 }
 
 void Session::setName(uint64_t addr, const std::string &name) {
+  std::string oldName = displayName(addr);
   {
     std::lock_guard<std::mutex> g(mu);
     if (name.empty())
@@ -208,21 +209,134 @@ void Session::setName(uint64_t addr, const std::string &name) {
     if (!found && !name.empty() && image()->isExecutable(addr))
       functionsBuilt = xrefsBuilt = false;
   }
+  {
+    std::lock_guard<std::mutex> g(dbMu);
+    if (!db)
+      return;
+    sqlite3_stmt *st = nullptr;
+    if (name.empty()) {
+      sqlite3_prepare_v2(db, "DELETE FROM names WHERE addr=?", -1, &st, nullptr);
+      sqlite3_bind_int64(st, 1, int64_t(addr));
+    } else {
+      sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO names VALUES(?,?)", -1,
+                         &st, nullptr);
+      sqlite3_bind_int64(st, 1, int64_t(addr));
+      sqlite3_bind_text(st, 2, name.c_str(), -1, SQLITE_TRANSIENT);
+    }
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+  }
+  renameInLifts(addr, oldName, name.empty() ? displayName(addr) : name);
+}
+
+namespace {
+bool identChar(char c) {
+  return std::isalnum((unsigned char)c) || c == '_' || c == '$' || c == '.' ||
+         c == '@' || c == ':';
+}
+/// Replaces whole identifiers `from` by `to`; the number replaced.
+unsigned replaceIdent(std::string &text, const std::string &from,
+                      const std::string &to) {
+  if (from.empty() || from == to)
+    return 0;
+  unsigned n = 0;
+  size_t pos = 0;
+  while ((pos = text.find(from, pos)) != std::string::npos) {
+    bool left = pos == 0 || !identChar(text[pos - 1]);
+    size_t end = pos + from.size();
+    bool right = end >= text.size() || !identChar(text[end]);
+    if (left && right) {
+      text.replace(pos, from.size(), to);
+      pos += to.size();
+      ++n;
+    } else {
+      pos = end;
+    }
+  }
+  return n;
+}
+} // namespace
+
+void Session::renameInLifts(uint64_t addr, const std::string &from,
+                            const std::string &to) {
+  if (from == to)
+    return;
+  std::lock_guard<std::mutex> g(dbMu);
+  if (!db)
+    return;
+  std::vector<std::tuple<std::string, std::string, std::string>> rows;
+  sqlite3_stmt *st = nullptr;
+  sqlite3_prepare_v2(db, "SELECT key, deps, json FROM lifts", -1, &st, nullptr);
+  std::string want = "," + std::to_string(addr) + ",";
+  auto col = [&](int i) {
+    const unsigned char *t = sqlite3_column_text(st, i);
+    return t ? std::string(reinterpret_cast<const char *>(t)) : std::string();
+  };
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    std::string deps = col(1);
+    if (deps.find(want) != std::string::npos)
+      rows.push_back({col(0), deps, col(2)});
+  }
+  sqlite3_finalize(st);
+  for (auto &[key, deps, json] : rows) {
+    if (replaceIdent(json, from, to)) {
+      sqlite3_prepare_v2(db, "UPDATE lifts SET json=? WHERE key=?", -1, &st,
+                         nullptr);
+      sqlite3_bind_text(st, 1, json.c_str(), -1, SQLITE_TRANSIENT);
+    } else {
+      // The old name is not in the text as such (printed transformed):
+      // lift again next time.
+      sqlite3_prepare_v2(db, "DELETE FROM lifts WHERE key=?", -1, &st, nullptr);
+      sqlite3_bind_text(st, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_step(st);
+      sqlite3_finalize(st);
+      continue;
+    }
+    sqlite3_bind_text(st, 2, key.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+  }
+}
+
+std::optional<std::string> Session::cachedLift(const std::string &key) const {
+  std::lock_guard<std::mutex> g(dbMu);
+  if (!db)
+    return std::nullopt;
+  sqlite3_stmt *st = nullptr;
+  sqlite3_prepare_v2(db, "SELECT json FROM lifts WHERE key=?", -1, &st, nullptr);
+  sqlite3_bind_text(st, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+  std::optional<std::string> out;
+  if (sqlite3_step(st) == SQLITE_ROW)
+    if (const unsigned char *t = sqlite3_column_text(st, 0))
+      out = std::string(reinterpret_cast<const char *>(t));
+  sqlite3_finalize(st);
+  return out;
+}
+
+void Session::storeLift(const std::string &key, uint64_t addr,
+                        const std::set<uint64_t> &deps,
+                        const std::string &json) {
+  std::string d = ",";
+  for (uint64_t a : deps)
+    d += std::to_string(a) + ",";
   std::lock_guard<std::mutex> g(dbMu);
   if (!db)
     return;
   sqlite3_stmt *st = nullptr;
-  if (name.empty()) {
-    sqlite3_prepare_v2(db, "DELETE FROM names WHERE addr=?", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, int64_t(addr));
-  } else {
-    sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO names VALUES(?,?)", -1, &st,
-                       nullptr);
-    sqlite3_bind_int64(st, 1, int64_t(addr));
-    sqlite3_bind_text(st, 2, name.c_str(), -1, SQLITE_TRANSIENT);
-  }
+  sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO lifts VALUES(?,?,?,?)", -1, &st,
+                     nullptr);
+  sqlite3_bind_text(st, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int64(st, 2, int64_t(addr));
+  sqlite3_bind_text(st, 3, d.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(st, 4, json.c_str(), -1, SQLITE_TRANSIENT);
   sqlite3_step(st);
   sqlite3_finalize(st);
+}
+
+void Session::clearLifts() {
+  std::lock_guard<std::mutex> g(dbMu);
+  if (db)
+    dbExec("DELETE FROM lifts;");
 }
 
 void Session::setDataType(uint64_t addr, unsigned size) {
@@ -367,6 +481,9 @@ void Session::openDatabase() {
          "CREATE TABLE IF NOT EXISTS names(addr INTEGER PRIMARY KEY, name TEXT);"
          "CREATE TABLE IF NOT EXISTS comments(addr INTEGER PRIMARY KEY, text TEXT);"
          "CREATE TABLE IF NOT EXISTS data_types(addr INTEGER PRIMARY KEY, size INTEGER);"
+         "CREATE TABLE IF NOT EXISTS user_functions(addr INTEGER PRIMARY KEY);"
+         "CREATE TABLE IF NOT EXISTS lifts(key TEXT PRIMARY KEY, addr INTEGER,"
+         " deps TEXT, json TEXT);"
          "CREATE TABLE IF NOT EXISTS extra(key TEXT PRIMARY KEY, json TEXT);"
          "CREATE TABLE IF NOT EXISTS summaries(conv INTEGER, state INTEGER,"
          " addr INTEGER, int_args INTEGER, fp_args INTEGER, stack_args INTEGER,"
@@ -412,6 +529,10 @@ void Session::openDatabase() {
   sqlite3_prepare_v2(db, "SELECT addr, text FROM comments", -1, &st, nullptr);
   while (sqlite3_step(st) == SQLITE_ROW)
     userComments[uint64_t(sqlite3_column_int64(st, 0))] = text(st, 1);
+  sqlite3_finalize(st);
+  sqlite3_prepare_v2(db, "SELECT addr FROM user_functions", -1, &st, nullptr);
+  while (sqlite3_step(st) == SQLITE_ROW)
+    userFunctions.insert(uint64_t(sqlite3_column_int64(st, 0)));
   sqlite3_finalize(st);
   sqlite3_prepare_v2(db, "SELECT addr, size FROM data_types", -1, &st, nullptr);
   while (sqlite3_step(st) == SQLITE_ROW)
@@ -568,16 +689,53 @@ void Session::buildFunctions() {
     f.name = displayName(a);
     funcs.push_back(std::move(f));
   }
-  // User-named addresses that are not known starts count as functions.
+  // User-named addresses and functions the user defined (p) that are not
+  // known starts count as functions.
+  std::set<uint64_t> extra;
   for (auto &[a, n] : names())
+    extra.insert(a);
+  {
+    std::lock_guard<std::mutex> g(mu);
+    extra.insert(userFunctions.begin(), userFunctions.end());
+  }
+  for (uint64_t a : extra)
     if (img->isExecutable(a) &&
         !std::binary_search(img->functions().begin(), img->functions().end(),
                             a)) {
       FunctionExtent ext = disasm.walk(*img, a, 5000);
-      funcs.push_back({a, ext.end - a, unsigned(ext.instructions.size()), n});
+      funcs.push_back({a, ext.end - a, unsigned(ext.instructions.size()),
+                       displayName(a)});
     }
   llvm::sort(funcs, [](auto &x, auto &y) { return x.addr < y.addr; });
   functionsBuilt = true;
+}
+
+std::optional<FunctionInfo> Session::createFunction(uint64_t addr) {
+  auto img = image();
+  if (!img->isExecutable(addr))
+    return std::nullopt;
+  {
+    std::lock_guard<std::mutex> g(mu);
+    userFunctions.insert(addr);
+  }
+  {
+    std::lock_guard<std::mutex> g(dbMu);
+    if (db) {
+      sqlite3_stmt *st = nullptr;
+      sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO user_functions VALUES(?)",
+                         -1, &st, nullptr);
+      sqlite3_bind_int64(st, 1, int64_t(addr));
+      sqlite3_step(st);
+      sqlite3_finalize(st);
+    }
+  }
+  std::lock_guard<std::mutex> g(indexMu);
+  functionsBuilt = xrefsBuilt = false;
+  buildFunctions();
+  for (const FunctionInfo &f : funcs)
+    if (f.addr == addr)
+      return f;
+  return std::nullopt;
 }
 
 std::vector<FunctionInfo> Session::functions() {
