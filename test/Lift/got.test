@@ -1,0 +1,13 @@
+# GOT slots of symbols a shared object defines hold their address (the
+# local definition) and fold like the rest of RELRO, on x86-64 and AArch64
+# (i386: test/Lift/i386.test).
+# RUN: clang -O2 -fPIC -shared -nostdlib -fuse-ld=lld -Wl,--image-base=0x10000000 %S/../Inputs/i386/pic.c -o %t.x64
+# RUN: clang --target=aarch64-linux-gnu -O2 -fPIC -shared -nostdlib -fuse-ld=lld %S/../Inputs/i386/pic.c -o %t.a64
+# RUN: kraftwerk-difftest %t.x64 --abi=sysv --resolve --trials=100 --func=lookup:small --func=bump:any | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t.a64 --abi=aapcs64 --resolve --trials=100 --func=lookup:small --func=bump:any | FileCheck %s --check-prefix=DIFF
+# DIFF: PASS lookup
+# DIFF: PASS bump
+# RUN: kraftwerk-server %t.x64 --tool=lift --tool-args='{"addr":"lookup","view":"c"}' | FileCheck %s --check-prefix=X64
+# X64: return (uint64_t)(*(uint32_t *)(((rdi << 2) & 0x1c) | 0x{{[0-9a-f]+}}) + *(uint32_t *)0x{{[0-9a-f]+}});
+# RUN: kraftwerk-server %t.a64 --tool=lift --tool-args='{"addr":"lookup","view":"c"}' | FileCheck %s --check-prefix=A64
+# A64: return (uint64_t)(*(uint32_t *)0x{{[0-9a-f]+}} + *(uint32_t *)(((x0 << 2) & 0x1c) + 0x{{[0-9a-f]+}}));

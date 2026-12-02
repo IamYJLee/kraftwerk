@@ -90,8 +90,10 @@ registers; exact x87 (f80).
   (checked against the x86-64 baseline: FileCheck gains a jump table in
   .data.rel.ro and loses 109 memory operations after promotion; .got slots
   of imports stay excluded).
-- Next: GOT slots of defined symbols on x86-64/AArch64 (i386 has them),
-  then ARMv7.
+- GOT slots (GLOB_DAT/JUMP_SLOT) of symbols the image defines hold their
+  address on every ELF target (the local definition; interposition is not
+  modelled): test/Lift/got.test.
+- Next: ARMv7 (needs LLVM with the ARM target).
 
 ## Material
 

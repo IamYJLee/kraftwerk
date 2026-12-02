@@ -398,6 +398,24 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
         auto sym = r.getSymbol();
         if (sym == obj->symbol_end())
           continue;
+        // A slot for a symbol the image defines: its address (the local
+        // definition; interposition by another library is not modelled).
+        {
+          Expected<uint64_t> sv = sym->getAddress();
+          Expected<uint32_t> fl = sym->getFlags();
+          bool defined = sv && fl && !(*fl & SymbolRef::SF_Undefined) && *sv;
+          if (!sv)
+            consumeError(sv.takeError());
+          if (!fl)
+            consumeError(fl.takeError());
+          if (defined) {
+            uint8_t bytes[8];
+            for (unsigned k = 0; k < 8; ++k)
+              bytes[k] = uint8_t(*sv >> (8 * k));
+            img.writeBytes(r.getOffset(), bytes);
+            continue;
+          }
+        }
         auto name = sym->getName();
         if (!name) {
           consumeError(name.takeError());
