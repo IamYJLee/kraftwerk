@@ -83,6 +83,12 @@ liftFunctionResolved(mlir::ModuleOp module, const BinaryImage &image,
                      const ResolveOptions &resolve = {},
                      ResolveStats *stats = nullptr);
 
+/// Lifts with the front end of the image's architecture (x86, AArch64,
+/// ARM).
+mlir::FailureOr<mlir::func::FuncOp>
+liftForImage(mlir::ModuleOp module, const BinaryImage &image, uint64_t entry,
+             llvm::StringRef name, const LiftOptions &opts);
+
 } // namespace kraftwerk::x86
 
 #endif

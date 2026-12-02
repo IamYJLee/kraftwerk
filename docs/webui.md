@@ -161,6 +161,7 @@ The listing scrolls through the whole image: it loads more below and above the w
 ## Stored lifts, p, demangled names
 
 - Lifts are stored in the project database (table `lifts`: the address and every lift option as the key, the finished result, and the addresses whose names it contains). Asking again answers from the database (`"cached": true` on the job); F5 lifts again (`fresh`). A rename (the user's or the agent's) rewrites the stored results that contain the old name (whole identifiers); where the old name is not found as such (printed transformed), the entry is dropped and lifted again next time. The Studio reloads the shown lift after renames (from the database). Results before and after the loader emulation are kept apart.
+- Lifts run in the background: switching functions leaves a lift running (no cancel), coming back attaches to it (the server joins a request for a running lift with the same key), and its result lands in the cache when it ends. The Jobs pane (`GET /api/jobs`) lists running and recent lifts (click opens the function; cancel per job).
 - `p` in the listing defines a function at the cursor (`POST /api/function/create`, table `user_functions`); its end comes from walking its code, as for known functions.
 - The functions pane has a "demangle" toggle (C++ Itanium/MSVC names through LLVM's demangler, served as a fifth field of `/api/functions`); the filter matches both forms.
 

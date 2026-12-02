@@ -32,6 +32,14 @@ add_definitions(${LLVM_DEFINITIONS})
 
 include(cmake/Dependencies.cmake)
 
+# ARMv7 needs an LLVM built with the ARM target.
+if ("ARM" IN_LIST LLVM_TARGETS_TO_BUILD)
+  set(KRAFTWERK_HAVE_ARM ON)
+  set(KRAFTWERK_ARM_LIB KraftwerkARM)
+  add_compile_definitions(KRAFTWERK_HAVE_ARM)
+else()
+  set(KRAFTWERK_HAVE_ARM OFF)
+endif()
 add_subdirectory(utils/kraftwerk-tblgen)
 add_subdirectory(include)
 add_subdirectory(lib)

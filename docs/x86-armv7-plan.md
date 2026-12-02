@@ -93,7 +93,24 @@ registers; exact x87 (f80).
 - GOT slots (GLOB_DAT/JUMP_SLOT) of symbols the image defines hold their
   address on every ELF target (the local definition; interposition is not
   modelled): test/Lift/got.test.
-- Next: ARMv7 (needs LLVM with the ARM target).
+- ARMv7, started (session 9):
+  - R0: LLVM 23.1.6 with ARM in `~/llvm/23.1.6/build-arm`,
+    `install-arm`; kraftwerk `build-arm` against it (the ARM front end is
+    built when LLVM has the target: `KRAFTWERK_HAVE_ARM`); x86 output of
+    both builds identical.
+  - State `Arch::ARM` (r0-r14 in 64-bit containers, n z c v q, d0-d31,
+    tpidruro), `Convention::AAPCS` (soft-float), ELF ARM loading (REL,
+    GOT, Thumb functions via SF_Thumb and mapping symbols).
+  - R1/R2 first pass (`lib/Target/ARM`): MC decoding of A32/T32 (Thumb IT
+    state reset for non-sequential decodes), control flow from the MC
+    descriptions, predicated instructions as blocks of their own; integer
+    semantics (data processing with shifter carry and flags, loads and
+    stores in the Thumb/T2 forms, push/pop/ldm/stm, branches, calls,
+    interworking, cbz, tbb/tbh, extends, bitfields, multiplies, division,
+    exclusives). Surveys of the APKs' armeabi-v7a libraries: 1522 of 1839
+    and 29 of 29 functions without gaps (VFP/NEON missing).
+  - Next: an ARM difftest (Unicorn ARM/Thumb) before going further, A32
+    addressing forms, VFP, NEON, Studio listing of ARM code.
 
 ## Material
 

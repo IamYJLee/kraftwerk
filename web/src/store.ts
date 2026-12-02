@@ -308,44 +308,75 @@ function liftKey(addr: bigint, o: LiftOptions) {
 export function clearLiftCache() { liftCache.clear(); }
 
 /** Lifts the function at the cursor (F5). */
+// Lifts run as server jobs in the background: switching to another
+// function leaves them running; coming back attaches to the running job
+// (or shows the stored result). Key -> running job id.
+const runningJobs = new Map<string, string>();
+
 export async function liftCurrent(force = false) {
   const s = state;
   const addr = s.func ? big(s.func.addr) : s.cursor;
   if (addr === null) return;
   const key = liftKey(addr, s.liftOptions);
+  const options = { ...s.liftOptions };
   if (!force && liftCache.has(key)) {
-    setState({ lift: { key, addr, running: false, elapsed: 0, result: liftCache.get(key), options: { ...s.liftOptions } } });
+    setState({ lift: { key, addr, running: false, elapsed: 0, result: liftCache.get(key), options } });
     return;
   }
-  if (s.lift?.running && s.lift.job) api.cancelJob(s.lift.job).catch(() => {});
+  const running = runningJobs.get(key);
+  if (!force && running) {
+    setState({ lift: { key, addr, job: running, running: true, elapsed: 0 } });
+    return;
+  }
   setState({ lift: { key, addr, running: true, elapsed: 0 } });
   try {
     // F5 (force) lifts again instead of using the result stored in the
-    // project database.
-    const { job } = await api.lift(addr, force ? { ...s.liftOptions, fresh: true } : s.liftOptions);
+    // project database (the server joins a running job for the same lift).
+    const { job } = await api.lift(addr, force ? { ...options, fresh: true } : options);
+    runningJobs.set(key, job);
     setState((st) => ({ lift: st.lift && st.lift.key === key ? { ...st.lift, job } : st.lift }));
-    for (;;) {
-      await new Promise((r) => setTimeout(r, 250));
-      if (state.lift?.key !== key || state.lift.job !== job) return; // superseded
-      const r = await api.job(job);
-      if (r.done) {
-        liftCache.set(key, r);
-        setState({ lift: { key, addr, job, running: false, elapsed: r.seconds, result: r, options: { ...s.liftOptions } } });
-        refreshSummaries();
-        if (!r.ok) setState({ outputTab: 'diag' });
-        return;
-      }
-      setState((st) => ({ lift: st.lift ? { ...st.lift, elapsed: r.elapsed, phase: r.phase } : st.lift }));
-    }
+    void pollJob(key, addr, job, options);
   } catch (e: any) {
     setState({ lift: { key, addr, running: false, elapsed: 0, error: String(e.message ?? e) } });
   }
 }
 
+/** Follows a lift job to its end, whatever function is shown meanwhile. */
+async function pollJob(key: string, addr: bigint, job: string, options: LiftOptions) {
+  try {
+    for (;;) {
+      await new Promise((r) => setTimeout(r, 300));
+      const r = await api.job(job);
+      if (r.done) {
+        runningJobs.delete(key);
+        if ((r as LiftResult).ok !== undefined) liftCache.set(key, r as LiftResult);
+        if (state.lift?.key === key)
+          setState({ lift: { key, addr, job, running: false, elapsed: (r as LiftResult).seconds, result: r as LiftResult, options } });
+        refreshSummaries();
+        if (state.lift?.key === key && !(r as LiftResult).ok) setState({ outputTab: 'diag' });
+        return;
+      }
+      if (state.lift?.key === key)
+        setState((st) => ({ lift: st.lift ? { ...st.lift, job, elapsed: r.elapsed, phase: r.phase } : st.lift }));
+    }
+  } catch (e: any) {
+    runningJobs.delete(key);
+    if (state.lift?.key === key)
+      setState({ lift: { key, addr, running: false, elapsed: 0, error: String(e.message ?? e) } });
+  }
+}
+
+/** Cancels the background lift job `job` (Jobs pane). */
+export function cancelJob(job: string) {
+  api.cancelJob(job).catch(() => {});
+  for (const [k, j] of runningJobs) if (j === job) runningJobs.delete(k);
+  if (state.lift?.job === job) setState((st) => ({ lift: st.lift ? { ...st.lift, running: false, error: 'cancelled' } : st.lift }));
+}
+
 export function cancelLift() {
   const l = state.lift;
-  if (l?.running && l.job) api.cancelJob(l.job).catch(() => {});
-  if (l) setState({ lift: { ...l, running: false, error: 'cancelled' } });
+  if (l?.running && l.job) cancelJob(l.job);
+  else if (l) setState({ lift: { ...l, running: false, error: 'cancelled' } });
 }
 
 export async function rename(addr: bigint, name: string) {

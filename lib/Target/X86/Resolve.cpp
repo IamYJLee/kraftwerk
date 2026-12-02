@@ -23,6 +23,9 @@
 
 #include "kraftwerk/Target/X86/Resolve.h"
 #include "kraftwerk/Target/AArch64/Lifter.h"
+#ifdef KRAFTWERK_HAVE_ARM
+#include "kraftwerk/Target/ARM/Lifter.h"
+#endif
 #include "kraftwerk/Conversion/Passes.h"
 
 #include "kraftwerk/Dialect/Mach/MachOps.h"
@@ -1334,13 +1337,24 @@ private:
 } // namespace
 
 /// The lifter of the image's architecture.
+FailureOr<func::FuncOp> kraftwerk::x86::liftForImage(ModuleOp module,
+                                                     const BinaryImage &image,
+                                                     uint64_t entry,
+                                                     StringRef name,
+                                                     const LiftOptions &opts) {
+  if (image.arch() == BinaryImage::Arch::AArch64)
+    return a64::liftFunction(module, image, entry, name, opts);
+#ifdef KRAFTWERK_HAVE_ARM
+  if (image.arch() == BinaryImage::Arch::ARM)
+    return arm::liftFunction(module, image, entry, name, opts);
+#endif
+  return liftFunction(module, image, entry, name, opts);
+}
 static FailureOr<func::FuncOp> liftForArch(ModuleOp module,
                                            const BinaryImage &image,
                                            uint64_t entry, StringRef name,
                                            const LiftOptions &opts) {
-  if (image.arch() == BinaryImage::Arch::AArch64)
-    return a64::liftFunction(module, image, entry, name, opts);
-  return liftFunction(module, image, entry, name, opts);
+  return kraftwerk::x86::liftForImage(module, image, entry, name, opts);
 }
 
 FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(

@@ -153,9 +153,7 @@ static mlir::LogicalResult
 liftAny(mlir::ModuleOp module, const kraftwerk::BinaryImage &image,
         uint64_t addr, StringRef name,
         const kraftwerk::common::LiftOptions &opts) {
-  if (image.arch() == kraftwerk::BinaryImage::Arch::AArch64)
-    return kraftwerk::a64::liftFunction(module, image, addr, name, opts);
-  return kraftwerk::x86::liftFunction(module, image, addr, name, opts);
+  return kraftwerk::x86::liftForImage(module, image, addr, name, opts);
 }
 
 struct Survey {
@@ -554,7 +552,8 @@ int main(int argc, char **argv) {
   }
   bool isA64 = image->arch() == kraftwerk::BinaryImage::Arch::AArch64;
   if (!isA64 && image->arch() != kraftwerk::BinaryImage::Arch::X86_64 &&
-      image->arch() != kraftwerk::BinaryImage::Arch::X86_32) {
+      image->arch() != kraftwerk::BinaryImage::Arch::X86_32 &&
+      image->arch() != kraftwerk::BinaryImage::Arch::ARM) {
     errs() << inputFile << ": unsupported architecture\n";
     return 1;
   }
@@ -572,6 +571,8 @@ int main(int argc, char **argv) {
         isA64 ? kraftwerk::common::Arch::AArch64
         : image->arch() == kraftwerk::BinaryImage::Arch::X86_32
             ? kraftwerk::common::Arch::X86_32
+        : image->arch() == kraftwerk::BinaryImage::Arch::ARM
+            ? kraftwerk::common::Arch::ARM
             : kraftwerk::common::Arch::X86_64;
     if (ca && *ca != imageArch)
       return std::nullopt;

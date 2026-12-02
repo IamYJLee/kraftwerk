@@ -16,6 +16,7 @@ import { PatchPane } from './components/PatchPane';
 import { GraphPane } from './components/GraphPane';
 import { ImportsPane, ExportsPane } from './components/ImportsPane';
 import { DexDock } from './components/DexPanes';
+import { JobsPane } from './components/JobsPane';
 
 const components: Record<string, React.FunctionComponent<IDockviewPanelProps>> = {
   functions: () => <FunctionsPane />,
@@ -29,9 +30,10 @@ const components: Record<string, React.FunctionComponent<IDockviewPanelProps>> =
   graph: () => <GraphPane />,
   imports: () => <ImportsPane />,
   exports: () => <ExportsPane />,
+  jobs: () => <JobsPane />,
 };
 
-const LAYOUT_KEY = 'kw.layout.v1';
+const LAYOUT_KEY = 'kw.layout.v2'; // v2: the Jobs pane
 
 export const PANES: { id: string; title: string; place: () => any }[] = [
   { id: 'disasm', title: 'Disassembly View', place: () => undefined },
@@ -43,6 +45,7 @@ export const PANES: { id: string; title: string; place: () => any }[] = [
   { id: 'output', title: 'Lifted', place: () => ({ referencePanel: 'disasm', direction: 'right' }) },
   { id: 'hex', title: 'Hex View', place: () => ({ referencePanel: 'disasm', direction: 'below' }) },
   { id: 'xrefs', title: 'Xrefs', place: () => ({ referencePanel: 'hex', direction: 'within' }) },
+  { id: 'jobs', title: 'Jobs', place: () => ({ referencePanel: 'hex', direction: 'within' }) },
   { id: 'agent', title: 'Agent', place: () => ({ referencePanel: 'output', direction: 'below' }) },
   { id: 'patch', title: 'Patch', place: () => ({ referencePanel: 'agent', direction: 'within' }) },
 ];
@@ -79,6 +82,8 @@ function defaultLayout(a: DockviewApi) {
   a.addPanel({ id: 'output', component: 'output', title: 'Lifted', position: { referencePanel: 'disasm', direction: 'right' } });
   a.addPanel({ id: 'hex', component: 'hex', title: 'Hex View', position: { referencePanel: 'disasm', direction: 'below' }, initialHeight: 240 });
   a.addPanel({ id: 'xrefs', component: 'xrefs', title: 'Xrefs', position: { referencePanel: 'hex', direction: 'within' } });
+  a.addPanel({ id: 'jobs', component: 'jobs', title: 'Jobs', position: { referencePanel: 'hex', direction: 'within' } });
+  a.getPanel('hex')?.api.setActive();
   a.addPanel({ id: 'agent', component: 'agent', title: 'Agent', position: { referencePanel: 'output', direction: 'below' }, initialHeight: 380 });
   a.addPanel({ id: 'patch', component: 'patch', title: 'Patch', position: { referencePanel: 'agent', direction: 'within' } });
   a.getPanel('agent')?.api.setActive();

@@ -17,6 +17,10 @@ export interface AgentConfig {
   endpoint: string; model: string; temperature: number; maxSteps: number;
   maxToolChars: number; hasApiKey: boolean;
 }
+export interface JobInfo {
+  id: string; addr: Hex; name: string; done: boolean; cancelled: boolean;
+  stored: boolean; elapsed: number; ok?: boolean; phase?: string;
+}
 export interface FunctionRow { addr: Hex; name: string; size: number; insns: number; demangled?: string }
 export interface Insn {
   addr: Hex; len: number; bytes: string; text: string; mnemonic: string;
@@ -144,6 +148,8 @@ export const api = {
   lift: (addr: bigint, o: LiftOptions) => req<{ job: string }>('POST', '/api/lift', { addr: hex(addr), ...o }),
   job: (id: string) => req<LiftResult | { done: false; elapsed: number; phase?: string }>('GET', `/api/jobs/${id}`),
   cancelJob: (id: string) => req<{ ok: boolean }>('DELETE', `/api/jobs/${id}`),
+  /** Lift jobs that ran or run in the background (newest last). */
+  jobs: () => req<JobInfo[]>('GET', '/api/jobs'),
   getExtra: (key: string) => req<any>('GET', `/api/extra?key=${encodeURIComponent(key)}`),
   setExtra: (key: string, value: unknown) => req<any>('POST', `/api/extra?key=${encodeURIComponent(key)}`, value),
   agentConfig: () => req<AgentConfig>('GET', '/api/agent/config'),

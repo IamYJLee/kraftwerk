@@ -2487,8 +2487,9 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
                      const std::string &diagText) {
   x86::LiftOptions opts;
   opts.stubUntranslatable = true;
-  if (image.arch() == BinaryImage::Arch::AArch64 && !req.resolve) {
-    if (failed(a64::liftFunction(module, image, req.addr, name, opts))) {
+  if (image.arch() != BinaryImage::Arch::X86_64 &&
+      image.arch() != BinaryImage::Arch::X86_32 && !req.resolve) {
+    if (failed(x86::liftForImage(module, image, req.addr, name, opts))) {
       res.error = diagText.empty() ? "lifting failed" : diagText;
       return false;
     }
@@ -2638,11 +2639,16 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
       res.error = "unknown calling convention '" + req.abi + "'";
       return finish();
     }
-    bool a64 = image.arch() == BinaryImage::Arch::AArch64;
-    if (auto ca = common::conventionArch(*conv);
-        ca && (*ca == common::Arch::AArch64) != a64) {
+    common::Arch ia = image.arch() == BinaryImage::Arch::AArch64
+                          ? common::Arch::AArch64
+                      : image.arch() == BinaryImage::Arch::ARM
+                          ? common::Arch::ARM
+                      : image.arch() == BinaryImage::Arch::X86_32
+                          ? common::Arch::X86_32
+                          : common::Arch::X86_64;
+    if (auto ca = common::conventionArch(*conv); ca && *ca != ia) {
       res.error = "calling convention '" + req.abi + "' does not belong to " +
-                  (a64 ? "AArch64" : "x86-64") + " code";
+                  common::archInfo(ia).name.str() + " code";
       return finish();
     }
   }

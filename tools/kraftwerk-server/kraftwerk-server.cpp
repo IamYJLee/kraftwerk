@@ -222,6 +222,9 @@ struct Job {
   LiftResult result;
   /// The finished response, from the project database (a stored lift).
   std::string stored;
+  /// The lift's key (address and options): a second request for a running
+  /// key joins this job. The function's name for the jobs list.
+  std::string key, name;
 };
 
 json::Object liftResultJson(const Job &job);
@@ -2325,9 +2328,17 @@ void addRoutes(httplib::Server &svr) {
         job->stored = std::move(*stored);
         job->done = true;
       }
+    job->key = key;
+    job->name = lr.name;
     std::string id;
     {
       std::lock_guard<std::mutex> g(state.mu);
+      // The same lift is already running (the user came back to the
+      // function): join it.
+      if (!job->done && !fresh)
+        for (auto &[jid, j] : state.jobs)
+          if (j->key == key && !j->done && !j->cancel)
+            return sendJson(res, json::Object{{"job", jid}, {"joined", true}});
       id = std::to_string(state.nextJob++);
       state.jobs[id] = job;
       state.jobOrder.push_back(id);
@@ -2420,6 +2431,39 @@ void addRoutes(httplib::Server &svr) {
       consumeError(v.takeError());
     }
     sendJson(res, liftResultJson(*job));
+  });
+
+  // The lifts that ran or run in the background (newest last).
+  svr.Get("/api/jobs", [](const httplib::Request &, httplib::Response &res) {
+    json::Array arr;
+    std::lock_guard<std::mutex> g(state.mu);
+    auto now = std::chrono::steady_clock::now();
+    for (const std::string &id : state.jobOrder) {
+      auto it = state.jobs.find(id);
+      if (it == state.jobs.end())
+        continue;
+      Job &j = *it->second;
+      std::string phase;
+      {
+        std::lock_guard<std::mutex> g2(j.callees.mu);
+        phase = j.callees.phase;
+      }
+      json::Object o{{"id", id},
+                     {"addr", hex(j.addr)},
+                     {"name", j.name},
+                     {"done", j.done.load()},
+                     {"cancelled", j.cancel.load()},
+                     {"stored", !j.stored.empty()},
+                     {"elapsed", j.done && j.stored.empty()
+                                     ? j.result.seconds
+                                     : std::chrono::duration<double>(now - j.started).count()}};
+      if (j.done && j.stored.empty())
+        o["ok"] = j.result.ok;
+      if (!j.done && j.callees.running)
+        o["phase"] = "callees: " + phase;
+      arr.push_back(std::move(o));
+    }
+    sendJson(res, std::move(arr));
   });
 
   svr.Delete(R"(/api/jobs/(\d+))", [](const httplib::Request &req, httplib::Response &res) {

@@ -57,6 +57,7 @@ Session::open(const std::string &path) {
     return img.takeError();
   if (img->arch() != BinaryImage::Arch::X86_64 &&
       img->arch() != BinaryImage::Arch::X86_32 &&
+      img->arch() != BinaryImage::Arch::ARM &&
       img->arch() != BinaryImage::Arch::AArch64)
     return llvm::createStringError(
         "only x86-64, i386 and AArch64 binaries are supported");
