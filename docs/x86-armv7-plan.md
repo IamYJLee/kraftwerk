@@ -109,8 +109,17 @@ registers; exact x87 (f80).
     interworking, cbz, tbb/tbh, extends, bitfields, multiplies, division,
     exclusives). Surveys of the APKs' armeabi-v7a libraries: 1522 of 1839
     and 29 of 29 functions without gaps (VFP/NEON missing).
-  - Next: an ARM difftest (Unicorn ARM/Thumb) before going further, A32
-    addressing forms, VFP, NEON, Studio listing of ARM code.
+  - R3 difftest (`tools/kraftwerk-difftest/ArmDifftest.cpp`, state
+    wrapper `arm::StateLayout`): Unicorn Cortex-A15 in A32 or T32 per
+    function, image/stack/scratch below 4 GiB shared with the JIT, call
+    bridge, fault guard; `--abi=aapcs` compares r0/r1, r4-r11, sp, d8-d15.
+    It found: ubfx/sbfx width (MC stores width-1), A32 modified
+    immediates (kept encoded: rotate, carry), A32 addressing modes 2/3
+    (imm12, reg+shift, pre/post, halfword/dual), register-shifted
+    operands. `test/Lift/arm.test` (REQUIRES: arm): 12 functions exact
+    as Thumb-2 and A32, plain and with AAPCS + resolve.
+  - Next: forms mode for ARM (random encodings), the remaining integer
+    gaps (RBIT, A32 LDR_POST pc), VFP, NEON, Studio listing of ARM code.
 
 ## Material
 

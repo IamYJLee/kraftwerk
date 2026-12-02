@@ -19,6 +19,21 @@ namespace kraftwerk::arm {
 
 using common::LiftOptions;
 
+constexpr unsigned kNumGPRs = 15, kNumFlags = 5, kNumD = 32;
+constexpr unsigned kSp = 13, kLr = 14;
+enum class Flag : unsigned { N, Z, C, V, Q };
+
+/// The state wrapper's memory layout (`@name.state(ptr)`, difftest):
+/// r0-r14 as 8-byte containers, the flags as bytes, d0-d31, tpidruro.
+struct StateLayout {
+  static constexpr unsigned r(unsigned i) { return 8 * i; }
+  static constexpr unsigned flag(unsigned i) { return 120 + i; }
+  static constexpr unsigned d(unsigned i) { return 128 + 8 * i; }
+  static constexpr unsigned tpidr = 128 + 8 * kNumD;
+  static constexpr unsigned size = tpidr + 8;
+};
+
+
 std::unique_ptr<common::FrontEnd> createFrontEnd(const BinaryImage &image);
 
 mlir::FailureOr<mlir::func::FuncOp>

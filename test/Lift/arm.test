@@ -1,0 +1,24 @@
+# ARMv7 (lib/Target/ARM): exact against Unicorn (Cortex-A15) for Thumb-2
+# and A32 builds of the same code, with and without AAPCS stack promotion
+# and resolution. r0-r14, N Z C V Q, d0-d31, stack and scratch compared.
+# REQUIRES: arm
+# RUN: clang --target=armv7a-linux-gnueabi -mthumb -mcpu=cortex-a15 -mfloat-abi=soft -O2 -nostdlib -static -fuse-ld=lld -Wl,-e,0 -Wl,--image-base=0x10000 -fno-asynchronous-unwind-tables %S/../Inputs/arm/basic.c -o %t.thumb
+# RUN: clang --target=armv7a-linux-gnueabi -marm -mcpu=cortex-a15 -mfloat-abi=soft -O2 -nostdlib -static -fuse-ld=lld -Wl,-e,0 -Wl,--image-base=0x10000 -fno-asynchronous-unwind-tables %S/../Inputs/arm/basic.c -o %t.arm
+
+# RUN: kraftwerk-difftest %t.thumb --trials=100 --func=add3 --func=sum:ptr,small --func=callee --func=sw:small --func=mul64 --func=add64 --func=divs --func=bits --func=minmax --func=copy:ptr,ptr,small --func=sel --func=half:ptr,ptr | FileCheck %s
+# RUN: kraftwerk-difftest %t.arm --trials=100 --func=add3 --func=sum:ptr,small --func=callee --func=sw:small --func=mul64 --func=add64 --func=divs --func=bits --func=minmax --func=copy:ptr,ptr,small --func=sel --func=half:ptr,ptr | FileCheck %s
+# RUN: kraftwerk-difftest %t.thumb --abi=aapcs --resolve --trials=50 --func=add3 --func=sum:ptr,small --func=callee --func=sw:small --func=mul64 --func=add64 --func=divs --func=bits --func=minmax --func=copy:ptr,ptr,small --func=sel --func=half:ptr,ptr | FileCheck %s
+# RUN: kraftwerk-difftest %t.arm --abi=aapcs --resolve --trials=50 --func=add3 --func=sum:ptr,small --func=callee --func=sw:small --func=mul64 --func=add64 --func=divs --func=bits --func=minmax --func=copy:ptr,ptr,small --func=sel --func=half:ptr,ptr | FileCheck %s
+# CHECK: PASS add3
+# CHECK: PASS sum
+# CHECK: PASS callee
+# CHECK: PASS sw
+# CHECK: PASS mul64
+# CHECK: PASS add64
+# CHECK: PASS divs
+# CHECK: PASS bits
+# CHECK: PASS minmax
+# CHECK: PASS copy
+# CHECK: PASS sel
+# CHECK: PASS half
+# CHECK-NOT: FAIL

@@ -4,16 +4,13 @@
 #define KRAFTWERK_LIB_TARGET_ARM_SEMANTICS_H
 
 #include "kraftwerk/Target/ARM/Decoder.h"
+#include "kraftwerk/Target/ARM/Lifter.h"
 #include "kraftwerk/Target/Common/Lifter.h"
 #include "kraftwerk/Target/Common/SemCore.h"
 
 #include <array>
 
 namespace kraftwerk::arm {
-
-constexpr unsigned kNumGPRs = 15, kNumFlags = 5, kNumD = 32;
-constexpr unsigned kSp = 13, kLr = 14;
-enum class Flag : unsigned { N, Z, C, V, Q };
 
 struct MachineState {
   std::array<mlir::Value, kNumGPRs> r;

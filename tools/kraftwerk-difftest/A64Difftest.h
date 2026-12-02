@@ -30,6 +30,9 @@ int runA64Functions(mlir::MLIRContext &ctx, const BinaryImage &image,
                     llvm::ArrayRef<std::string> funcs, const A64Options &o);
 /// --forms --arch=aarch64.
 int runA64Forms(mlir::MLIRContext &ctx, const A64Options &o);
+/// ARMv7 functions (ArmDifftest.cpp; with an LLVM that has the ARM target).
+int runArmFunctions(mlir::MLIRContext &ctx, const BinaryImage &image,
+                    llvm::ArrayRef<std::string> funcs, const A64Options &o);
 
 } // namespace kraftwerk
 

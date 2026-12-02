@@ -401,6 +401,92 @@ bool SemBuilder::lift(uint64_t at, bool t, unsigned sz, const llvm::MCInst &mi,
     return true;
   }
 
+  // A32 loads and stores (addressing modes 2 and 3 pack the offset).
+  if (!thumb) {
+    llvm::StringRef n = name;
+    bool isLoad = n.starts_with("LDR"), isStore = n.starts_with("STR");
+    if ((isLoad || isStore) && !n.contains("EX") && !n.contains("pci") &&
+        !n.ends_with("lit")) {
+      llvm::StringRef rest = n.drop_front(3);
+      unsigned w = 32;
+      bool sign = false, dual = false, am3 = false;
+      if (rest.consume_front("SB")) { w = 8; sign = true; am3 = true; }
+      else if (rest.consume_front("SH")) { w = 16; sign = true; am3 = true; }
+      else if (rest.consume_front("H")) { w = 16; am3 = true; }
+      else if (rest.consume_front("D")) { dual = true; am3 = true; }
+      else if (rest.consume_front("B")) w = 8;
+      bool pre = rest.contains("_PRE"), post = rest.contains("_POST");
+      bool i12 = rest == "i12";
+      // Operands: Rt [Rt2] [Rn_wb] Rn (imm12 | Rm am2/am3 opc); stores with
+      // writeback put Rn_wb first.
+      unsigned k = 0, rt, rt2 = 0, rn;
+      if (isStore && (pre || post)) {
+        k = 1; // Rn_wb
+        rt = k++;
+        if (dual)
+          rt2 = k++;
+        rn = k++;
+      } else {
+        rt = k++;
+        if (dual)
+          rt2 = k++;
+        if (pre || post)
+          ++k;
+        rn = k++;
+      }
+      Value base = R(rn);
+      Value offset;
+      if (i12) {
+        offset = c32(imm(k));
+      } else if (am3) {
+        // Rm (or no register) and opc: imm8 | sub << 8.
+        int64_t opc = imm(k + 1);
+        bool subtract = (opc >> 8) & 1;
+        Value o = regOf(k).kind == RegRef::GPR ? R(k) : c32(opc & 0xff);
+        offset = subtract ? sub(c32(0), o) : o;
+      } else if (rest.ends_with("_IMM") && !op(k).isReg()) {
+        // STR_PRE_IMM etc.: one immediate operand (am2 opc).
+        int64_t opc = imm(k);
+        bool subtract = (opc >> 12) & 1;
+        offset = c32(subtract ? -(opc & 0xfff) : (opc & 0xfff));
+      } else {
+        // Rm (or no register) and am2 opc: imm12/shift amount | sub << 12 |
+        // shift type << 13.
+        int64_t opc = imm(k + 1);
+        bool subtract = (opc >> 12) & 1;
+        Value o;
+        if (regOf(k).kind == RegRef::GPR) {
+          unsigned amt = unsigned(opc & 0xfff) & 31;
+          unsigned type = unsigned(opc >> 13) & 7;
+          Value carry;
+          o = shiftImm(R(k), int64_t(type ? type : 2) | (int64_t(amt) << 3),
+                       carry);
+        } else {
+          o = c32(opc & 0xfff);
+        }
+        offset = subtract ? sub(c32(0), o) : o;
+      }
+      Value a = post ? base : add(base, offset);
+      bool fromSP = regOf(rn).kind == RegRef::GPR && regOf(rn).idx == kSp && post;
+      if (isLoad) {
+        Value v = loadW(dual ? 32 : w, sign, a);
+        Value v2 = dual ? loadW(32, false, add(a, c32(4))) : Value();
+        if (pre || post)
+          writeReg(regOf(rn), post ? add(base, offset) : a);
+        writeReg(regOf(rt), v, fromSP);
+        if (dual)
+          setR(rt2, v2);
+      } else {
+        storeW(dual ? 32 : w, a, R(rt));
+        if (dual)
+          storeW(32, add(a, c32(4)), R(rt2));
+        if (pre || post)
+          writeReg(regOf(rn), post ? add(base, offset) : a);
+      }
+      return true;
+    }
+  }
+
   // Loads and stores.
   {
     llvm::StringRef n = name;
@@ -561,7 +647,7 @@ bool SemBuilder::lift(uint64_t at, bool t, unsigned sz, const llvm::MCInst &mi,
     return true;
   }
   if (hasName({"t2UBFX", "t2SBFX", "UBFX", "SBFX"})) {
-    unsigned lsb = unsigned(imm(2)), width = unsigned(imm(3));
+    unsigned lsb = unsigned(imm(2)), width = unsigned(imm(3)) + 1; // width - 1 in MC
     Value v = R(1);
     Value f = slice(v, lsb, std::min(width, 32 - lsb));
     setR(0, name.contains("SBFX") ? sext(32, f) : zext(32, f));
@@ -667,11 +753,38 @@ bool SemBuilder::lift(uint64_t at, bool t, unsigned sz, const llvm::MCInst &mi,
       if (at >= src.size())
         return c32(0);
       unsigned k = src[at];
-      if (op(k).isImm())
-        return c32(imm(k));
+      if (op(k).isImm()) {
+        int64_t v = imm(k);
+        // A32 modified immediates stay encoded (8 bits rotated right by
+        // twice the top 4 bits); the carry is bit 31 when rotated.
+        if (!thumb && (name.ends_with("ri") || name == "MOVi" || name == "MVNi")) {
+          uint32_t i8 = uint32_t(v) & 0xff, rot = 2 * ((uint32_t(v) >> 8) & 15);
+          uint32_t x = rot ? (i8 >> rot) | (i8 << (32 - rot)) : i8;
+          if (rot)
+            carry = cst(int64_t(x >> 31), 1);
+          return c32(x);
+        }
+        return c32(v);
+      }
       Value v = R(k);
+      // Shift by register (A32 "rsr"/"sr"): Rm, Rs, shift type.
+      if (at + 2 < src.size() && (name.ends_with("rsr") || name.ends_with("sr")) &&
+          op(src[at + 1]).isReg()) {
+        Value amt = and_(R(src[at + 1]), c32(0xff));
+        unsigned type = unsigned(imm(src[at + 2])) & 7;
+        Value big = ult(c32(31), amt);
+        Value a31 = and_(amt, c32(31));
+        switch (type) {
+        case 2: v = select(big, c32(0), shl(v, a31)); break;
+        case 3: v = select(big, c32(0), lshr(v, a31)); break;
+        case 1: v = ashr(v, select(big, c32(31), amt)); break;
+        default: v = ror(v, a31); break;
+        }
+        return v;
+      }
       if (at + 1 < src.size() && op(src[at + 1]).isImm() &&
-          (name.ends_with("rs") || name.ends_with("rsi")))
+          (name.ends_with("rs") || name.ends_with("rsi") ||
+           name.ends_with("si")))
         v = shiftImm(v, imm(src[at + 1]), carry);
       return v;
     };

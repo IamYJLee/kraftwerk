@@ -48,6 +48,9 @@ llvm_config.with_system_environment(["ANDROID_HOME", "ANDROID_SDK_ROOT"])
 
 if getattr(config, "kraftwerk_have_simba", False):
     config.available_features.add("simba")
+# ARMv7 front end (an LLVM with the ARM target).
+if getattr(config, "kraftwerk_have_arm", False):
+    config.available_features.add("arm")
 
 # The difftest runs VEX code on this CPU (Unicorn cannot execute it).
 def host_cpu_flags():

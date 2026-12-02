@@ -32,9 +32,9 @@ export function JobsPane() {
       <div className="pane-body mono">
         {jobs.length === 0 ? <div className="empty">Lifts run here in the background.</div> :
           [...jobs].reverse().map((j) => (
-            <div key={j.id} className="vrow" style={{ display: 'flex', gap: 8, padding: '0 6px', cursor: 'pointer' }}
+            <div key={j.id} className="xrow link" style={{ gap: 8, alignItems: 'center' }}
                  onClick={() => openFunction(big(j.addr))} title="Open the function">
-              <span style={{ color: 'var(--func)', flex: 1, overflow: 'hidden', textOverflow: 'ellipsis' }}>{j.name}</span>
+              <span style={{ color: 'var(--func)', flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>{j.name}</span>
               <span style={{ color: 'var(--fg-dim)' }}>{j.addr}</span>
               <span style={{ color: !j.done && !j.cancelled ? 'var(--accent)' : j.ok === false ? 'var(--danger)' : 'var(--fg-dim)', minWidth: 150 }}>{status(j)}</span>
               {!j.done && !j.cancelled &&

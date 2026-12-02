@@ -15,6 +15,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/Matchers.h"
 #include "llvm/MC/MCInstrDesc.h"
 
@@ -39,7 +40,7 @@ public:
   Status lift(common::LiftContext &ctx, const common::InsnInfo &info,
               SmallVectorImpl<Value> &state, Terminator &term,
               std::string &err) override;
-  void emitStateWrapper(ModuleOp, func::FuncOp) override {}
+  void emitStateWrapper(ModuleOp module, func::FuncOp fn) override;
 
 private:
   struct Decoded1;
@@ -254,6 +255,50 @@ ArmFrontEnd::liftPredicated(common::LiftContext &ctx,
     break;
   }
   return Status::Done;
+}
+
+/// `@name.state(%p: !llvm.ptr)`: load the state (StateLayout), call, store.
+void ArmFrontEnd::emitStateWrapper(ModuleOp module, func::FuncOp fn) {
+  MLIRContext *ctx = module.getContext();
+  OpBuilder b(ctx);
+  b.setInsertionPointAfter(fn);
+  Location loc = fn.getLoc();
+  auto ptrTy = LLVM::LLVMPointerType::get(ctx);
+  auto wrapper = func::FuncOp::create(
+      b, loc, (fn.getName() + ".state").str(), b.getFunctionType({ptrTy}, {}));
+  Block *blk = wrapper.addEntryBlock();
+  b.setInsertionPointToStart(blk);
+  Value base = blk->getArgument(0);
+  auto at = [&](unsigned off) -> Value {
+    return LLVM::GEPOp::create(b, loc, ptrTy, b.getI8Type(), base,
+                               ArrayRef<LLVM::GEPArg>{int32_t(off)});
+  };
+  Type i64 = b.getI64Type();
+  SmallVector<Value> args;
+  for (unsigned i = 0; i < kNumGPRs; ++i)
+    args.push_back(LLVM::LoadOp::create(b, loc, i64, at(StateLayout::r(i))));
+  for (unsigned i = 0; i < kNumFlags; ++i) {
+    Value byte =
+        LLVM::LoadOp::create(b, loc, b.getI8Type(), at(StateLayout::flag(i)));
+    args.push_back(arith::TruncIOp::create(b, loc, b.getI1Type(), byte));
+  }
+  for (unsigned i = 0; i < kNumD; ++i)
+    args.push_back(LLVM::LoadOp::create(b, loc, i64, at(StateLayout::d(i))));
+  args.push_back(LLVM::LoadOp::create(b, loc, i64, at(StateLayout::tpidr)));
+  args.push_back(mach::UndefOp::create(b, loc, mach::MemType::get(ctx)));
+  auto call = func::CallOp::create(b, loc, fn, args);
+  unsigned r = 0;
+  for (unsigned i = 0; i < kNumGPRs; ++i)
+    LLVM::StoreOp::create(b, loc, call.getResult(r++), at(StateLayout::r(i)));
+  for (unsigned i = 0; i < kNumFlags; ++i) {
+    Value byte =
+        arith::ExtUIOp::create(b, loc, b.getI8Type(), call.getResult(r++));
+    LLVM::StoreOp::create(b, loc, byte, at(StateLayout::flag(i)));
+  }
+  for (unsigned i = 0; i < kNumD; ++i)
+    LLVM::StoreOp::create(b, loc, call.getResult(r++), at(StateLayout::d(i)));
+  LLVM::StoreOp::create(b, loc, call.getResult(r++), at(StateLayout::tpidr));
+  func::ReturnOp::create(b, loc);
 }
 
 } // namespace

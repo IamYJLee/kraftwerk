@@ -2441,6 +2441,12 @@ int main(int argc, char **argv) {
     errs() << toString(image.takeError()) << "\n";
     return 2;
   }
+#ifdef KRAFTWERK_HAVE_ARM
+  if (image->arch() == BinaryImage::Arch::ARM)
+    return runArmFunctions(ctx, *image,
+                           std::vector<std::string>(funcs.begin(), funcs.end()),
+                           a64);
+#endif
   if (image->arch() == BinaryImage::Arch::AArch64) {
     if (emulateLoaderOpt || bridgeCalls || reference != "unicorn") {
       errs() << "AArch64: --emulate-loader, --bridge-calls (always on) and "
