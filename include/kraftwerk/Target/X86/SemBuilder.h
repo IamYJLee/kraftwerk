@@ -40,6 +40,8 @@ public:
 
   /// The constant target of the call this instruction makes, if any.
   std::optional<uint64_t> callTarget() const;
+  /// The constant slot an indirect call loads its target from (an import).
+  std::optional<uint64_t> callSlot() const;
   /// Bytes the callee pops besides the return address (stdcall `ret N`):
   /// recorded on the call as `kraftwerk.pops`.
   unsigned callPops = 0;

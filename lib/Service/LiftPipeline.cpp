@@ -483,6 +483,27 @@ specialValues(const common::ArchInfo &a) {
   return {{38, "__kraftwerk_fsbase"}, {39, "__kraftwerk_gsbase"}};
 }
 
+/// i386: the bytes an imported callee pops (stdcall Win32 APIs, from their
+/// prototypes; see x86::setImportPopsHook), for a call target that loads
+/// an import slot.
+std::function<unsigned(Value)> importCallPops(const BinaryImage &image) {
+  return [&image](Value target) -> unsigned {
+    Value t = target;
+    while (true) {
+      if (auto e = t.getDefiningOp<arith::ExtUIOp>())
+        t = e.getIn();
+      else
+        break;
+    }
+    auto ld = t.getDefiningOp<mach::LoadOp>();
+    APInt c;
+    if (!ld || !matchPattern(ld.getAddr(), m_ConstantInt(&c)))
+      return 0;
+    auto name = image.importAt(c.getZExtValue());
+    return name ? x86::importPops(*name) : 0;
+  };
+}
+
 /// `base + c` with base == `v0`: c, else nullopt. i386 addresses are the
 /// low 32 bits (masked, or truncated and widened) of base + c, at every
 /// step.
@@ -1178,7 +1199,9 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
         !(i == rsp && sig.ownStack) && !(special(0) == i && sig.fsGlobal) &&
         !(special(1) == i && sig.gsGlobal) && !defaultCw(i)) {
       sig.params.push_back(i);
-      if (i != rsp)
+      // i386 fastcall (ecx, edx) and thiscall (ecx) pass arguments there.
+      bool regArg = arch->arch == common::Arch::X86_32 && (i == 1 || i == 2);
+      if (i != rsp && !regArg)
         incomplete("reads " + valueName(i) + " on entry");
     }
 
@@ -1293,6 +1316,9 @@ bool addCWrapper(llvm::Module &m, const std::string &name,
   for (unsigned j = 0; j < sig.params.size(); ++j) {
     llvm::Type *t = j < sig.paramTypes.size() ? cType(sig.paramTypes[j].second)
                                               : nullptr;
+    // i386 registers hold 32-bit values.
+    if (!t && arch.arch == common::Arch::X86_32 && sig.params[j] < 16)
+      t = llvm::Type::getInt32Ty(ctx);
     types.push_back(t ? t : st->getFunctionType()->getParamType(sig.params[j]));
   }
   // Stack slots as parameters (i386): the prototype's (pointers as 32-bit
@@ -1525,7 +1551,20 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
   };
   auto fromStack = [&](llvm::Type *ty) -> llvm::Value * {
     llvm::Value *at = b.CreateAdd(
-        state(kSp), b.getInt64(firstSlot + archI.pointerBytes * slot++));
+        state(kSp), b.getInt64(firstSlot + archI.pointerBytes * slot));
+    if (archI.pointerBytes == 4) {
+      // i386: 4-byte slots; a pointer is a 32-bit value, a double or a
+      // 64-bit integer takes two slots.
+      unsigned size = ty->isPointerTy() ? 4 : ty->getPrimitiveSizeInBits() / 8;
+      slot += std::max(1u, (size + 3) / 4);
+      if (ty->isPointerTy())
+        return b.CreateIntToPtr(
+            b.CreateZExt(b.CreateLoad(b.getInt32Ty(), b.CreateIntToPtr(at, ptr)),
+                         i64),
+            ty);
+      return b.CreateLoad(ty, b.CreateIntToPtr(at, ptr));
+    }
+    ++slot;
     return b.CreateLoad(ty, b.CreateIntToPtr(at, ptr));
   };
   for (const CType &t : params) {
@@ -2105,17 +2144,23 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
         name = "sub_" + llvm::utohexstr(a, true);
       if (callees)
         s = callees(a);
-    } else if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(target)) {
-      // call [slot]: an import.
+    } else if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(
+                   llvm::isa<llvm::ZExtInst>(target)
+                       ? llvm::cast<llvm::ZExtInst>(target)->getOperand(0)
+                       : target)) {
+      // call [slot]: an import (i386: the 32-bit slot widened).
       llvm::Value *p = ld->getPointerOperand();
+      bool win32 = archI.arch == common::Arch::X86_32 && image.isPE();
       if (auto *ce = llvm::dyn_cast<llvm::ConstantExpr>(p))
         if (ce->getOpcode() == llvm::Instruction::IntToPtr)
           if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0)))
             if (auto imp = image.importAt(k->getZExtValue())) {
               name = sanitize(*imp);
-              s = importSummary(*imp, conv);
+              s = importSummary(*imp, conv, win32);
               if (conv != Convention::None)
-                if (auto proto = PrototypeDB::forConvention(conv).function(*imp))
+                if (auto proto = PrototypeDB::forConvention(
+                                     win32 ? Convention::Win64 : conv)
+                                     .function(*imp))
                   if (typedImportCall(c, *proto, conv,
                                       proto->source.find("mangling") != std::string::npos
                                           ? proto->name
@@ -2372,6 +2417,8 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
       ro.stack.entryAlign = 16;
       ro.stack.entryBias = 12;
     }
+    if (image.arch() == BinaryImage::Arch::X86_32)
+      ro.stack.callPops = importCallPops(image);
 #ifdef KRAFTWERK_HAVE_SIMBA
     if (req.mba) {
       ro.proveCondition = mba::proveConstantCondition;
@@ -2416,6 +2463,8 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
       po.entryAlign = 16;
       po.entryBias = 12;
     }
+    if (image.arch() == BinaryImage::Arch::X86_32)
+      po.callPops = importCallPops(image);
 #ifdef KRAFTWERK_HAVE_SIMBA
     if (req.mba)
       po.proveStackOffset = mba::proveStackOffset;
@@ -2584,14 +2633,25 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
     if (!addCWrapper(*llmod, name, *csig, base, req.addr, err))
       res.diagnostics.push_back({0, "note", err});
     else {
-      std::string proto = (csig->returnsRax        ? "i64 "
-                           : csig->returnsFP == 64 ? "double "
-                           : csig->returnsFP == 32 ? "float "
-                                                   : "void ") +
-                          name + "(";
+      std::string proto =
+          (csig->returnsRax ? (csig->arch->pointerBytes == 4 ? "i32 " : "i64 ")
+           : csig->returnsFP == 80 ? "long double "
+           : csig->returnsFP == 64 ? "double "
+           : csig->returnsFP == 32 ? "float "
+                                   : "void ") +
+          name + "(";
+      unsigned np = 0;
       for (unsigned j = 0; j < csig->params.size(); ++j)
-        proto += (j ? ", " : "") +
-                 csig->arch->valueName(csig->params[j]);
+        proto += (np++ ? ", " : "") + csig->arch->valueName(csig->params[j]);
+      // i386 stack parameters: their names, else the slot offsets.
+      if (!csig->stackParamTypes.empty()) {
+        for (auto &[pn, t] : csig->stackParamTypes)
+          proto += (np++ ? ", " : "") + t.spelling + (pn.empty() ? "" : " " + pn);
+      } else {
+        for (unsigned j = 0; j < csig->stackParams; ++j)
+          proto += (np++ ? ", " : "") +
+                   ("[esp+" + std::to_string(4 + 4 * j) + "]");
+      }
       res.diagnostics.push_back({0, "note", "C signature: " + proto + ")"});
       if (!csig->prototype.empty())
         res.diagnostics.push_back(
@@ -2893,10 +2953,14 @@ CallSummary service::summaryFromPrototype(const Prototype &p,
 }
 
 std::optional<CallSummary> service::importSummary(llvm::StringRef name,
-                                                  x86::Convention conv) {
-  // Prototypes from the platform headers (or the C++ mangling).
+                                                  x86::Convention conv,
+                                                  bool windows) {
+  // Prototypes from the platform headers (or the C++ mangling); Win32
+  // (cdecl/stdcall) from the Windows headers.
   if (conv != x86::Convention::None)
-    if (auto p = PrototypeDB::forConvention(conv).function(name))
+    if (auto p = PrototypeDB::forConvention(windows ? x86::Convention::Win64
+                                                    : conv)
+                     .function(name))
       return summaryFromPrototype(*p, conv);
   // Windows API prototypes: integer/pointer argument count and whether a
   // value is returned. Arguments past the fourth are on the stack (win64).

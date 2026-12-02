@@ -20,6 +20,7 @@
 #include "llvm/Support/FormatVariadic.h"
 
 #include <map>
+#include <mutex>
 
 using namespace mlir;
 using namespace kraftwerk;
@@ -100,6 +101,12 @@ bool unsupportedEvex(const Insn &in) {
       return true;
   }
   return false;
+}
+
+std::mutex importPopsMu;
+std::function<unsigned(llvm::StringRef)> &importPopsHook() {
+  static std::function<unsigned(llvm::StringRef)> h;
+  return h;
 }
 
 class X86FrontEnd : public common::FrontEnd {
@@ -309,10 +316,15 @@ common::FrontEnd::Status X86FrontEnd::lift(common::LiftContext &ctx,
              !liftInstruction(sb, in.insn.mnemonic)) {
     return Status::NoSemantics;
   }
-  // i386 callees that pop their arguments (stdcall, fastcall: `ret N`).
-  if (mode32)
+  // i386 callees that pop their arguments (stdcall, fastcall: `ret N`),
+  // imports through their prototypes.
+  if (mode32) {
     if (auto t = sb.callTarget())
       sb.callPops = calleePops(*t);
+    else if (auto slot = sb.callSlot())
+      if (auto name = img->importAt(*slot))
+        sb.callPops = x86::importPops(*name);
+  }
   if (failed(sb.finish())) {
     err = sb.error();
     return Status::Failed;
@@ -450,4 +462,15 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunction(ModuleOp module,
                                                  const LiftOptions &options) {
   X86FrontEnd fe(image);
   return common::liftFunction(fe, module, image, entry, name, options);
+}
+
+void kraftwerk::x86::setImportPopsHook(
+    std::function<unsigned(llvm::StringRef)> hook) {
+  std::lock_guard<std::mutex> g(importPopsMu);
+  importPopsHook() = std::move(hook);
+}
+
+unsigned kraftwerk::x86::importPops(llvm::StringRef name) {
+  std::lock_guard<std::mutex> g(importPopsMu);
+  return importPopsHook() ? importPopsHook()(name) : 0;
 }

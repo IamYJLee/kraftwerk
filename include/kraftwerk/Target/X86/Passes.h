@@ -55,6 +55,10 @@ struct PromoteStackOptions {
   /// at known offsets.
   unsigned entryAlign = 0;
   int64_t entryBias = 0;
+  /// Bytes a call's callee pops besides the return address when the call
+  /// carries no `kraftwerk.pops` (i386 imports: the target is a load from
+  /// an import slot once state pruning has forwarded the register).
+  std::function<unsigned(mlir::Value target)> callPops;
   /// Leaves of a stack-derived expression, for proveStackOffset: 0 = not
   /// a stack address (any value), 1 = entry sp + `off`, 2 = unknown.
   using LeafKind = std::function<int(mlir::Value leaf, int64_t &off)>;

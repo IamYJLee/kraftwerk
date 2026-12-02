@@ -267,6 +267,15 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
           (void)errorToBool(sym.getOrdinal(ord));
           n = (dll + "!#" + Twine(ord)).str();
         }
+        // i386 stdcall decorations (Sleep@4) are not part of the API name.
+        if (img.archKind == Arch::X86_32) {
+          StringRef nm = n;
+          size_t at = nm.rfind('@');
+          unsigned bytes;
+          if (at != StringRef::npos && at > nm.find('!') + 1 &&
+              !nm.drop_front(at + 1).getAsInteger(10, bytes))
+            n = nm.take_front(at).str();
+        }
         StringRef fn = StringRef(n).rsplit('!').second;
         if (fn == "VirtualProtect" || fn == "VirtualProtectEx" ||
             fn == "NtProtectVirtualMemory" || fn == "ZwProtectVirtualMemory")

@@ -43,7 +43,8 @@ struct Prototype;
 /// C++ mangled name): from the platform header prototypes (see
 /// Prototypes.h), else a small built-in Windows API table.
 std::optional<CallSummary> importSummary(llvm::StringRef name,
-                                         x86::Convention conv);
+                                         x86::Convention conv,
+                                         bool windows = false);
 
 /// Argument registers, stack slots and rax return of a C prototype under
 /// `conv` (Win64 assigns registers by position, SysV per class).

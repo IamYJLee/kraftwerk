@@ -473,6 +473,8 @@ private:
       int64_t pops = 0;
       if (auto p = call->getAttrOfType<IntegerAttr>("kraftwerk.pops"))
         pops = p.getInt();
+      else if (opts.callPops)
+        pops = opts.callPops(call.getTarget());
       Value pushed = arith::ConstantIntOp::create(
           b, call.getLoc(), arch->callPushBytes + pops, 64);
       Value after = arith::AddIOp::create(b, call.getLoc(),
@@ -1466,7 +1468,8 @@ struct PromoteStackPass
   PromoteStackPass(const PromoteStackPass &other)
       : PassWrapper(other), onResult(other.onResult),
         proveStackOffset(other.proveStackOffset),
-        entryAlign(other.entryAlign), entryBias(other.entryBias) {}
+        entryAlign(other.entryAlign), entryBias(other.entryBias),
+        callPops(other.callPops) {}
   explicit PromoteStackPass(const PromoteStackOptions &o) {
     convention = common::conventionName(o.convention).str();
     stackArgBytes = o.stackArgBytes;
@@ -1474,12 +1477,14 @@ struct PromoteStackPass
     proveStackOffset = o.proveStackOffset;
     entryAlign = o.entryAlign;
     entryBias = o.entryBias;
+    callPops = o.callPops;
   }
 
   std::function<void(StringRef, StringRef, unsigned)> onResult;
   decltype(PromoteStackOptions::proveStackOffset) proveStackOffset;
   unsigned entryAlign = 0;
   int64_t entryBias = 0;
+  std::function<unsigned(mlir::Value)> callPops;
 
   StringRef getArgument() const override { return "x86-promote-stack"; }
   StringRef getDescription() const override {
@@ -1504,8 +1509,9 @@ struct PromoteStackPass
       getOperation().emitError("unknown convention '") << convention << "'";
       return signalPassFailure();
     }
-    PromoteStackOptions o{*conv, stackArgBytes, onResult, entryAlign,
-                          entryBias, proveStackOffset};
+    PromoteStackOptions o{*conv,     stackArgBytes, onResult,
+                          entryAlign, entryBias,     callPops,
+                          proveStackOffset};
     Promoter(getOperation(), o).run();
   }
 };

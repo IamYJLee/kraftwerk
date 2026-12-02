@@ -28,6 +28,7 @@
 # X87: PASS conv
 
 # RUN: kraftwerk-server %t.basic --tool=lift --tool-args='{"addr":"add3","view":"c"}' | FileCheck %s --check-prefix=ADD3
+# ADD3: C signature: i32 add3([esp+4], [esp+8], [esp+12])
 # ADD3: uint32_t add3(uint32_t arg1, uint32_t arg2, uint32_t arg3) {
 # ADD3-NEXT: return arg3 * arg2 + arg1;
 
@@ -72,3 +73,17 @@
 # LSUM: return arg1 * 120;
 # RUN: kraftwerk-server %t.pic --tool=lift --tool-args='{"addr":"bump","view":"c"}' | FileCheck %s --check-prefix=BUMP
 # BUMP: *(uint32_t *)0x{{[0-9a-f]+}} = *(uint32_t *)0x{{[0-9a-f]+}} + arg1;
+
+# Win32 imports: stdcall APIs pop their arguments (from the Windows
+# prototypes, also when the target is a register loaded once from the
+# import slot), and calls are typed and named from the prototypes.
+# RUN: printf 'LIBRARY kernel32.dll\nEXPORTS\nSleep@4\nGetTickCount@0\n' > %t.def
+# RUN: llvm-dlltool -m i386 -d %t.def -l %t.k32.lib
+# RUN: clang --target=i686-pc-windows-msvc -O2 -c %S/../Inputs/i386/imports.c -o %t.imp.obj
+# RUN: lld-link /dll /noentry /nodefaultlib /out:%t.imp.dll %t.imp.obj %t.k32.lib
+# RUN: kraftwerk-server %t.imp.dll --tool=lift --tool-args='{"addr":"waitsum","view":"c"}' | FileCheck %s --check-prefix=IMP
+# IMP: C signature: i32 waitsum([esp+4], [esp+8])
+# IMP: Sleep(arg1);
+# IMP-NEXT: uint32_t ret = GetTickCount();
+# IMP-NEXT: Sleep(arg2);
+# IMP-NEXT: return arg1 * 3 + arg2 + ret;

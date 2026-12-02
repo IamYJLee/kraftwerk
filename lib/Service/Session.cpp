@@ -1,6 +1,8 @@
 //===- Session.cpp - A loaded binary for the UI and the agent -------------===//
 
 #include "kraftwerk/Service/Session.h"
+#include "kraftwerk/Service/Prototypes.h"
+#include "kraftwerk/Target/X86/Lifter.h"
 #include "kraftwerk/Service/JNI.h"
 #include "kraftwerk/Service/DexSession.h"
 #include "llvm/Support/FileSystem.h"
@@ -19,8 +21,37 @@
 using namespace kraftwerk;
 using namespace kraftwerk::service;
 
+namespace {
+/// i386 import pop counts from the Windows prototypes: WINAPI functions
+/// are stdcall (they pop their arguments), the C runtime and variadic
+/// functions cdecl.
+unsigned win32ImportPops(llvm::StringRef import) {
+  llvm::StringRef dll = import.split('!').first.lower();
+  std::string d = dll.lower();
+  if (llvm::StringRef(d).starts_with("msvcr") ||
+      llvm::StringRef(d).starts_with("ucrtbase") ||
+      llvm::StringRef(d).starts_with("api-ms-win-crt") ||
+      llvm::StringRef(d).starts_with("vcruntime") || !import.contains('!'))
+    return 0;
+  auto p = PrototypeDB::forConvention(x86::Convention::Win64).function(import);
+  if (!p || p->variadic)
+    return 0;
+  unsigned bytes = 0;
+  for (auto &[n, t] : p->params) {
+    unsigned size = t.pointer ? 4 : t.size;
+    if (!size)
+      return 0; // unknown: better none than a wrong count
+    bytes += (size + 3) / 4 * 4;
+  }
+  return bytes;
+}
+} // namespace
+
 llvm::Expected<std::unique_ptr<Session>>
 Session::open(const std::string &path) {
+  static std::once_flag popsOnce;
+  std::call_once(popsOnce,
+                 [] { x86::setImportPopsHook(win32ImportPops); });
   auto img = BinaryImage::load(path);
   if (!img)
     return img.takeError();

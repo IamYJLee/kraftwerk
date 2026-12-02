@@ -109,6 +109,19 @@ LogicalResult SemBuilder::finish() {
   return success();
 }
 
+std::optional<uint64_t> SemBuilder::callSlot() const {
+  if (!pendingCall)
+    return std::nullopt;
+  Value t = pendingCall;
+  if (auto e = t.getDefiningOp<arith::ExtUIOp>())
+    t = e.getIn();
+  auto ld = t.getDefiningOp<mach::LoadOp>();
+  APInt c;
+  if (ld && matchPattern(ld.getAddr(), m_ConstantInt(&c)))
+    return c.getZExtValue();
+  return std::nullopt;
+}
+
 std::optional<uint64_t> SemBuilder::callTarget() const {
   if (!pendingCall)
     return std::nullopt;

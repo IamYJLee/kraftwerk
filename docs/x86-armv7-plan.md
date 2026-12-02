@@ -73,10 +73,16 @@ registers; exact x87 (f80).
   caller's esp. PE32 loads; Win32 decorations (_f@8, @f@12) resolve
   undecorated and print as C names. The difftest's call bridge and native
   fault guard work in 32-bit mode.
-- Next: fastcall/thiscall parameters (ecx/edx show as registers), the
-  `; C signature:` line for stack parameters, prototypes for Win32 imports
-  (stdcall pops of imports), JNIEnv function table prototypes (calls
-  through env), RELRO for x86-64 (behind the baseline check), then ARMv7.
+- fastcall/thiscall: ecx/edx read on entry are 32-bit parameters; the
+  `; C signature:` line lists stack parameters (names from prototypes).
+- Win32 imports: stdcall pop counts from the Windows prototypes
+  (`x86::setImportPopsHook`, set by Session; C runtime DLLs and variadic
+  functions pop nothing), at lift time for `call [slot]` and in stack
+  promotion (`PromoteStackOptions::callPops`) for targets that become an
+  import slot load after state pruning (`call esi`); calls typed from the
+  Windows headers; `@N` decorations dropped from import names.
+- Next: JNIEnv function table prototypes (calls through env), RELRO for
+  x86-64 (behind the baseline check), then ARMv7.
 
 ## Material
 
