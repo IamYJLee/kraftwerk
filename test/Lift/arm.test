@@ -22,3 +22,46 @@
 # CHECK: PASS sel
 # CHECK: PASS half
 # CHECK-NOT: FAIL
+
+# VFP and NEON (softfp: FP values in core registers; NaN payloads are not
+# compared): scalar double/float arithmetic, conversions, compares,
+# auto-vectorized loops and intrinsics (vqadd, vpaddl, vshr, vzip, vst2).
+# RUN: clang --target=armv7a-linux-gnueabi -mthumb -mcpu=cortex-a15 -mfpu=neon-vfpv4 -mfloat-abi=softfp -O2 -nostdlib -static -fuse-ld=lld -Wl,-e,0 -Wl,--image-base=0x10000 -fno-asynchronous-unwind-tables %S/../Inputs/arm/fp.c -o %t.fpthumb
+# RUN: clang --target=armv7a-linux-gnueabi -marm -mcpu=cortex-a15 -mfpu=neon-vfpv4 -mfloat-abi=softfp -O2 -nostdlib -static -fuse-ld=lld -Wl,-e,0 -Wl,--image-base=0x10000 -fno-asynchronous-unwind-tables %S/../Inputs/arm/fp.c -o %t.fparm
+# RUN: kraftwerk-difftest %t.fpthumb --trials=50 --func=poly:any,any,nan --func=mixf:any,any,small,nan --func=toint --func=fromint --func=cmpd --func=sqr:any,nan --func=saxpy:ptr,ptr,any,small,nan --func=addb:ptr,ptr,ptr,small --func=sumi:ptr,small --func=intr:ptr,ptr | FileCheck %s --check-prefix=FP
+# RUN: kraftwerk-difftest %t.fparm --abi=aapcs --resolve --trials=50 --func=poly:any,any,nan --func=mixf:any,any,small,nan --func=toint --func=fromint --func=cmpd --func=sqr:any,nan --func=saxpy:ptr,ptr,any,small,nan --func=addb:ptr,ptr,ptr,small --func=sumi:ptr,small --func=intr:ptr,ptr | FileCheck %s --check-prefix=FP
+# FP: PASS poly
+# FP: PASS mixf
+# FP: PASS toint
+# FP: PASS fromint
+# FP: PASS cmpd
+# FP: PASS sqr
+# FP: PASS saxpy
+# FP: PASS addb
+# FP: PASS sumi
+# FP: PASS intr
+# FP-NOT: FAIL
+
+# Instruction forms: one random encoding per opcode (integer, VFP, NEON),
+# each against Unicorn from random states.
+# RUN: kraftwerk-difftest --forms --arch=a32 --trials=10 --variants=1 --samples=400000 | FileCheck %s --check-prefix=FORMS
+# RUN: kraftwerk-difftest --forms --arch=thumb --trials=10 --variants=1 --samples=400000 | FileCheck %s --check-prefix=FORMS
+# FORMS: encodings of {{[0-9]+}} opcodes, 0 failed
+
+# ABI: table tail calls (bx through load(load(r0) + 12), lr reloaded from
+# the frame), soft-float AAPCS typing of the __aeabi_* helpers (64-bit
+# arguments in register pairs), a noreturn call followed by a literal pool,
+# calls through A32 PLT entries named after their imports.
+# RUN: clang --target=armv7a-linux-androideabi21 -mthumb -mfloat-abi=soft -O2 -fPIC -shared -nostdlib -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/abi/tail.c -o %t.abi.so
+# RUN: kraftwerk-server %t.abi.so --tool=lift --tool-args='{"addr":"tablecall","view":"c"}' | FileCheck %s --check-prefix=ATAIL
+# ATAIL: C signature: i32 tablecall(r0, r1, r2, r3)
+# ATAIL: uint32_t ret = (*(void (*)())(uint64_t)(t2 & 0xfffffffe))(t1, 7,
+# ATAIL: 0 unresolved jumps
+# RUN: kraftwerk-server %t.abi.so --tool=lift --tool-args='{"addr":"checked","view":"c"}' | FileCheck %s --check-prefix=ANORET
+# ANORET: abort();
+# ANORET: 0 unresolved jumps, 0 stubs
+# RUN: kraftwerk-server %t.abi.so --tool=lift --tool-args='{"addr":"divs","view":"c"}' | FileCheck %s --check-prefix=AEABI
+# AEABI: uint32_t ret = __aeabi_idiv(r0, r1);
+# RUN: kraftwerk-server %t.abi.so --tool=lift --tool-args='{"addr":"l64","view":"c"}' | FileCheck %s --check-prefix=LDIV
+# LDIV: C signature: i32 l64(r0, r1, r2, r3)
+# LDIV: __aeabi_ldivmod(((uint64_t)r1 << 32) | (uint64_t)r0, ((uint64_t)r3 << 32) | (uint64_t)r2)

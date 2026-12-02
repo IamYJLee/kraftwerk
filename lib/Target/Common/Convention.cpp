@@ -122,7 +122,7 @@ void initX86(ConventionInfo &info, Convention c) {
 
 // ARM state indices (Target/Common/ArchState.cpp).
 void initArm(ConventionInfo &info, Convention c) {
-  constexpr unsigned kSp = 13, kD0 = 24, kTpidr = 56;
+  constexpr unsigned kSp = 13, kD0 = 29, kTpidr = 61;
   for (unsigned i : {kSp, kTpidr, info.arch->memIdx})
     info.calleeSaved.set(i);
   if (c != Convention::AAPCS)

@@ -19,9 +19,12 @@ namespace kraftwerk::arm {
 
 using common::LiftOptions;
 
-constexpr unsigned kNumGPRs = 15, kNumFlags = 9, kNumD = 32;
+constexpr unsigned kNumGPRs = 15, kNumFlags = 14, kNumD = 32;
 constexpr unsigned kSp = 13, kLr = 14;
-enum class Flag : unsigned { N, Z, C, V, Q, GE0, GE1, GE2, GE3 };
+enum class Flag : unsigned {
+  N, Z, C, V, Q, GE0, GE1, GE2, GE3,
+  FPN, FPZ, FPC, FPV, QC // FPSCR
+};
 
 /// The state wrapper's memory layout (`@name.state(ptr)`, difftest):
 /// r0-r14 as 8-byte containers, the flags as bytes, d0-d31, tpidruro.

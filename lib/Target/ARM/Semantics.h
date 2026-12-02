@@ -34,6 +34,11 @@ public:
   bool lift(uint64_t pc, bool thumb, unsigned size, const llvm::MCInst &inst,
             mlir::Location loc);
   mlir::LogicalResult finish();
+  /// Advanced SIMD (Neon.cpp); false: not a NEON instruction it knows.
+  bool liftNeon(llvm::StringRef name, llvm::StringRef text, unsigned pred);
+  /// A d, s or q register (s: half of a d; q: a pair).
+  mlir::Value vreg(const RegRef &r);
+  void setVreg(const RegRef &r, mlir::Value v);
   const common::Terminator &terminator() const { return term; }
   using SemCore::error;
 

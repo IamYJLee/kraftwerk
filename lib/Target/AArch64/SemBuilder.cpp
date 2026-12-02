@@ -646,11 +646,6 @@ Value SemBuilder::fmaxnm(Value a, Value b2) {
   return select(and_(qb, xor_(na, cst(1, 1))), a, r);
 }
 
-Value SemBuilder::fabs(Value a) {
-  unsigned w = widthOf(a);
-  return and_(a, cst(~llvm::APInt::getSignMask(w)));
-}
-
 void SemBuilder::fcmpNZCV(Value a, Value b2) {
   unsigned w = widthOf(a);
   if (!isFloatWidth(w) || widthOf(b2) != w)
@@ -675,80 +670,6 @@ void SemBuilder::fccmp(Value c, Value a, Value b2, unsigned i) {
     Value &slot = next.flags[unsigned(order[bit])];
     slot = select(c, slot, cst((imm >> bit) & 1, 1));
   }
-}
-
-Value SemBuilder::frint(unsigned mode, Value a) {
-  unsigned w = widthOf(a);
-  if (!isFloatWidth(w)) {
-    fail("float operands must be 16, 32 or 64 bits");
-    return a;
-  }
-  Type ft = common::floatTypeOf(b.getContext(), w);
-  Value x = arith::BitcastOp::create(b, loc, ft, a);
-  Value r;
-  switch (mode) {
-  case 0: r = math::RoundEvenOp::create(b, loc, x); break;
-  case 1: r = math::FloorOp::create(b, loc, x); break;
-  case 2: r = math::CeilOp::create(b, loc, x); break;
-  case 3: r = math::TruncOp::create(b, loc, x); break;
-  default: r = math::RoundOp::create(b, loc, x); break;
-  }
-  return arith::BitcastOp::create(b, loc, a.getType(), r);
-}
-
-Value SemBuilder::fcvtInt(unsigned w, bool isSigned, unsigned mode, Value a,
-                          unsigned fbits) {
-  unsigned fw = widthOf(a);
-  if (fw != 32 && fw != 64) {
-    fail("float operands must be 32 or 64 bits");
-    return cst(0, w);
-  }
-  auto ft = cast<FloatType>(common::floatTypeOf(b.getContext(), fw));
-  Value x = arith::BitcastOp::create(b, loc, ft, a);
-  auto fconst = [&](double v) -> Value {
-    return arith::ConstantOp::create(b, loc, ft, b.getFloatAttr(ft, v));
-  };
-  if (fbits) // exact unless it overflows to infinity (then it saturates)
-    x = arith::MulFOp::create(b, loc, x, fconst(std::ldexp(1.0, fbits)));
-  Value r = arith::BitcastOp::create(
-      b, loc, a.getType(),
-      x);
-  r = frint(mode, r);
-  x = arith::BitcastOp::create(b, loc, ft, r);
-  // Bounds: powers of two, exact in both float widths.
-  double hi = std::ldexp(1.0, isSigned ? int(w) - 1 : int(w));
-  Value tooBig =
-      arith::CmpFOp::create(b, loc, arith::CmpFPredicate::OGE, x, fconst(hi));
-  Value tooSmall =
-      isSigned ? Value(arith::CmpFOp::create(b, loc, arith::CmpFPredicate::OLT,
-                                             x, fconst(-hi)))
-               : Value(arith::CmpFOp::create(b, loc, arith::CmpFPredicate::OLT,
-                                             x, fconst(0.0)));
-  Value nan = arith::CmpFOp::create(b, loc, arith::CmpFPredicate::UNO, x, x);
-  Value bad = or_(or_(tooBig, tooSmall), nan);
-  Value safe = arith::SelectOp::create(b, loc, bad, fconst(0.0), x);
-  Type it = b.getIntegerType(w);
-  Value conv = isSigned ? Value(arith::FPToSIOp::create(b, loc, it, safe))
-                        : Value(arith::FPToUIOp::create(b, loc, it, safe));
-  llvm::APInt maxV = isSigned ? llvm::APInt::getSignedMaxValue(w)
-                              : llvm::APInt::getMaxValue(w);
-  llvm::APInt minV = isSigned ? llvm::APInt::getSignedMinValue(w)
-                              : llvm::APInt::getZero(w);
-  conv = select(tooBig, cst(maxV), conv);
-  conv = select(tooSmall, cst(minV), conv);
-  return select(nan, cst(0, w), conv);
-}
-
-Value SemBuilder::itofp(unsigned fw, bool isSigned, Value a, unsigned fbits) {
-  Type ft = common::floatTypeOf(b.getContext(), fw);
-  Value f = isSigned ? Value(arith::SIToFPOp::create(b, loc, ft, a))
-                     : Value(arith::UIToFPOp::create(b, loc, ft, a));
-  if (fbits) // scaling by a power of two commutes with the rounding
-    f = arith::DivFOp::create(
-        b, loc, f,
-        arith::ConstantOp::create(b, loc, ft,
-                                  b.getFloatAttr(ft, std::ldexp(1.0, fbits))));
-  return arith::BitcastOp::create(b, loc, b.getIntegerType(fw), f);
 }
 
 Value SemBuilder::fpimm(unsigned i, unsigned w) {
@@ -964,19 +885,3 @@ Value SemBuilder::revin(unsigned cont, unsigned lw, Value a) {
   return concatParts(parts);
 }
 
-Value SemBuilder::fcmp(llvm::StringRef pred, Value a, Value b2) {
-  unsigned w = widthOf(a);
-  if (!isFloatWidth(w) || widthOf(b2) != w) {
-    fail("float operands must be 16, 32 or 64 bits");
-    return cst(0, 1);
-  }
-  auto p = arith::symbolizeCmpFPredicate(pred);
-  if (!p) {
-    fail(llvm::Twine("unknown FP predicate ") + pred);
-    return cst(0, 1);
-  }
-  Type ft = common::floatTypeOf(b.getContext(), w);
-  Value x = arith::BitcastOp::create(b, loc, ft, a);
-  Value y = arith::BitcastOp::create(b, loc, ft, b2);
-  return arith::CmpFOp::create(b, loc, *p, x, y);
-}

@@ -69,14 +69,16 @@ const ArchInfo kX86_32 = {Arch::X86_32,
                           /*pointerBytes=*/4};
 
 // ARMv7: r0-r12, sp, lr (pc is not state), the flags n z c v q and
-// ge0-ge3 (parallel add/subtract, sel), d0-d31
+// ge0-ge3 (parallel add/subtract, sel), FPSCR's n z c v (fpn..fpv) and
+// qc, d0-d31
 // (64 bits; s and q registers are views of them), tpidruro, memory.
 namespace arml {
-constexpr unsigned kGPRs = 15, kFlags = 9, kD = 32;
+constexpr unsigned kGPRs = 15, kFlags = 14, kD = 32;
 constexpr unsigned kSp = 13, kLr = 14, kFlag0 = kGPRs, kD0 = kFlag0 + kFlags,
                    kTpidr = kD0 + kD, kMem = kTpidr + 1;
 const char *const kFlagNames[] = {"n", "z", "c", "v", "q",
-                                  "ge0", "ge1", "ge2", "ge3"};
+                                  "ge0", "ge1", "ge2", "ge3", "fpn", "fpz",
+                                  "fpc", "fpv", "qc"};
 } // namespace arml
 
 const ArchInfo kArm = {Arch::ARM,

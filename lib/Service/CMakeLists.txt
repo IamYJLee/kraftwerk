@@ -32,6 +32,7 @@ add_mlir_library(KraftwerkService
   LINK_LIBS PUBLIC
   KraftwerkX86
   KraftwerkAArch64
+  ${KRAFTWERK_ARM_LIB}
   KraftwerkDalvik
   KraftwerkJIRToC
   KraftwerkEmu

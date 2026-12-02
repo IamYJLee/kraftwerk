@@ -125,13 +125,54 @@ registers; exact x87 (f80).
     a jump to themselves), fall-through keeps the instruction set,
     register-shift and T32 modified-immediate carries, long multiply
     operands/flags, ldrd/strd/ldrex/adr/ldm forms, A32 T and PRE_IMM forms.
-  - State: GE0-GE3 added as flags (indices 20-23; d0 now 24, tpidruro 56).
-  - Next: integer gaps with operand layouts already dumped: ldm/stm
-    DA/DB/IB, ldrexd, mrs/msr, rrx, rsc, rbit, rev16/revsh, A32
-    sxta*/uxta*, x16 extends, pkh, ssat/usat, Q arithmetic, DSP
-    multiplies (smulxy, smlaxy, smulw, smlad/smlsd, smlald, smmul*, umaal,
-    usad8), parallel add/sub + sel (GE), mrc tpidruro, pld/pli, traps,
-    swp; then VFP, NEON, Studio listing of ARM code.
+  - State: n z c v q, GE0-GE3 (parallel add/subtract, sel) and FPSCR's
+    n z c v qc as flags (indices 15-28), d0-d31 (29-60), tpidruro (61).
+  - Integer ISA complete for user code: ldm/stm in all modes, ldrexd,
+    mrs/msr (APSR; mrs reads user mode), rrx, rsc, rbit/rev16/revsh,
+    extend-and-add, pkh, ssat/usat (16), Q arithmetic, the DSP multiplies
+    (smulxy/smlaxy/smulw/smlaw/smlalxy, dual, smmul*, umaal), usad8(a),
+    parallel add/subtract with GE and sel, mrc tpidruro, hints, traps,
+    swp. Left out: system instructions (cps, banked registers, coprocessor
+    transfers other than tpidruro, setend).
+  - VFP (lib/Target/ARM/Semantics.cpp): arithmetic (fused and unfused
+    multiply-accumulate), compares into FPSCR and vmrs APSR_nzcv,
+    vmrs/vmsr fpscr, conversions (precision, half, integer, fixed point),
+    vmov forms, vldr/vstr, vldm/vstm (and the X forms), lane moves, vdup,
+    immediates. Shared FP helpers moved from the AArch64 builder to
+    SemCore (frint, fcvtInt, itofp, fcmp, fabs).
+  - NEON (lib/Target/ARM/Neon.cpp): every Advanced SIMD instruction of
+    ARMv7 (1043 T32 / 913 A32 opcodes in the forms run), dispatched on the
+    printed mnemonic and data type; FP lanes with the Standard FPSCR value
+    (flush to zero, default NaN), saturation sets QC; vrecpe/vrsqrte with
+    the architected estimate algorithms; vld1-4/vst1-4 from the printed
+    register list and addressing.
+  - Validation: forms mode passes every sampled encoding (about 10000 at 6
+    variants); test/Lift/arm.test also runs compiled VFP/NEON code
+    (softfp, auto-vectorized and intrinsics) plain and with AAPCS +
+    resolve.
+  - Loading and discovery: the fall-through keeps the instruction set;
+    direct call targets record theirs (blx switches) for stripped
+    libraries; .plt is A32; A32 PLT entries name their imports, and
+    entries whose slot holds a local function are aliases of it.
+  - Noreturn imports (all architectures): __stack_chk_fail, abort, exit,
+    __cxa_throw, the libc++/libstdc++ __throw_* helpers, ... end the
+    block (ARM literal pools follow such calls). The armeabi-v7a
+    libraries now lift without gaps: 1790/1790, 117/117, 29/29, 4/4.
+  - Table tail calls (all conventions): an unresolved jump through
+    load(base + k) (base loaded or an argument) with sp and lr at their
+    entry values becomes call + return after stack promotion
+    (x86-tail-calls), so `return (*env)->NewStringUTF(env, ...)` and
+    vtable tail calls get signatures.
+  - AAPCS typing: soft-float register assignment for prototypes (64-bit
+    values in even/odd pairs, long/size_t/pointers 32-bit), r0:r1
+    results; the __aeabi_* run-time helpers as known prototypes; calls
+    through PLT entries use the import's prototype for the arity.
+  - Studio: ARM listing (A32/T32, IT blocks, literal references, calls
+    into the PLT named); RegisterNatives tables with 4-byte entries and
+    Thumb code pointers.
+  - Next: hard-float (AAPCS-VFP, gnueabihf: s0-s15/d0-d7 arguments),
+    records returned through r0, 64-bit results in the function's own C
+    signature, obfuscation work on ARM samples when there are any.
 
 ## Material
 

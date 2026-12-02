@@ -46,6 +46,12 @@ public:
   /// symbols (bit 0 / mapping symbols $t) and code pointers seen.
   bool isThumb(uint64_t addr) const;
   void markThumb(uint64_t addr) { thumbStarts.insert(addr); }
+  /// ARM: the instruction set a direct branch or call implies for its
+  /// target (bl keeps it, blx switches), noted while code is decoded; used
+  /// by isThumb when no symbol says otherwise (stripped libraries).
+  void noteCodeMode(uint64_t addr, bool thumb) const {
+    codeModes.try_emplace(addr, thumb);
+  }
   /// ARM mapping symbols in address order: 't' (Thumb), 'a' (ARM), 'd'
   /// (data) from each address on.
   const std::map<uint64_t, char> &armMapping() const { return mapping; }
@@ -91,6 +97,11 @@ public:
   /// Names are only given to addresses without a symbol. Returns the number
   /// of new function starts.
   unsigned addEntryStubFunctions();
+  /// PLT entries that jump through a slot holding a function the image
+  /// defines (exported, preemptible symbols): entry -> that function.
+  const std::map<uint64_t, uint64_t> &pltAliasMap() const {
+    return pltAliases;
+  }
   /// Thunk address -> import ("dll!name").
   const std::map<uint64_t, std::string> &importThunks() const {
     return thunks;
@@ -125,6 +136,7 @@ private:
   Arch archKind = Arch::Unknown;
   bool peFormat = false;
   std::set<uint64_t> thumbStarts;
+  mutable std::map<uint64_t, bool> codeModes;
   std::map<uint64_t, char> mapping;
   /// Writable sections the dynamic linker fills once and protects (RELRO:
   /// .got, .data.rel.ro); read-only for folding.
@@ -135,7 +147,9 @@ private:
   std::vector<uint64_t> funcs;
   std::map<uint64_t, std::string> imports; // pointer slot -> name
   std::map<uint64_t, std::string> thunks;  // jmp [slot] -> import name
+  std::map<uint64_t, uint64_t> pltAliases; // PLT entry -> local function
   unsigned addImportThunksA64();
+  unsigned addImportThunksARM();
   unsigned addEntryStubFunctionsA64();
   /// Names a thunk at `a` after import `imp` and makes it a
   /// function start.

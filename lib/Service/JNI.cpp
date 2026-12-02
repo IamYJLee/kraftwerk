@@ -230,7 +230,9 @@ unsigned service::addJNIEntryPoints(BinaryImage &img) {
       continue;
     const std::vector<uint8_t> &b = sg.bytes;
     // Pointer-sized fields (4 bytes on i386 and ARM).
-    const unsigned pb = img.arch() == BinaryImage::Arch::X86_32 ? 4 : 8;
+    const bool arm = img.arch() == BinaryImage::Arch::ARM;
+    const unsigned pb =
+        img.arch() == BinaryImage::Arch::X86_32 || arm ? 4 : 8;
     uint64_t start = (sg.addr + pb - 1) & ~uint64_t(pb - 1);
     auto ptrAt = [&](uint64_t a) {
       uint64_t v = 0;
@@ -240,6 +242,10 @@ unsigned service::addJNIEntryPoints(BinaryImage &img) {
     };
     for (uint64_t a = start; a + 3 * pb <= sg.addr + b.size(); a += pb) {
       uint64_t fn = ptrAt(a + 2 * pb);
+      // ARM: bit 0 of a code pointer selects Thumb.
+      bool thumb = arm && (fn & 1);
+      if (arm)
+        fn &= ~uint64_t(1);
       if (!img.isExecutable(fn))
         continue;
       auto name = cString(img, ptrAt(a));
@@ -254,6 +260,8 @@ unsigned service::addJNIEntryPoints(BinaryImage &img) {
       auto proto = jniPrototype(sym, *sig, /*isStatic=*/false);
       if (!proto)
         continue;
+      if (thumb)
+        img.markThumb(fn);
       img.addFunctionStart(fn, sym);
       used.insert(sym);
       // The function's own name decides its prototype (a symbol wins).
@@ -262,7 +270,7 @@ unsigned service::addJNIEntryPoints(BinaryImage &img) {
       proto->source = "RegisterNatives table: " + *name + *sig;
       registerPrototype(*proto);
       ++found;
-      a += 16; // the next entry starts after this one
+      a += 2 * pb; // the next entry starts after this one
     }
   }
   return found;

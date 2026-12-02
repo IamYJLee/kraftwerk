@@ -315,7 +315,13 @@ bool SemBuilder::lift(uint64_t at, bool t, unsigned sz, const llvm::MCInst &mi,
   // Hints, barriers, IT (the decoder applied its predicates).
   if (hasName({"t2IT", "tHINT", "t2HINT", "HINT", "t2DMB", "DMB", "t2DSB",
                "DSB", "t2ISB", "ISB", "t2CLREX", "CLREX", "tCPS", "t2PLDi12",
-               "t2PLDi8", "PLDi12", "t2PLDs", "PLDrs"}))
+               "t2PLDi8", "PLDi12", "t2PLDs", "PLDrs", "t2PLDWi12", "t2PLDWi8",
+               "t2PLDWs", "t2PLDpci", "t2PLIi12", "t2PLIi8", "t2PLIpci",
+               "t2PLIs", "PLDWi12", "PLDWrs", "PLIi12", "PLIrs"}))
+    return true;
+  // Traps: the front end ends the block (InsnInfo::Flow::Trap).
+  if (hasName({"tBKPT", "BKPT", "UDF", "t2UDF", "tUDF", "tTRAP", "TRAP",
+               "t__brkdiv0"}))
     return true;
 
   // Branches.
@@ -419,7 +425,11 @@ bool SemBuilder::lift(uint64_t at, bool t, unsigned sz, const llvm::MCInst &mi,
     return true;
   }
   if (hasName({"t2LDMIA", "LDMIA", "tLDMIA", "t2STMIA", "STMIA", "tSTMIA_UPD",
-               "t2STMIA_UPD", "STMIA_UPD", "t2LDMDB", "t2STMDB"})) {
+               "t2STMIA_UPD", "STMIA_UPD", "t2LDMDB", "t2STMDB", "t2LDMDB_UPD",
+               "LDMDA", "LDMDA_UPD", "LDMDB", "LDMDB_UPD", "LDMIB", "LDMIB_UPD",
+               "STMDA", "STMDA_UPD", "STMDB", "STMIB", "STMIB_UPD"})) {
+    // IA/IB/DA/DB: the lowest address is Rn, Rn+4, Rn-4n+4, Rn-4n.
+    bool ib = name.contains("IB"), da = name.contains("DA");
     bool isLoad = name.contains("LDM");
     bool wb = name.ends_with("_UPD");
     // tLDMIA writes the base back unless it is in the list.
@@ -441,13 +451,22 @@ bool SemBuilder::lift(uint64_t at, bool t, unsigned sz, const llvm::MCInst &mi,
     unsigned listFrom = unsigned(predIdx + 2);
     auto regs = regList(listFrom);
     Value b0 = readReg(baseR);
-    Value base = db ? sub(b0, c32(4 * regs.size())) : b0;
-    if (isLoad)
-      loadMultiple(base, regs, false);
-    else
+    unsigned n4 = 4 * unsigned(regs.size());
+    Value base = db   ? sub(b0, c32(n4))
+                 : da ? sub(b0, c32(int64_t(n4) - 4))
+                 : ib ? add(b0, c32(4))
+                      : b0;
+    Value wbv = (db || da) ? sub(b0, c32(n4)) : add(b0, c32(n4));
+    bool fromSP = baseR.kind == RegRef::GPR && baseR.idx == kSp;
+    if (isLoad) {
+      if (wb)
+        writeReg(baseR, wbv);
+      loadMultiple(base, regs, fromSP);
+    } else {
       storeMultiple(base, regs);
-    if (wb)
-      writeReg(baseR, db ? base : add(b0, c32(4 * regs.size())));
+      if (wb)
+        writeReg(baseR, wbv);
+    }
     return true;
   }
 
@@ -653,6 +672,27 @@ bool SemBuilder::lift(uint64_t at, bool t, unsigned sz, const llvm::MCInst &mi,
       return true;
     }
     // Exclusive monitor: single-threaded, the store always succeeds.
+    if (!t2 && (n == "LDREXD" || n == "STREXD")) {
+      bool ld = n == "LDREXD";
+      unsigned pr = ld ? 0 : 1;
+      // GPRPair "R6_R7": its first register and the next.
+      unsigned lo = 0;
+      llvm::StringRef rn = dec.regName(op(pr).getReg());
+      rn.drop_front(1).take_while([](char c) { return isdigit(c); })
+          .getAsInteger(10, lo);
+      RegRef rlo{RegRef::GPR, lo}, rhi{RegRef::GPR, lo + 1};
+      Value a = R(pr + 1);
+      if (ld) {
+        Value v0 = loadW(32, false, a), v1 = loadW(32, false, add(a, c32(4)));
+        writeReg(rlo, v0);
+        writeReg(rhi, v1);
+      } else {
+        storeW(32, a, readReg(rlo));
+        storeW(32, add(a, c32(4)), readReg(rhi));
+        setR(0, c32(0));
+      }
+      return true;
+    }
     if (n.starts_with("LDREX") || n.starts_with("STREX")) {
       unsigned w = n.ends_with("B") ? 8 : n.ends_with("H") ? 16 : 32;
       bool dual = n.ends_with("D");
@@ -794,6 +834,708 @@ bool SemBuilder::lift(uint64_t at, bool t, unsigned sz, const llvm::MCInst &mi,
     return true;
   }
 
+  // --- VFP ----------------------------------------------------------------
+  // s2n and s2n+1 are the low and high halves of dn; qn is d2n+1:d2n.
+  auto readV = [&](const RegRef &r) -> Value {
+    switch (r.kind) {
+    case RegRef::D: return next.d[r.idx];
+    case RegRef::S: return slice(next.d[r.idx >> 1], 32 * (r.idx & 1), 32);
+    case RegRef::Q: return concat(next.d[2 * r.idx + 1], next.d[2 * r.idx]);
+    default:
+      fail("not a VFP/NEON register");
+      return cst(0, 64);
+    }
+  };
+  auto writeV = [&](const RegRef &r, Value v) {
+    switch (r.kind) {
+    case RegRef::D: next.d[r.idx] = v; return;
+    case RegRef::S: {
+      Value &d = next.d[r.idx >> 1];
+      d = insertBits(v, d, 32 * (r.idx & 1));
+      return;
+    }
+    case RegRef::Q:
+      next.d[2 * r.idx] = slice(v, 0, 64);
+      next.d[2 * r.idx + 1] = slice(v, 64, 64);
+      return;
+    default: fail("not a VFP/NEON register");
+    }
+  };
+  auto V = [&](unsigned i) { return readV(regOf(i)); };
+  auto setV = [&](unsigned i, Value v) { writeV(regOf(i), v); };
+  auto isV = [&](unsigned i) {
+    RegRef r = regOf(i);
+    return r.kind == RegRef::D || r.kind == RegRef::S || r.kind == RegRef::Q;
+  };
+  // VFPExpandImm of an 8-bit immediate at width w.
+  auto vfpImm = [&](uint64_t imm8, unsigned w) {
+    unsigned e = w == 64 ? 11 : w == 32 ? 8 : 5, f = w - e - 1;
+    uint64_t sign = (imm8 >> 7) & 1, b6 = (imm8 >> 6) & 1;
+    uint64_t exp = ((b6 ^ 1) << (e - 1)) |
+                   ((b6 ? ((1ull << (e - 3)) - 1) : 0) << 2) | ((imm8 >> 4) & 3);
+    uint64_t frac = (imm8 & 15) << (f - 4);
+    return cst(llvm::APInt(w, (sign << (w - 1)) | (exp << f) | frac));
+  };
+  auto setFpFlags = [&](Value a, Value c) { // vcmp: as AArch64 fcmp
+    setFlag(Flag::FPN, fcmp("olt", a, c));
+    setFlag(Flag::FPZ, fcmp("oeq", a, c));
+    setFlag(Flag::FPC, fcmp("uge", a, c));
+    setFlag(Flag::FPV, fcmp("uno", a, c));
+  };
+  {
+    llvm::StringRef v = name;
+    // Scalar arithmetic: <OP>D / <OP>S on whole registers.
+    if (v.size() > 2 && v.starts_with("V") && (v.ends_with("D") || v.ends_with("S")) &&
+        nops >= 2 && isV(0)) {
+      llvm::StringRef opn = v.drop_front(1).drop_back(1);
+      auto fop = [&]() -> int {
+        static const char *const ops[] = {"ADD", "SUB", "MUL", "DIV", "NMUL",
+                                          "MLA", "MLS", "NMLA", "NMLS", "FMA",
+                                          "FMS", "FNMA", "FNMS", "NEG", "ABS",
+                                          "SQRT", "MOV"};
+        for (unsigned k = 0; k < std::size(ops); ++k)
+          if (opn == ops[k])
+            return int(k);
+        return -1;
+      }();
+      if (fop >= 0) {
+        Value r;
+        switch (fop) {
+        case 0: r = fadd(V(1), V(2)); break;
+        case 1: r = fsub(V(1), V(2)); break;
+        case 2: r = fmul(V(1), V(2)); break;
+        case 3: r = fdiv(V(1), V(2)); break;
+        case 4: r = fneg(fmul(V(1), V(2))); break;
+        // Rd, Rd(tied), Rn, Rm: the product is rounded, then added.
+        case 5: r = fadd(V(1), fmul(V(2), V(3))); break;
+        case 6: r = fadd(V(1), fneg(fmul(V(2), V(3)))); break;
+        case 7: r = fadd(fneg(V(1)), fneg(fmul(V(2), V(3)))); break;
+        case 8: r = fadd(fneg(V(1)), fmul(V(2), V(3))); break;
+        case 9: r = fma(V(2), V(3), V(1)); break;
+        case 10: r = fma(fneg(V(2)), V(3), V(1)); break;
+        case 11: r = fma(fneg(V(2)), V(3), fneg(V(1))); break;
+        case 12: r = fma(V(2), V(3), fneg(V(1))); break;
+        case 13: r = fneg(V(1)); break;
+        case 14: r = fabs(V(1)); break;
+        case 15: r = fsqrt(V(1)); break;
+        default: r = V(1); break;
+        }
+        setV(0, r);
+        return true;
+      }
+    }
+    if (hasName({"FCONSTD", "FCONSTS", "FCONSTH"})) {
+      setV(0, vfpImm(uint64_t(imm(1)) & 0xff,
+                     name == "FCONSTD" ? 64 : name == "FCONSTS" ? 32 : 16));
+      return true;
+    }
+    if (hasName({"VCMPD", "VCMPS", "VCMPED", "VCMPES"})) {
+      setFpFlags(V(0), V(1));
+      return true;
+    }
+    if (hasName({"VCMPZD", "VCMPZS", "VCMPEZD", "VCMPEZS"})) {
+      setFpFlags(V(0), cst(0, name.ends_with("D") ? 64 : 32));
+      return true;
+    }
+    if (name == "FMSTAT") { // vmrs APSR_nzcv, fpscr
+      setFlag(Flag::N, flag(Flag::FPN));
+      setFlag(Flag::Z, flag(Flag::FPZ));
+      setFlag(Flag::C, flag(Flag::FPC));
+      setFlag(Flag::V, flag(Flag::FPV));
+      return true;
+    }
+    if (name == "VMRS") { // Rt = fpscr (round to nearest, no traps)
+      Value r = c32(0);
+      for (unsigned k = 0; k < 5; ++k)
+        r = or_(r, shl(zext(32, flag(Flag(unsigned(Flag::FPN) + k))),
+                       c32(31 - k)));
+      setR(0, r);
+      return true;
+    }
+    if (name == "VMSR") { // fpscr = Rt: the flags (other fields ignored)
+      Value r = R(0);
+      for (unsigned k = 0; k < 5; ++k)
+        setFlag(Flag(unsigned(Flag::FPN) + k), slice(r, 31 - k, 1));
+      return true;
+    }
+    // Conversions.
+    if (name == "VCVTDS") { setV(0, fpconv(64, V(1))); return true; }
+    if (name == "VCVTSD") { setV(0, fpconv(32, V(1))); return true; }
+    if (hasName({"VCVTBHS", "VCVTTHS", "VCVTBHD", "VCVTTHD"})) {
+      Value h = slice(V(1), name.starts_with("VCVTT") ? 16 : 0, 16);
+      setV(0, fpconv(name.ends_with("D") ? 64 : 32, h));
+      return true;
+    }
+    if (hasName({"VCVTBSH", "VCVTTSH", "VCVTBDH", "VCVTTDH"})) {
+      // Sd, Sd(tied), Sm: one half of Sd.
+      Value h = fpconv(16, V(2));
+      setV(0, insertBits(h, V(1), name.starts_with("VCVTT") ? 16 : 0));
+      return true;
+    }
+    if (hasName({"VSITOD", "VSITOS", "VUITOD", "VUITOS"})) {
+      setV(0, itofp(name.ends_with("D") ? 64 : 32, name.starts_with("VSI"),
+                    V(1)));
+      return true;
+    }
+    if (hasName({"VTOSIZD", "VTOSIZS", "VTOUIZD", "VTOUIZS", "VTOSIRD",
+                 "VTOSIRS", "VTOUIRD", "VTOUIRS"})) {
+      // Z: toward zero; R: the FPSCR mode (round to nearest).
+      unsigned mode = name.contains("IZ") ? 3 : 0;
+      setV(0, fcvtInt(32, name.starts_with("VTOS"), mode, V(1)));
+      return true;
+    }
+    // Fixed point: V<S|U><H|L>TO<D|S> and VTO<S|U><H|L><D|S>, operands Vd,
+    // Vd(tied), size - fbits.
+    {
+      llvm::StringRef f = name;
+      bool toFixed = f.consume_front("VTO");
+      bool fromFixed = !toFixed && f.consume_front("V");
+      if ((toFixed || fromFixed) && f.size() >= 3 &&
+          (f[0] == 'S' || f[0] == 'U') && (f[1] == 'H' || f[1] == 'L')) {
+        bool sgnd = f[0] == 'S';
+        unsigned size = f[1] == 'H' ? 16 : 32;
+        llvm::StringRef tail = f.drop_front(2);
+        bool dbl;
+        if (fromFixed && (tail == "TOD" || tail == "TOS"))
+          dbl = tail == "TOD";
+        else if (toFixed && (tail == "D" || tail == "S"))
+          dbl = tail == "D";
+        else
+          goto notFixed;
+        {
+          unsigned fw = dbl ? 64 : 32;
+          unsigned fbits = size - unsigned(imm(2));
+          Value cur = V(1);
+          if (fromFixed) {
+            Value i = slice(cur, 0, size);
+            i = sgnd ? sext(32, i) : zext(32, i);
+            setV(0, itofp(fw, sgnd, i, fbits));
+          } else {
+            Value i = fcvtInt(size, sgnd, 3, cur, fbits);
+            setV(0, sgnd ? sext(fw, i) : zext(fw, i));
+          }
+          return true;
+        }
+      }
+    notFixed:;
+    }
+    // Moves between core and VFP registers.
+    if (name == "VMOVRS") { setR(0, V(1)); return true; }
+    if (name == "VMOVSR") { setV(0, R(1)); return true; }
+    if (name == "VMOVRRD") {
+      Value d = V(2);
+      setR(0, slice(d, 0, 32));
+      setR(1, slice(d, 32, 32));
+      return true;
+    }
+    if (name == "VMOVDRR") { setV(0, concat(R(2), R(1))); return true; }
+    if (name == "VMOVRRS") {
+      setR(0, V(2));
+      setR(1, V(3));
+      return true;
+    }
+    if (name == "VMOVSRR") {
+      setV(0, R(2));
+      setV(1, R(3));
+      return true;
+    }
+    // Lane moves.
+    if (name.starts_with("VGETLN")) { // Rt, Dn, lane
+      unsigned w = name.ends_with("32") ? 32 : name.ends_with("16") ? 16 : 8;
+      Value l = slice(V(1), unsigned(imm(2)) * w, w);
+      setR(0, w == 32 ? l : name.contains("s") && !name.contains("i32") &&
+                                    name[6] == 's'
+                                ? sext(32, l)
+                                : zext(32, l));
+      return true;
+    }
+    if (name.starts_with("VSETLN")) { // Dd, Dd(tied), Rt, lane
+      unsigned w = name.ends_with("32") ? 32 : name.ends_with("16") ? 16 : 8;
+      setV(0, insertBits(trunc(w, R(2)), V(1), unsigned(imm(3)) * w));
+      return true;
+    }
+    if (name.starts_with("VDUPLN")) { // Vd, Dm, lane
+      llvm::StringRef t = name.drop_front(6);
+      unsigned w = t.starts_with("32") ? 32 : t.starts_with("16") ? 16 : 8;
+      bool q = t.ends_with("q");
+      Value l = slice(V(1), unsigned(imm(2)) * w, w);
+      setV(0, splat((q ? 128 : 64) / w, l));
+      return true;
+    }
+    if (name.starts_with("VDUP") && (name.ends_with("d") || name.ends_with("q"))) {
+      llvm::StringRef t = name.drop_front(4);
+      unsigned w = t.starts_with("32") ? 32 : t.starts_with("16") ? 16 : 8;
+      bool q = t.ends_with("q");
+      setV(0, splat((q ? 128 : 64) / w, trunc(w, R(1))));
+      return true;
+    }
+    // Loads and stores: Vd, Rn, am5 (imm8 | subtract << 8, in words).
+    if (hasName({"VLDRD", "VLDRS", "VSTRD", "VSTRS"})) {
+      int64_t opc = imm(2);
+      int64_t off = (opc & 0xff) * 4;
+      if ((opc >> 8) & 1)
+        off = -off;
+      RegRef rn = regOf(1);
+      Value base = rn.kind == RegRef::PC
+                       ? c32(int64_t((pc + (thumb ? 4 : 8)) & ~3ull))
+                       : R(1);
+      Value a = add(base, c32(off));
+      unsigned w = name.ends_with("D") ? 64 : 32;
+      if (name.starts_with("VLDR"))
+        setV(0, load(w, addr64(a)));
+      else
+        store(addr64(a), V(0));
+      return true;
+    }
+    // Load/store multiple: [Rn_wb] Rn pred pred list. X forms (FLDMX /
+    // FSTMX) move one more word.
+    {
+      llvm::StringRef m = name;
+      bool fx = m.starts_with("F");
+      if ((m.starts_with("VLDM") || m.starts_with("VSTM") ||
+           m.starts_with("FLDMX") || m.starts_with("FSTMX"))) {
+        bool isLoad = m.contains("LDM");
+        bool wb = m.ends_with("_UPD");
+        bool db = m.contains("DB");
+        RegRef baseR = regOf(wb ? 1 : 0);
+        SmallVector<RegRef, 32> regs;
+        for (unsigned i = unsigned(predIdx + 2); i < nops; ++i)
+          if (op(i).isReg())
+            regs.push_back(regOf(i));
+        unsigned bytes = 0;
+        for (const RegRef &r : regs)
+          bytes += r.kind == RegRef::S ? 4 : 8;
+        if (fx)
+          bytes += 4;
+        Value b0 = readReg(baseR);
+        Value start = db ? sub(b0, c32(bytes)) : b0;
+        unsigned off = 0;
+        for (const RegRef &r : regs) {
+          unsigned w = r.kind == RegRef::S ? 32 : 64;
+          Value a = addr64(add(start, c32(off)));
+          if (isLoad)
+            writeV(r, load(w, a));
+          else
+            store(a, readV(r));
+          off += w / 8;
+        }
+        if (wb)
+          writeReg(baseR, db ? start : add(b0, c32(bytes)));
+        return true;
+      }
+    }
+    if (liftNeon(name, dec.print(mi, at, t),
+                 predIdx >= 0 ? unsigned(imm(unsigned(predIdx))) : 14))
+      return true;
+    // NEON modified immediates (vmov/vmvn): imm = op:cmode << 8 | imm8.
+    if (name.starts_with("VMOVv") || name.starts_with("VMVNv")) {
+      uint64_t e = uint64_t(imm(1));
+      unsigned imm8 = e & 0xff, cmode = (e >> 8) & 15, opb = (e >> 12) & 1;
+      uint64_t v64 = 0;
+      auto rep32 = [](uint64_t x) { return x | (x << 32); };
+      auto rep16 = [&](uint64_t x) { return rep32(x | (x << 16)); };
+      switch (cmode >> 1) {
+      case 0: v64 = rep32(imm8); break;
+      case 1: v64 = rep32(uint64_t(imm8) << 8); break;
+      case 2: v64 = rep32(uint64_t(imm8) << 16); break;
+      case 3: v64 = rep32(uint64_t(imm8) << 24); break;
+      case 4: v64 = rep16(imm8); break;
+      case 5: v64 = rep16(uint64_t(imm8) << 8); break;
+      case 6:
+        v64 = rep32(cmode & 1 ? (uint64_t(imm8) << 16) | 0xffff
+                              : (uint64_t(imm8) << 8) | 0xff);
+        break;
+      default:
+        if (!(cmode & 1) && !opb) {
+          v64 = 0;
+          for (unsigned k = 0; k < 8; ++k)
+            v64 |= uint64_t(imm8) << (8 * k);
+        } else if (!(cmode & 1) && opb) {
+          for (unsigned k = 0; k < 8; ++k)
+            if ((imm8 >> k) & 1)
+              v64 |= 0xffull << (8 * k);
+        } else if (!opb) { // f32
+          uint64_t sign = (imm8 >> 7) & 1, b6 = (imm8 >> 6) & 1;
+          uint64_t f = (sign << 31) | ((b6 ^ 1) << 30) |
+                       ((b6 ? 0x1full : 0) << 25) | (uint64_t(imm8 & 0x3f) << 19);
+          v64 = rep32(f);
+        } else {
+          fail("reserved NEON immediate");
+          return true;
+        }
+      }
+      if (name.starts_with("VMVNv"))
+        v64 = ~v64;
+      Value c = cst(llvm::APInt(64, v64));
+      setV(0, regOf(0).kind == RegRef::Q ? concat(c, c) : c);
+      return true;
+    }
+  }
+
+  // --- DSP, saturation, parallel arithmetic, status register ------------
+  auto setQ = [&](Value c) { setFlag(Flag::Q, or_(flag(Flag::Q), c)); };
+  auto half = [&](Value v, bool top) {
+    return sext(32, slice(v, top ? 16 : 0, 16));
+  };
+  // a + b (or a - b) with signed 32-bit saturation; `sat` is set if so.
+  auto qaddsub = [&](Value a32, Value b32, bool subtract, Value &sat) {
+    Value r = subtract ? sub(sext(64, a32), sext(64, b32))
+                       : add(sext(64, a32), sext(64, b32));
+    Value hi = cst(0x7fffffff, 64), lo = cst(-0x80000000ll, 64);
+    Value over = slt(hi, r), under = slt(r, lo);
+    sat = or_(over, under);
+    return trunc(32, select(over, hi, select(under, lo, r)));
+  };
+  // Clamp the signed 32-bit `v` to n bits (signed) or [0, 2^n - 1].
+  auto satTo = [&](Value v, unsigned bits, bool isSigned, Value &sat) {
+    int64_t hi = isSigned ? (int64_t(1) << (bits - 1)) - 1
+                          : (int64_t(1) << bits) - 1;
+    int64_t lo = isSigned ? -(int64_t(1) << (bits - 1)) : 0;
+    Value h = c32(hi), l = c32(lo);
+    Value over = slt(h, v), under = slt(v, l);
+    sat = or_(over, under);
+    return select(over, h, select(under, l, v));
+  };
+  llvm::StringRef nm = name;
+  bool isT2 = nm.consume_front("t2");
+  if (!isT2)
+    nm.consume_front("t");
+
+  if (nm == "QADD" || nm == "QSUB" || nm == "QDADD" || nm == "QDSUB") {
+    Value sat1 = cst(0, 1), sat2;
+    Value m = R(1), nn = R(2);
+    if (nm == "QDADD" || nm == "QDSUB")
+      nn = qaddsub(nn, nn, false, sat1);
+    Value r = qaddsub(m, nn, nm.ends_with("SUB"), sat2);
+    setQ(or_(sat1, sat2));
+    setR(0, r);
+    return true;
+  }
+  if (nm == "SSAT" || nm == "USAT") {
+    // Rd, sat (SSAT: bits - 1), Rn, shift (bit 5: asr; amount below).
+    unsigned bits = unsigned(imm(1)) + (nm == "SSAT" ? 1 : 0);
+    int64_t sh = imm(3);
+    unsigned amt = unsigned(sh & 31);
+    Value v = R(2);
+    if (sh & 32)
+      v = ashr(v, c32(amt ? amt : 31));
+    else
+      v = shl(v, c32(amt));
+    Value sat;
+    Value r = bits == 0 ? c32(0) : satTo(v, bits, nm == "SSAT", sat);
+    if (bits == 0) // usat #0: everything but 0 saturates
+      sat = ne(v, c32(0));
+    setQ(sat);
+    setR(0, r);
+    return true;
+  }
+  if (nm == "SSAT16" || nm == "USAT16") {
+    unsigned bits = unsigned(imm(1)) + (nm == "SSAT16" ? 1 : 0);
+    Value v = R(2), anySat = cst(0, 1);
+    SmallVector<Value, 2> parts;
+    for (bool top : {false, true}) {
+      Value sat;
+      Value r = bits == 0 ? c32(0) : satTo(half(v, top), bits, nm == "SSAT16", sat);
+      if (bits == 0)
+        sat = ne(half(v, top), c32(0));
+      anySat = or_(anySat, sat);
+      parts.push_back(trunc(16, r));
+    }
+    setQ(anySat);
+    setR(0, concatParts(parts));
+    return true;
+  }
+  // Parallel add/subtract: [S|U|Q|UQ|SH|UH](ADD16|SUB16|ADD8|SUB8|ASX|SAX).
+  {
+    llvm::StringRef rest = nm;
+    enum { GEs, Sat, Halve } kind = GEs;
+    bool sgn = true;
+    if (rest.consume_front("UQ")) { kind = Sat; sgn = false; }
+    else if (rest.consume_front("UH")) { kind = Halve; sgn = false; }
+    else if (rest.consume_front("SH")) { kind = Halve; }
+    else if (rest.consume_front("Q")) { kind = Sat; }
+    else if (rest.consume_front("U")) { sgn = false; }
+    else if (!rest.consume_front("S")) rest = "";
+    unsigned w = 0;
+    // Per lane: true = add. ASX: lo = a.lo - b.hi, hi = a.hi + b.lo.
+    SmallVector<std::pair<bool, bool>, 4> laneOps; // (add, cross)
+    if (rest == "ADD16") { w = 16; laneOps = {{true, false}, {true, false}}; }
+    else if (rest == "SUB16") { w = 16; laneOps = {{false, false}, {false, false}}; }
+    else if (rest == "ADD8") { w = 8; laneOps.assign(4, {true, false}); }
+    else if (rest == "SUB8") { w = 8; laneOps.assign(4, {false, false}); }
+    else if (rest == "ASX") { w = 16; laneOps = {{false, true}, {true, true}}; }
+    else if (rest == "SAX") { w = 16; laneOps = {{true, true}, {false, true}}; }
+    if (w && kind == Sat && false) {}
+    if (w && (nm != "SSAT16" && nm != "USAT16")) {
+      Value a = R(1), bb = R(2);
+      unsigned nl = 32 / w;
+      SmallVector<Value, 4> parts;
+      for (unsigned i = 0; i < nl; ++i) {
+        unsigned j = laneOps[i].second ? nl - 1 - i : i;
+        auto ext = [&](Value v, unsigned k) {
+          Value l = slice(v, k * w, w);
+          return sgn ? sext(32, l) : zext(32, l);
+        };
+        Value x = ext(a, i), y = ext(bb, j);
+        bool isAdd = laneOps[i].first;
+        Value r = isAdd ? add(x, y) : sub(x, y);
+        Value out;
+        if (kind == Halve) {
+          out = trunc(w, ashr(r, c32(1)));
+        } else if (kind == Sat) {
+          Value sat;
+          out = trunc(w, satTo(r, w, sgn, sat));
+        } else {
+          out = trunc(w, r);
+          // GE: signed result >= 0; unsigned add carries out; unsigned
+          // subtract does not borrow.
+          Value ge = sgn || !isAdd ? xor_(slt(r, c32(0)), cst(1, 1))
+                                   : xor_(ult(r, c32(int64_t(1) << w)), cst(1, 1));
+          for (unsigned g = 0; g < 4 / nl; ++g)
+            setFlag(Flag(unsigned(Flag::GE0) + i * (4 / nl) + g), ge);
+        }
+        parts.push_back(out);
+      }
+      setR(0, concatParts(parts));
+      return true;
+    }
+  }
+  if (nm == "SEL") {
+    Value a = R(1), bb = R(2);
+    SmallVector<Value, 4> parts;
+    for (unsigned i = 0; i < 4; ++i)
+      parts.push_back(select(flag(Flag(unsigned(Flag::GE0) + i)),
+                             slice(a, 8 * i, 8), slice(bb, 8 * i, 8)));
+    setR(0, concatParts(parts));
+    return true;
+  }
+  if (nm == "USAD8" || nm == "USADA8") {
+    Value a = R(1), bb = R(2);
+    Value sum = nm == "USADA8" ? R(3) : c32(0);
+    for (unsigned i = 0; i < 4; ++i) {
+      Value x = zext(32, slice(a, 8 * i, 8)), y = zext(32, slice(bb, 8 * i, 8));
+      sum = add(sum, select(ult(x, y), sub(y, x), sub(x, y)));
+    }
+    setR(0, sum);
+    return true;
+  }
+  // Halfword multiplies: SMUL<x><y>, SMLA<x><y>, SMULW<y>, SMLAW<y>,
+  // SMLAL<x><y>.
+  if ((nm.starts_with("SMUL") || nm.starts_with("SMLA")) && nm.size() == 6 &&
+      (nm[4] == 'B' || nm[4] == 'T' || nm[4] == 'W') &&
+      (nm[5] == 'B' || nm[5] == 'T')) {
+    bool acc = nm.starts_with("SMLA");
+    Value rn = R(1), rm = R(2);
+    if (nm[4] == 'W') {
+      Value p = mul(sext(64, rn), sext(64, half(rm, nm[5] == 'T')));
+      Value r = trunc(32, ashr(p, cst(16, 64)));
+      if (acc) {
+        Value sat;
+        Value sum = add(sext(64, r), sext(64, R(3)));
+        sat = ne(sext(64, trunc(32, sum)), sum);
+        setQ(sat);
+        r = trunc(32, sum);
+      }
+      setR(0, r);
+      return true;
+    }
+    Value p = mul(half(rn, nm[4] == 'T'), half(rm, nm[5] == 'T'));
+    if (acc) {
+      Value sum = add(sext(64, p), sext(64, R(3)));
+      setQ(ne(sext(64, trunc(32, sum)), sum));
+      p = trunc(32, sum);
+    }
+    setR(0, p);
+    return true;
+  }
+  if (nm.starts_with("SMLAL") && nm.size() == 7 &&
+      (nm[5] == 'B' || nm[5] == 'T') && (nm[6] == 'B' || nm[6] == 'T')) {
+    Value p = sext(64, mul(half(R(2), nm[5] == 'T'), half(R(3), nm[6] == 'T')));
+    Value accv = or_(shl(zext(64, R(5)), cst(32, 64)), zext(64, R(4)));
+    Value r = add(accv, p);
+    setR(0, trunc(32, r));
+    setR(1, trunc(32, lshr(r, cst(32, 64))));
+    return true;
+  }
+  // Dual multiplies: SMUAD/SMUSD Rd Rn Rm, SMLAD/SMLSD Rd Rn Rm Ra,
+  // SMLALD/SMLSLD RdLo RdHi Rn Rm lo hi; X swaps Rm's halves.
+  if (nm.starts_with("SMUAD") || nm.starts_with("SMUSD") ||
+      nm.starts_with("SMLAD") || nm.starts_with("SMLSD") ||
+      nm.starts_with("SMLALD") || nm.starts_with("SMLSLD")) {
+    bool x = nm.ends_with("X");
+    bool subtract = nm.starts_with("SMUSD") || nm.starts_with("SMLSD") ||
+                    nm.starts_with("SMLSLD");
+    bool longAcc = nm.starts_with("SMLALD") || nm.starts_with("SMLSLD");
+    unsigned rn = longAcc ? 2 : 1, rm = rn + 1;
+    Value n0 = R(rn), m0 = R(rm);
+    Value p1 = sext(64, mul(half(n0, false), half(m0, x)));
+    Value p2 = sext(64, mul(half(n0, true), half(m0, !x)));
+    Value sum = subtract ? sub(p1, p2) : add(p1, p2);
+    if (longAcc) {
+      Value accv = or_(shl(zext(64, R(5)), cst(32, 64)), zext(64, R(4)));
+      Value r = add(accv, sum);
+      setR(0, trunc(32, r));
+      setR(1, trunc(32, lshr(r, cst(32, 64))));
+      return true;
+    }
+    if (nm.starts_with("SMLAD") || nm.starts_with("SMLSD"))
+      sum = add(sum, sext(64, R(3)));
+    setQ(ne(sext(64, trunc(32, sum)), sum));
+    setR(0, trunc(32, sum));
+    return true;
+  }
+  // Most significant word multiplies (R: rounded).
+  if (nm.starts_with("SMMUL") || nm.starts_with("SMMLA") ||
+      nm.starts_with("SMMLS")) {
+    bool round = nm.ends_with("R");
+    Value p = mul(sext(64, R(1)), sext(64, R(2)));
+    if (nm.starts_with("SMMLA"))
+      p = add(shl(zext(64, R(3)), cst(32, 64)), p);
+    else if (nm.starts_with("SMMLS"))
+      p = sub(shl(zext(64, R(3)), cst(32, 64)), p);
+    if (round)
+      p = add(p, cst(0x80000000ll, 64));
+    setR(0, trunc(32, lshr(p, cst(32, 64))));
+    return true;
+  }
+  if (nm == "UMAAL") {
+    Value p = mul(zext(64, R(2)), zext(64, R(3)));
+    p = add(add(p, zext(64, R(4))), zext(64, R(5)));
+    setR(0, trunc(32, p));
+    setR(1, trunc(32, lshr(p, cst(32, 64))));
+    return true;
+  }
+  if (nm == "RBIT") {
+    Value v = R(1);
+    auto swapBits = [&](Value x, unsigned sh, uint32_t mask) {
+      return or_(and_(lshr(x, c32(sh)), c32(mask)),
+                 shl(and_(x, c32(mask)), c32(sh)));
+    };
+    v = swapBits(v, 1, 0x55555555u);
+    v = swapBits(v, 2, 0x33333333u);
+    v = swapBits(v, 4, 0x0f0f0f0fu);
+    setR(0, bswap(v));
+    return true;
+  }
+  if (nm == "REVSH") {
+    Value v = R(1);
+    Value h = or_(shl(and_(v, c32(0xff)), c32(8)), and_(lshr(v, c32(8)), c32(0xff)));
+    setR(0, sext(32, trunc(16, h)));
+    return true;
+  }
+  if (nm == "REV16") {
+    Value v = R(1);
+    setR(0, or_(and_(lshr(v, c32(8)), c32(0x00ff00ff)),
+                and_(shl(v, c32(8)), c32(int64_t(0xff00ff00u)))));
+    return true;
+  }
+  if (nm == "RRX") {
+    Value v = R(1);
+    Value r = or_(lshr(v, c32(1)), shl(zext(32, flag(Flag::C)), c32(31)));
+    if (setsFlags) {
+      nz(r);
+      setFlag(Flag::C, slice(v, 0, 1));
+    }
+    setR(0, r);
+    return true;
+  }
+  if (nm == "PKHBT" || nm == "PKHTB") {
+    Value n0 = R(1), m0 = R(2);
+    unsigned sh = unsigned(imm(3));
+    if (nm == "PKHBT")
+      setR(0, or_(and_(n0, c32(0xffff)),
+                  and_(shl(m0, c32(sh)), c32(int64_t(0xffff0000u)))));
+    else
+      setR(0, or_(and_(n0, c32(int64_t(0xffff0000u))),
+                  and_(ashr(m0, c32(sh ? sh : 31)), c32(0xffff))));
+    return true;
+  }
+  // Extends of two bytes into halfwords (optionally added).
+  if (nm == "SXTB16" || nm == "UXTB16" || nm == "SXTAB16" || nm == "UXTAB16") {
+    bool acc = nm.contains("TA");
+    bool s16 = nm.starts_with("S");
+    unsigned m = acc ? 2 : 1;
+    Value v = R(m);
+    if (imm(m + 1))
+      v = ror(v, c32(imm(m + 1) * 8));
+    SmallVector<Value, 2> parts;
+    for (unsigned i = 0; i < 2; ++i) {
+      Value byte = slice(v, 16 * i, 8);
+      Value h = s16 ? sext(16, byte) : zext(16, byte);
+      if (acc)
+        h = add(h, slice(R(1), 16 * i, 16));
+      parts.push_back(h);
+    }
+    setR(0, concatParts(parts));
+    return true;
+  }
+  if (!isT2 && (nm == "SXTAB" || nm == "SXTAH" || nm == "UXTAB" ||
+                nm == "UXTAH")) {
+    Value v = R(2);
+    if (imm(3))
+      v = ror(v, c32(imm(3) * 8));
+    unsigned w = nm.ends_with("B") ? 8 : 16;
+    Value t = trunc(w, v);
+    setR(0, add(R(1), nm.starts_with("S") ? sext(32, t) : zext(32, t)));
+    return true;
+  }
+  if (nm == "SWP" || nm == "SWPB") {
+    unsigned w = nm == "SWPB" ? 8 : 32;
+    Value a = R(2);
+    Value old = loadW(w, false, a);
+    storeW(w, a, R(1));
+    setR(0, old);
+    return true;
+  }
+  // APSR: N Z C V Q in bits 31..27, GE in 19..16.
+  auto apsrValue = [&]() {
+    Value v = c32(0);
+    for (unsigned i = 0; i < 5; ++i)
+      v = or_(v, shl(zext(32, flag(Flag(i))), c32(31 - i)));
+    for (unsigned i = 0; i < 4; ++i)
+      v = or_(v, shl(zext(32, flag(Flag(unsigned(Flag::GE0) + i))), c32(16 + i)));
+    return v;
+  };
+  auto writeApsr = [&](Value v, unsigned mask) {
+    if (mask & 8)
+      for (unsigned i = 0; i < 5; ++i)
+        setFlag(Flag(i), slice(v, 31 - i, 1));
+    if (mask & 4)
+      for (unsigned i = 0; i < 4; ++i)
+        setFlag(Flag(unsigned(Flag::GE0) + i), slice(v, 16 + i, 1));
+  };
+  if (name == "MRS" || name == "t2MRS_AR") {
+    // As in user mode (M = 0x10; A I F clear, execution state reads 0).
+    setR(0, or_(apsrValue(), c32(0x10)));
+    return true;
+  }
+  if (name == "MSR" || name == "MSRi" || name == "t2MSR_AR") {
+    unsigned mask = unsigned(imm(0));
+    if (mask & 0x13) { // control/extension fields or SPSR: privileged
+      fail("system register write not modelled");
+      return true;
+    }
+    Value v;
+    if (name == "MSRi") {
+      uint32_t e = uint32_t(imm(1)), i8 = e & 0xff, rot = 2 * ((e >> 8) & 15);
+      v = c32(rot ? (i8 >> rot) | (i8 << (32 - rot)) : i8);
+    } else {
+      v = R(1);
+    }
+    writeApsr(v, mask);
+    return true;
+  }
+  // mrc p15, 0, Rt, c13, c0, 3: the user read-only thread register.
+  if (nm == "MRC") {
+    if (imm(1) == 15 && imm(2) == 0 && imm(3) == 13 && imm(4) == 0 &&
+        imm(5) == 3) {
+      setR(0, trunc(32, next.tpidr));
+      return true;
+    }
+    fail("coprocessor register not modelled");
+    return true;
+  }
+
   // Data processing.
   if (!bop.empty()) {
     // The two inputs: Rn and the second operand (register, shifted
@@ -899,6 +1641,7 @@ bool SemBuilder::lift(uint64_t at, bool t, unsigned sz, const llvm::MCInst &mi,
     else if (bop == "RSB") { std::swap(a, bv); if (!bv) bv = c32(0); r = sub(a, bv); fk = FlagOp::sub; arith = true; }
     else if (bop == "NEG") { bv = a; a = c32(0); r = sub(a, bv); fk = FlagOp::sub; arith = true; }
     else if (bop == "ADC") { r = add(add(a, bv), zext(32, cin)); fk = FlagOp::adc; arith = true; }
+    else if (bop == "RSC") { std::swap(a, bv); r = sub(sub(a, bv), zext(32, xor_(cin, cst(1, 1)))); fk = FlagOp::sbb; arith = true; }
     else if (bop == "SBC") { r = sub(sub(a, bv), zext(32, xor_(cin, cst(1, 1)))); fk = FlagOp::sbb; arith = true; }
     else if (bop == "AND" || bop == "TST") r = and_(a, bv);
     else if (bop == "ORR") r = or_(a, bv);

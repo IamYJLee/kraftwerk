@@ -552,11 +552,48 @@ struct ProtoParam {
   std::string name;
   CType type;
 };
+/// ARMv7 (AAPCS): whether a C type from the (LP64) header database is 64
+/// bits wide there: double, long long and the explicit 64-bit typedefs.
+/// long, size_t and pointers are 32-bit.
+bool armWide(const CType &t) {
+  if (t.pointer)
+    return false;
+  if (t.cls == CType::FP)
+    return t.size == 8;
+  if (t.cls != CType::Int || t.size != 8)
+    return false;
+  llvm::StringRef sp = t.spelling;
+  return sp.contains("long long") || sp.contains("int64") ||
+         sp.contains("off64") || sp.contains("loff_t") ||
+         sp.contains("u64") || sp.contains("s64") || sp == "jlong" ||
+         sp == "jdouble";
+}
 std::vector<ProtoParam> protoParams(const Prototype &p, x86::Convention conv) {
   bool win = conv == x86::Convention::Win64;
   bool a64 = conv == x86::Convention::AAPCS64;
+  bool arm32 = conv == x86::Convention::AAPCS;
   std::vector<unsigned> intRegs, fpRegs;
   argRegs(conv, intRegs, fpRegs);
+  if (arm32) {
+    // Soft-float AAPCS: every argument in r0-r3 (64-bit values in an
+    // even/odd pair), then the stack.
+    std::vector<ProtoParam> out;
+    unsigned ints = 0;
+    for (auto &[name, t] : p.params) {
+      unsigned words = armWide(t) ? 2 : 1;
+      if (words == 2 && (ints & 1))
+        ++ints;
+      unsigned reg = ~0u;
+      if (ints + words <= intRegs.size()) {
+        reg = intRegs[ints];
+        ints += words;
+      } else {
+        ints = intRegs.size();
+      }
+      out.push_back({reg, name, t});
+    }
+    return out;
+  }
   std::vector<std::pair<std::string, CType>> list;
   bool hidden = !p.hiddenReturn && p.ret.cls == CType::Record &&
                 (win ? !(p.ret.size == 1 || p.ret.size == 2 ||
@@ -695,8 +732,14 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       s = importSummary(label, conv);
     } else if (matchPattern(target, m_Constant(&k))) {
       key = k.getValue().getZExtValue();
-      if (callees)
+      // An import thunk (PLT entry): the import's prototype.
+      if (auto t = image.importThunks().find(key);
+          t != image.importThunks().end()) {
+        label = t->second;
+        s = importSummary(label, conv);
+      } else if (callees) {
         s = callees(key);
+      }
     } else if (auto ld = target.getDefiningOp<mach::LoadOp>();
                ld && matchPattern(ld.getAddr(), m_Constant(&k))) {
       key = k.getValue().getZExtValue();
@@ -1480,6 +1523,7 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
                                 llvm::StringRef overloadName = "") {
   using x86::Convention;
   bool win = conv == Convention::Win64;
+  bool arm32 = conv == Convention::AAPCS;
   llvm::LLVMContext &ctx = c->getContext();
   llvm::Module &m = *c->getModule();
   llvm::Type *i64 = llvm::Type::getInt64Ty(ctx), *i128 = llvm::Type::getInt128Ty(ctx);
@@ -1499,6 +1543,12 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
   auto passType = [&](const CType &t) -> llvm::Type * {
     if (t.pointer)
       return ptr;
+    if (arm32) { // ILP32: only the explicitly 64-bit types are 8 bytes
+      if (t.cls == CType::Record)
+        return nullptr;
+      if (t.cls == CType::Int && t.size == 8 && !armWide(t))
+        return llvm::Type::getInt32Ty(ctx);
+    }
     switch (t.cls) {
     case CType::Void:
       return llvm::Type::getVoidTy(ctx);
@@ -1522,6 +1572,8 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
 
   std::vector<CType> params;
   bool hidden = proto.hiddenReturn;
+  if (arm32 && (hidden || proto.ret.cls == CType::Record))
+    return nullptr; // records returned through r0 (not modelled yet)
   if (!hidden && proto.ret.cls == CType::Record &&
       (win ? !(proto.ret.size == 1 || proto.ret.size == 2 ||
                proto.ret.size == 4 || proto.ret.size == 8)
@@ -1575,7 +1627,26 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
       return nullptr;
     bool fp = ty->isFloatingPointTy();
     llvm::Value *v;
-    if (win) {
+    if (arm32) {
+      // r0-r3, 64-bit values in an even/odd pair (low word first).
+      bool wide = ty->isDoubleTy() || ty->isIntegerTy(64);
+      if (wide && (ints & 1))
+        ++ints;
+      if (ints + (wide ? 2 : 1) <= intRegs.size()) {
+        if (wide) {
+          llvm::Value *lo = b.CreateAnd(state(intRegs[ints]), 0xffffffffull);
+          llvm::Value *hi = b.CreateShl(state(intRegs[ints + 1]), 32);
+          llvm::Value *v64 = b.CreateOr(lo, hi);
+          v = ty->isDoubleTy() ? b.CreateBitCast(v64, ty) : v64;
+          ints += 2;
+        } else {
+          v = fromReg(state(intRegs[ints++]), ty);
+        }
+      } else {
+        ints = intRegs.size();
+        v = fromStack(ty);
+      }
+    } else if (win) {
       if (pos < 4)
         v = fromReg(state(fp ? fpRegs[pos] : intRegs[pos]), ty);
       else
@@ -1626,8 +1697,19 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
 
   // The result in the state: rax for integers and pointers, xmm0 for
   // floating point; other caller-saved registers become poison.
-  llvm::Value *rax = nullptr, *xmm0 = nullptr;
-  if (retTy->isPointerTy())
+  llvm::Value *rax = nullptr, *xmm0 = nullptr, *r1 = nullptr;
+  if (arm32 && !retTy->isVoidTy()) {
+    // Soft-float: r0 (and r1 for 64-bit results), 32-bit values zero-
+    // extended in their containers.
+    unsigned bits = retTy->isPointerTy() ? 32 : retTy->getPrimitiveSizeInBits();
+    llvm::Value *v = retTy->isPointerTy() ? b.CreatePtrToInt(nc, i64)
+                     : retTy->isFloatingPointTy()
+                         ? b.CreateZExt(b.CreateBitCast(nc, b.getIntNTy(bits)), i64)
+                         : b.CreateZExtOrTrunc(nc, i64);
+    rax = b.CreateAnd(v, 0xffffffffull);
+    if (bits == 64 && ci.intRets.size() > 1)
+      r1 = b.CreateLShr(v, 32);
+  } else if (retTy->isPointerTy())
     rax = b.CreatePtrToInt(nc, i64);
   else if (retTy->isFloatingPointTy())
     xmm0 = b.CreateZExt(b.CreateBitCast(nc, b.getIntNTy(retTy->getPrimitiveSizeInBits())), i128);
@@ -1641,6 +1723,8 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
     llvm::Value *r;
     if (i == kRet && rax)
       r = rax;
+    else if (r1 && i == ci.intRets[1])
+      r = r1;
     else if (i == kFpRet && xmm0)
       r = xmm0;
     else if (ci.calleeSaved.test(i) || i == kSp || i == kMemIdx)
@@ -1899,7 +1983,14 @@ std::optional<Prototype> jniCall(llvm::CallInst *c, llvm::Value *target) {
         return v;
     }
   };
-  auto *ld = llvm::dyn_cast<llvm::LoadInst>(strip(target));
+  // ARM interworking: blx clears bit 0 of the target (and x, ~1).
+  llvm::Value *t = strip(target);
+  if (auto *andi = llvm::dyn_cast<llvm::BinaryOperator>(t);
+      andi && andi->getOpcode() == llvm::Instruction::And)
+    if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(andi->getOperand(1));
+        k && (k->getSExtValue() == -2 || k->getZExtValue() == 0xfffffffe))
+      t = strip(andi->getOperand(0));
+  auto *ld = llvm::dyn_cast<llvm::LoadInst>(t);
   if (!ld)
     return std::nullopt;
   unsigned pb = ld->getType()->isIntegerTy(32) ? 4 : 8;
@@ -2973,6 +3064,27 @@ CallSummary service::summaryFromPrototype(const Prototype &p,
   CallSummary s;
   s.complete = true;
   s.source = "import: " + p.source;
+  if (conv == x86::Convention::AAPCS) {
+    // Soft-float AAPCS: register words in r0-r3, 64-bit values in an
+    // even/odd pair; results in r0 (r0:r1).
+    unsigned ints = 0;
+    for (auto &[n, t] : p.params) {
+      unsigned words = armWide(t) ? 2 : t.cls == CType::Record
+                                            ? std::max(1u, (t.size + 3) / 4)
+                                            : 1;
+      if (words == 2 && (ints & 1))
+        ++ints;
+      if (ints + words <= 4)
+        ints += words;
+      else {
+        s.stackArgs += words;
+        ints = 4;
+      }
+    }
+    s.intArgs = p.variadic ? 4 : ints;
+    s.returnsRax = p.ret.cls != CType::Void || p.hiddenReturn;
+    return s;
+  }
   unsigned maxInt = win ? 4 : a64 ? 8 : 6, maxFp = win ? 4 : 8;
   auto inRegs = [&](const CType &t) {
     // By-value records: Win64 passes 1/2/4/8 bytes in a register and

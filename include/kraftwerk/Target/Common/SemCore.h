@@ -148,6 +148,20 @@ public:
   Value fround(Value a);
   /// Integer -> float of width `fw`, rounding to nearest.
   Value sitofp(unsigned fw, Value a);
+  /// Clears the sign bit (exact absolute value).
+  Value fabs(Value a);
+  /// Rounding modes: 0 nearest even (N), 1 toward -inf (M), 2 toward +inf
+  /// (P), 3 toward zero (Z), 4 nearest away (A).
+  Value frint(unsigned mode, Value a);
+  /// Float -> `w`-bit integer: rounded as `mode` says, then saturated; NaN
+  /// gives 0. `fbits` (fixed point) multiplies by 2^fbits first.
+  Value fcvtInt(unsigned w, bool isSigned, unsigned mode, Value a,
+                unsigned fbits = 0);
+  /// Integer -> float of width `fw` (round to nearest), divided by 2^fbits.
+  Value itofp(unsigned fw, bool isSigned, Value a, unsigned fbits = 0);
+  /// FP compare of bit patterns with an arith predicate name (oeq, oge, ogt,
+  /// ole, olt, une, uno, ...).
+  Value fcmp(llvm::StringRef pred, Value a, Value b2);
   /// Float width conversion (16 = half precision).
   Value fpconv(unsigned fw, Value a);
   /// CRC-32C (Castagnoli, reflected) of `data` continuing from `crc` (i32).

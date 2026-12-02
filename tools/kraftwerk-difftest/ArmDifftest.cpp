@@ -40,6 +40,7 @@
 #include <unicorn/unicorn.h>
 
 #include <csetjmp>
+#include <cmath>
 #include <csignal>
 #include <cstring>
 #include <map>
@@ -70,6 +71,30 @@ static_assert(offsetof(State, tpidr) == StateLayout::tpidr, "layout");
 
 int ucR(unsigned i) {
   return i < 13 ? UC_ARM_REG_R0 + i : i == 13 ? UC_ARM_REG_SP : UC_ARM_REG_LR;
+}
+
+/// Equal at one float width (16, 32 or 64-bit lanes), or NaN on both
+/// sides lane by lane: NaN payloads are not modelled.
+bool sameUpToNaN(uint64_t a, uint64_t b) {
+  for (unsigned w : {16u, 32u, 64u}) {
+    unsigned ew = w == 16 ? 5 : w == 32 ? 8 : 11, fw = w - ew - 1;
+    bool ok = true, any = false;
+    for (unsigned off = 0; off < 64 && ok; off += w) {
+      uint64_t m = w == 64 ? ~0ull : (1ull << w) - 1;
+      uint64_t x = (a >> off) & m, y = (b >> off) & m;
+      if (x == y)
+        continue;
+      auto nan = [&](uint64_t v) {
+        return ((v >> fw) & ((1ull << ew) - 1)) == (1ull << ew) - 1 &&
+               (v & ((1ull << fw) - 1));
+      };
+      ok = nan(x) && nan(y);
+      any = true;
+    }
+    if (ok && any)
+      return true;
+  }
+  return false;
 }
 
 jmp_buf *unresolvedExit = nullptr;
@@ -259,6 +284,31 @@ public:
     State in{};
     for (auto &r : in.r)
       r = uint32_t(rng());
+    if (formsMode) {
+      // FP edge values in a third of the d registers (as a double, or as
+      // two floats): signed zeros, infinities, NaNs, halves, integer
+      // boundaries, denormals.
+      static const double dEdges[] = {
+          0.0, -0.0, 1.0, -1.0, 0.5, 1.5, 2.5, -2.5, 1e300, -1e300,
+          INFINITY, -INFINITY, NAN, 2147483647.0, 2147483648.0,
+          -2147483648.0, -2147483649.0, 4294967295.0, 4294967296.0,
+          65535.5, -32768.0, 32767.75, 1e-310, 3.0e9, -0.75, 1e-40};
+      for (auto &d : in.d) {
+        unsigned k = rng() % 6;
+        if (k >= 2)
+          continue;
+        double x = dEdges[rng() % std::size(dEdges)];
+        if (k == 0) {
+          std::memcpy(&d, &x, 8);
+        } else {
+          float f0 = float(x), f1 = float(dEdges[rng() % std::size(dEdges)]);
+          uint32_t u0, u1;
+          std::memcpy(&u0, &f0, 4);
+          std::memcpy(&u1, &f1, 4);
+          d = uint64_t(u0) | (uint64_t(u1) << 32);
+        }
+      }
+    }
     if (formsMode)
       for (auto &r : in.r) {
         static const uint32_t edges[] = {0, 1, 2, 0xffffffff, 0xfffffffe,
@@ -308,8 +358,6 @@ public:
       uc_reg_write(uc, UC_ARM_REG_D0 + i, &in.d[i]);
     uint32_t tp = uint32_t(in.tpidr);
     uc_reg_write(uc, UC_ARM_REG_C13_C0_3, &tp);
-    uint32_t fpscr = 0;
-    uc_reg_write(uc, UC_ARM_REG_FPSCR, &fpscr);
     uc_err e = uc_emu_start(uc, entry | (thumb ? 1 : 0), kReturnAddr, 0,
                             formsMode ? 2 : 50'000'000);
     uint32_t pc = 0;
@@ -398,8 +446,9 @@ public:
                                            : "r" + std::to_string(i),
                                 out.r[i], hw.r[i], in.r[i])
                             .str());
-    static const char *const flagNames[] = {"N", "Z", "C", "V", "Q",
-                                            "GE0", "GE1", "GE2", "GE3"};
+    static const char *const flagNames[] = {
+        "N", "Z", "C", "V", "Q", "GE0", "GE1", "GE2", "GE3",
+        "FPSCR.N", "FPSCR.Z", "FPSCR.C", "FPSCR.V", "FPSCR.QC"};
     if (!abi)
       for (unsigned i = 0; i < kNumFlags; ++i)
         if ((out.flags[i] & 1) != hw.flags[i])
@@ -407,7 +456,9 @@ public:
                                   flagNames[i], out.flags[i] & 1, hw.flags[i])
                               .str());
     for (unsigned i = 0; i < kNumD; ++i)
-      if (liveD[i] && out.d[i] != hw.d[i])
+      if (liveD[i] && out.d[i] != hw.d[i] &&
+          !((formsMode || llvm::is_contained(argKinds, "nan")) &&
+            sameUpToNaN(out.d[i], hw.d[i])))
         return mismatch(formatv("trial {0}: d{1} lifted={2:x} hw={3:x}", n, i,
                                 out.d[i], hw.d[i])
                             .str());
@@ -467,20 +518,30 @@ public:
 private:
   // N Z C V Q are CPSR bits 31..27, GE[3:0] bits 19..16; the rest
   // (mode, T) is kept.
+  // FPSCR: N Z C V QC in bits 31..27 (the rest 0: round to nearest, no
+  // flush to zero, default NaN off).
+  static constexpr unsigned kCpsrFlags = 9;
   static unsigned cpsrBit(unsigned i) { return i < 5 ? 31 - i : 16 + (i - 5); }
   void writeFlags(const uint8_t *f) {
     uint32_t cpsr = 0;
     uc_reg_read(uc, UC_ARM_REG_CPSR, &cpsr);
     cpsr &= ~0xf80f0000u;
-    for (unsigned i = 0; i < kNumFlags; ++i)
+    for (unsigned i = 0; i < kCpsrFlags; ++i)
       cpsr |= uint32_t(f[i] & 1) << cpsrBit(i);
     uc_reg_write(uc, UC_ARM_REG_CPSR, &cpsr);
+    uint32_t fpscr = 0;
+    for (unsigned i = kCpsrFlags; i < kNumFlags; ++i)
+      fpscr |= uint32_t(f[i] & 1) << (31 - (i - kCpsrFlags));
+    uc_reg_write(uc, UC_ARM_REG_FPSCR, &fpscr);
   }
   void readFlags(uint8_t *f) {
-    uint32_t cpsr = 0;
+    uint32_t cpsr = 0, fpscr = 0;
     uc_reg_read(uc, UC_ARM_REG_CPSR, &cpsr);
-    for (unsigned i = 0; i < kNumFlags; ++i)
+    uc_reg_read(uc, UC_ARM_REG_FPSCR, &fpscr);
+    for (unsigned i = 0; i < kCpsrFlags; ++i)
       f[i] = (cpsr >> cpsrBit(i)) & 1;
+    for (unsigned i = kCpsrFlags; i < kNumFlags; ++i)
+      f[i] = (fpscr >> (31 - (i - kCpsrFlags))) & 1;
   }
   bool fail(const std::string &m) {
     err = m;
@@ -611,6 +672,28 @@ unsigned runForms(mlir::MLIRContext &ctx, const A64Options &o, bool thumb,
         (inst.getOperand(2).getReg() == inst.getOperand(0).getReg() ||
          inst.getOperand(2).getReg() == inst.getOperand(1).getReg()))
       return;
+    // mrs reads the mode bits: Unicorn runs privileged, the semantics model
+    // user mode. Tested in function mode.
+    if (n == "MRS" || n == "t2MRS_AR")
+      return;
+    // Most significant word multiply-accumulate with Ra = pc: UNPREDICTABLE.
+    if (n.starts_with("SMML") || n.starts_with("t2SMML"))
+      for (unsigned i = 0; i < inst.getNumOperands(); ++i)
+        if (inst.getOperand(i).isReg() &&
+            dec.reg(inst.getOperand(i).getReg()).kind == RegRef::PC)
+          return;
+    // Load multiple with writeback into a listed base: UNKNOWN.
+    if (n.contains("LDM") && n.ends_with("_UPD")) {
+      unsigned base = inst.getOperand(1).getReg();
+      for (unsigned i = 2; i < inst.getNumOperands(); ++i)
+        if (inst.getOperand(i).isReg() && inst.getOperand(i).getReg() == base)
+          return;
+    }
+    // vzip/vuzp/vtrn of a register with itself: UNPREDICTABLE.
+    if ((n.starts_with("VZIP") || n.starts_with("VUZP") ||
+         n.starts_with("VTRN")) &&
+        inst.getOperand(0).getReg() == inst.getOperand(1).getReg())
+      return;
     // wfi / wfe stop the emulator.
     if (n.contains("HINT") && inst.getNumOperands() && inst.getOperand(0).isImm() &&
         (inst.getOperand(0).getImm() == 2 || inst.getOperand(0).getImm() == 3))
@@ -689,10 +772,14 @@ unsigned runForms(mlir::MLIRContext &ctx, const A64Options &o, bool thumb,
       auto j = liftAndJit(ctx, formImage, kAt, "form", o);
       if (!j) {
         std::string why = toString(j.takeError());
+        if (StringRef(why).contains("UNPREDICTABLE"))
+          continue; // this encoding only
         if (StringRef(why).contains("cannot lift") ||
             StringRef(why).contains("no semantics") ||
             StringRef(why).contains("not modelled")) {
           ++unsupported[name];
+          if (getenv("KRAFTWERK_FORMS_WHY"))
+            errs() << name << " [" << text << "]: " << why << "\n";
           break;
         }
         outs() << "FAIL " << name << " [" << text << "] " << hex << ": "

@@ -128,7 +128,7 @@ common::FrontEnd::Decoded ArmFrontEnd::decode(uint64_t addr,
     info.isCall = true;
   } else if (d.isBranch() || toPC) {
     info.flow = cond ? Flow::CondJump : Flow::Jump;
-  } else if (name == "TRAP" || name == "tTRAP" || name == "UDF" ||
+  } else if (name == "TRAP" || name == "t__brkdiv0" || name == "tTRAP" || name == "UDF" ||
              name == "tUDF" || name == "t2UDF" || name == "BKPT" ||
              name == "tBKPT") {
     info.flow = Flow::Trap;
@@ -141,6 +141,8 @@ common::FrontEnd::Decoded ArmFrontEnd::decode(uint64_t addr,
         info.target = *t;
         bool switches = name == "BLXi" || name == "tBLXi";
         modes.try_emplace(*t, switches ? !thumb : thumb);
+        if (info.isCall)
+          img.noteCodeMode(*t, switches ? !thumb : thumb);
       }
   if (!keep)
     return Decoded::Ok;

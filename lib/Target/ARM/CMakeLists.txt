@@ -14,6 +14,7 @@ add_mlir_library(KraftwerkARM
   Decoder.cpp
   Lifter.cpp
   Semantics.cpp
+  Neon.cpp
 
   LINK_LIBS PUBLIC
   KraftwerkMach

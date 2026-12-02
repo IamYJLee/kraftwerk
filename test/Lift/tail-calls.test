@@ -1,0 +1,14 @@
+# Indirect tail calls through function tables (x86-tail-calls): a jump
+# through load(base + k), base loaded from an argument, with the stack at
+# its entry value becomes a call and a return, so the function gets a
+# signature. A call to a noreturn import (abort) ends its block: nothing
+# after it is decoded. ARM versions in arm.test.
+# RUN: clang --target=x86_64-linux-gnu -O2 -shared -fPIC -nostdlib -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/abi/tail.c -o %t.so
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"tablecall","view":"c"}' | FileCheck %s --check-prefix=TAIL
+# TAIL: uint64_t ret = (*(void (*)())*(uint64_t *)(*(uint64_t *)rdi + 0x18))(rdi, 7,
+# TAIL-NEXT: return ret;
+# TAIL: 0 unresolved jumps
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"checked","view":"c"}' | FileCheck %s --check-prefix=NORET
+# NORET: abort();
+# NORET-NEXT: __builtin_unreachable();
+# NORET: 0 unresolved jumps, 0 stubs

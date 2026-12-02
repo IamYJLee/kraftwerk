@@ -638,6 +638,8 @@ unsigned BinaryImage::addEntryStubFunctions() {
 unsigned BinaryImage::addImportThunks() {
   if (archKind == Arch::AArch64)
     return addImportThunksA64();
+  if (archKind == Arch::ARM)
+    return addImportThunksARM();
   if (imports.empty() ||
       (archKind != Arch::X86_64 && archKind != Arch::X86_32))
     return 0;
@@ -778,6 +780,52 @@ unsigned BinaryImage::addImportThunksA64() {
       if (thunks.count(entryAddr))
         continue;
       nameThunk(entryAddr, it->second);
+      ++added;
+    }
+  }
+  return added;
+}
+
+unsigned BinaryImage::addImportThunksARM() {
+  if (imports.empty())
+    return 0;
+  // A32 PLT entries (lld, bfd): add ip, pc, #a; add ip, ip, #b;
+  // ldr pc, [ip, #c]!. The GOT slot is the entry + 8 + a + b + c.
+  auto modImm = [](uint32_t w) {
+    uint32_t i8 = w & 0xff, rot = 2 * ((w >> 8) & 15);
+    return rot ? (i8 >> rot) | (i8 << (32 - rot)) : i8;
+  };
+  unsigned added = 0;
+  for (const Segment &sg : segs) {
+    if (!sg.executable)
+      continue;
+    uint64_t start = (sg.addr + 3) & ~3ull;
+    for (uint64_t a = start; a + 12 <= sg.addr + sg.bytes.size(); a += 4) {
+      ArrayRef<uint8_t> b = bytesAt(a);
+      uint32_t w0 = word(b), w1 = word(b.drop_front(4)),
+               w2 = word(b.drop_front(8));
+      if ((w0 & 0xfffff000) != 0xe28fc000 || (w1 & 0xfffff000) != 0xe28cc000 ||
+          (w2 & 0xfffff000) != 0xe5bcf000)
+        continue;
+      uint64_t slot =
+          uint32_t(a + 8 + modImm(w0) + modImm(w1) + (w2 & 0xfff));
+      auto it = imports.find(slot);
+      if (it == imports.end()) {
+        // A slot for a function the image defines holds its address (the
+        // loader wrote it): the entry stands for that function.
+        ArrayRef<uint8_t> v = bytesAt(slot);
+        if (v.size() >= 4) {
+          uint64_t target = (uint32_t(v[0]) | uint32_t(v[1]) << 8 |
+                             uint32_t(v[2]) << 16 | uint32_t(v[3]) << 24) &
+                            ~1u;
+          if (target && isExecutable(target))
+            pltAliases[a] = target;
+        }
+        continue;
+      }
+      if (thunks.count(a))
+        continue;
+      nameThunk(a, it->second);
       ++added;
     }
   }
@@ -989,6 +1037,13 @@ bool kraftwerk::BinaryImage::isThumb(uint64_t addr) const {
     return false;
   if (thumbStarts.count(addr))
     return true;
+  // PLT stubs are A32 (lld and bfd emit ARM PLT entries).
+  if (const Segment *seg = segmentFor(addr))
+    if (seg->name == ".plt")
+      return false;
+  auto known = codeModes.find(addr);
+  if (known != codeModes.end())
+    return known->second;
   // The mapping symbol in force at addr ($t / $a), if any.
   auto it = mapping.upper_bound(addr);
   if (it != mapping.begin()) {

@@ -14,6 +14,12 @@
 // - jump_indirect through a fixed address (a tail call, see
 //   PromoteStack.cpp): like a call's operands, since the target returns to
 //   this function's caller.
+// - jump_indirect through a function table (`load(base + k)` with base a
+//   loaded pointer or an argument: vtables, JNIEnv, structs of callbacks)
+//   where the stack pointer, and the link register on Arm, still hold their
+//   entry values: a tail call. It becomes mach.call + return, so callers
+//   see a call (typed by the JNI and import rules) and the return state
+//   follows the convention. Jump tables (constant base, scaled index) stay.
 //
 // The lifted function then implements only the convention's contract:
 // kraftwerk-difftest --abi compares just those registers.
@@ -37,6 +43,95 @@ using namespace kraftwerk;
 using namespace kraftwerk::x86;
 
 namespace {
+
+  /// Peels zero extensions, truncations, low slices and Arm's interworking
+  /// mask (and x, ~1).
+static Value peel(Value v) {
+    while (true) {
+      Operation *d = v.getDefiningOp();
+      if (!d)
+        return v;
+      if (isa<arith::ExtUIOp, arith::TruncIOp>(d)) {
+        v = d->getOperand(0);
+        continue;
+      }
+      if (auto sl = dyn_cast<mach::SliceOp>(d); sl && sl.getOffset() == 0) {
+        v = sl.getInput();
+        continue;
+      }
+      if (auto a = dyn_cast<arith::AndIOp>(d)) {
+        APInt k;
+        if (matchPattern(a.getRhs(), m_ConstantInt(&k)) &&
+            k.getBitWidth() >= 2 && (~k).isOne()) {
+          v = a.getLhs();
+          continue;
+        }
+      }
+      return v;
+    }
+  }
+
+static void convertTableTailCalls(func::FuncOp fn,
+                                    const common::ArchInfo &arch) {
+    if (fn.getBody().empty())
+      return;
+    Block &entry = fn.getBody().front();
+    auto isEntryArg = [&](Value v, unsigned i) {
+      auto ba = dyn_cast<BlockArgument>(v);
+      return ba && ba.getOwner() == &entry && ba.getArgNumber() == i;
+    };
+    SmallVector<mach::JumpIndirectOp> tails;
+    fn.walk([&](mach::JumpIndirectOp j) {
+      ValueRange st = j.getState();
+      if (st.size() != arch.numValues ||
+          !isEntryArg(peel(st[arch.spIdx]), arch.spIdx))
+        return;
+      if (arch.linkReg && !isEntryArg(peel(st[*arch.linkReg]), *arch.linkReg) &&
+          !isEntryArg(st[*arch.linkReg], *arch.linkReg))
+        return;
+      auto ld = peel(j.getTarget()).getDefiningOp<mach::LoadOp>();
+      if (!ld)
+        return;
+      Value a = peel(ld.getAddr());
+      if (auto add = a.getDefiningOp<arith::AddIOp>()) {
+        if (!matchPattern(add.getRhs(), m_Constant()))
+          return;
+        a = peel(add.getLhs());
+      }
+      bool base = a.getDefiningOp<mach::LoadOp>() ||
+                  (isa<BlockArgument>(a) &&
+                   cast<BlockArgument>(a).getOwner() == &entry);
+      if (base)
+        tails.push_back(j);
+    });
+    OpBuilder b(fn.getContext());
+    for (mach::JumpIndirectOp j : tails) {
+      b.setInsertionPoint(j);
+      SmallVector<Value> state(j.getState());
+      auto call = mach::CallOp::create(b, j.getLoc(), ValueRange(state).getTypes(),
+                                       j.getTarget(), state);
+      func::ReturnOp::create(b, j.getLoc(), call.getResults());
+      j.erase();
+    }
+  }
+
+struct TailCallsPass
+    : PassWrapper<TailCallsPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(TailCallsPass)
+  StringRef getArgument() const override { return "x86-tail-calls"; }
+  StringRef getDescription() const override {
+    return "Indirect jumps through function tables with the stack and link "
+           "register at their entry values become call + return";
+  }
+  void getDependentDialects(DialectRegistry &r) const override {
+    r.insert<mach::MachDialect>();
+  }
+  void runOnOperation() override {
+    func::FuncOp fn = getOperation();
+    if (const common::ArchInfo *arch = common::archOf(fn))
+      convertTableTailCalls(fn, *arch);
+  }
+};
 
 struct PruneStatePass
     : PassWrapper<PruneStatePass, OperationPass<func::FuncOp>> {
@@ -119,6 +214,11 @@ std::unique_ptr<Pass> kraftwerk::x86::createPruneStatePass(Convention c) {
   return std::make_unique<PruneStatePass>(c);
 }
 
+std::unique_ptr<Pass> kraftwerk::x86::createTailCallsPass() {
+  return std::make_unique<TailCallsPass>();
+}
+
 void kraftwerk::x86::registerPruneStatePass() {
   PassRegistration<PruneStatePass>();
+  PassRegistration<TailCallsPass>();
 }

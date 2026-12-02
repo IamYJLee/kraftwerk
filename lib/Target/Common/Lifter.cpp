@@ -90,9 +90,43 @@ FrontEnd::Decoded FunctionLifter::decodeAt(uint64_t addr, InsnInfo &info,
   return fe.decode(addr, info, keep);
 }
 
+/// Library functions that never return, by name: a call to an import thunk
+/// for one ends its block (on ARM, literal pools follow such calls).
+static bool isNoReturnImport(llvm::StringRef name) {
+  name = name.rsplit('!').second.empty() ? name : name.rsplit('!').second;
+  name = name.split('@').first;
+  static const char *const kNames[] = {
+      "abort", "exit", "_exit", "_Exit", "quick_exit", "__stack_chk_fail",
+      "__stack_chk_fail_local", "__assert_fail", "__assert2",
+      "__assert_rtn", "__cxa_throw", "__cxa_rethrow", "_Unwind_Resume",
+      "__cxa_end_cleanup", "longjmp", "siglongjmp", "_longjmp",
+      "pthread_exit", "__cxa_bad_cast", "__cxa_bad_typeid",
+      "__cxa_pure_virtual", "__cxa_deleted_virtual",
+      "__cxa_call_unexpected", "_ZSt9terminatev", "__fortify_fail",
+      "__fortify_chk_fail", "__android_log_assert", "abort_message",
+      "__libc_fatal", "err", "errx", "verr", "verrx", "ExitProcess",
+      "TerminateProcess", "RaiseFailFastException", "__chk_fail",
+      "_invalid_parameter_noinfo_noreturn", "__std_terminate"};
+  for (const char *n : kNames)
+    if (name == n)
+      return true;
+  // libc++ / libstdc++ throw helpers (std::__throw_length_error, ...).
+  return name.starts_with("_Z") && name.contains("__throw_");
+}
+
 bool FunctionLifter::returns(uint64_t entry, unsigned depth) {
   if (auto it = returnsCache.find(entry); it != returnsCache.end())
     return it->second;
+  if (auto t = image.importThunks().find(entry);
+      t != image.importThunks().end() && isNoReturnImport(t->second))
+    return returnsCache[entry] = false;
+  if (auto t = image.pltAliasMap().find(entry);
+      t != image.pltAliasMap().end() && depth <= 8) {
+    if (auto n = image.symbolAt(t->second); n && isNoReturnImport(*n))
+      return returnsCache[entry] = false;
+    bool r = returns(t->second, depth + 1);
+    return returnsCache[entry] = r;
+  }
   if (depth > 8)
     return true;
   returnsCache[entry] = true; // recursion: assume it returns

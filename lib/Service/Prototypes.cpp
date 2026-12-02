@@ -7,6 +7,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "kraftwerk/Service/Prototypes.h"
+
+#include <map>
 #include "kraftwerk/Service/JNI.h"
 
 #include "llvm/Demangle/Demangle.h"
@@ -202,8 +204,90 @@ const PrototypeDB &PrototypeDB::forConvention(x86::Convention conv) {
   return glibc;
 }
 
+/// The ARM EABI run-time helpers (division, 64-bit arithmetic, soft-float,
+/// memory) that armeabi code calls; the C library headers do not declare
+/// them. Sizes are ARM's (int, long and pointers 4 bytes).
+static std::optional<Prototype> aeabiPrototype(llvm::StringRef name) {
+  static const std::map<std::string, Prototype> table = [] {
+    std::map<std::string, Prototype> t;
+    CType i{"int", CType::Int, 4, false}, u{"unsigned int", CType::Int, 4, false},
+        ll{"long long", CType::Int, 8, false},
+        ull{"unsigned long long", CType::Int, 8, false},
+        d{"double", CType::FP, 8, false}, f{"float", CType::FP, 4, false},
+        vp{"void *", CType::Int, 4, true}, cvp{"const void *", CType::Int, 4, true},
+        sz{"size_t", CType::Int, 4, false}, v{"void", CType::Void, 0, false};
+    auto add = [&](const char *n, CType ret,
+                   std::vector<std::pair<std::string, CType>> ps) {
+      Prototype p;
+      p.name = n;
+      p.ret = ret;
+      p.params = std::move(ps);
+      p.source = "ARM run-time ABI";
+      t[n] = p;
+    };
+    add("__aeabi_idiv", i, {{"numerator", i}, {"denominator", i}});
+    add("__aeabi_uidiv", u, {{"numerator", u}, {"denominator", u}});
+    // {quotient, remainder} in r0, r1: the quotient.
+    add("__aeabi_idivmod", i, {{"numerator", i}, {"denominator", i}});
+    add("__aeabi_uidivmod", u, {{"numerator", u}, {"denominator", u}});
+    add("__aeabi_ldivmod", ll, {{"numerator", ll}, {"denominator", ll}});
+    add("__aeabi_uldivmod", ull, {{"numerator", ull}, {"denominator", ull}});
+    add("__aeabi_lmul", ll, {{"a", ll}, {"b", ll}});
+    for (const char *n : {"__aeabi_llsl", "__aeabi_llsr", "__aeabi_lasr"})
+      add(n, ll, {{"value", ll}, {"shift", i}});
+    for (const char *n : {"__aeabi_memcpy", "__aeabi_memcpy4", "__aeabi_memcpy8",
+                          "__aeabi_memmove", "__aeabi_memmove4",
+                          "__aeabi_memmove8"})
+      add(n, v, {{"dest", vp}, {"src", cvp}, {"n", sz}});
+    // Note the order: dest, n, c.
+    for (const char *n : {"__aeabi_memset", "__aeabi_memset4", "__aeabi_memset8"})
+      add(n, v, {{"dest", vp}, {"n", sz}, {"c", i}});
+    for (const char *n : {"__aeabi_memclr", "__aeabi_memclr4", "__aeabi_memclr8"})
+      add(n, v, {{"dest", vp}, {"n", sz}});
+    for (const char *n : {"__aeabi_dadd", "__aeabi_dsub", "__aeabi_drsub",
+                          "__aeabi_dmul", "__aeabi_ddiv"})
+      add(n, d, {{"a", d}, {"b", d}});
+    for (const char *n : {"__aeabi_fadd", "__aeabi_fsub", "__aeabi_frsub",
+                          "__aeabi_fmul", "__aeabi_fdiv"})
+      add(n, f, {{"a", f}, {"b", f}});
+    for (const char *n : {"__aeabi_dcmpeq", "__aeabi_dcmplt", "__aeabi_dcmple",
+                          "__aeabi_dcmpge", "__aeabi_dcmpgt", "__aeabi_dcmpun"})
+      add(n, i, {{"a", d}, {"b", d}});
+    for (const char *n : {"__aeabi_fcmpeq", "__aeabi_fcmplt", "__aeabi_fcmple",
+                          "__aeabi_fcmpge", "__aeabi_fcmpgt", "__aeabi_fcmpun"})
+      add(n, i, {{"a", f}, {"b", f}});
+    add("__aeabi_i2d", d, {{"a", i}});
+    add("__aeabi_ui2d", d, {{"a", u}});
+    add("__aeabi_l2d", d, {{"a", ll}});
+    add("__aeabi_ul2d", d, {{"a", ull}});
+    add("__aeabi_i2f", f, {{"a", i}});
+    add("__aeabi_ui2f", f, {{"a", u}});
+    add("__aeabi_l2f", f, {{"a", ll}});
+    add("__aeabi_ul2f", f, {{"a", ull}});
+    add("__aeabi_d2iz", i, {{"a", d}});
+    add("__aeabi_d2uiz", u, {{"a", d}});
+    add("__aeabi_d2lz", ll, {{"a", d}});
+    add("__aeabi_d2ulz", ull, {{"a", d}});
+    add("__aeabi_f2iz", i, {{"a", f}});
+    add("__aeabi_f2uiz", u, {{"a", f}});
+    add("__aeabi_f2lz", ll, {{"a", f}});
+    add("__aeabi_f2ulz", ull, {{"a", f}});
+    add("__aeabi_f2d", d, {{"a", f}});
+    add("__aeabi_d2f", f, {{"a", d}});
+    add("__aeabi_read_tp", vp, {});
+    return t;
+  }();
+  auto it = table.find(name.str());
+  if (it == table.end())
+    return std::nullopt;
+  return it->second;
+}
+
 std::optional<Prototype> PrototypeDB::function(llvm::StringRef name) const {
   llvm::StringRef plain = plainName(name);
+  if (plain.starts_with("__aeabi_"))
+    if (auto p = aeabiPrototype(plain))
+      return p;
   // JNI entry points found in the binary or declared in the app's DEX.
   if (auto p = extraPrototype(plain))
     return p;

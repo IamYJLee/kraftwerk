@@ -1540,6 +1540,12 @@ void kraftwerk::x86::addAbiPipeline(OpPassManager &pm,
   pm.addPass(createCSEPass());
   pm.addNestedPass<func::FuncOp>(createPruneStatePass(options.convention));
   addPromoteStackPipeline(pm, options);
+  // Tail calls through function tables show once the stack is promoted
+  // (Arm reloads lr from the frame); the new calls get the convention too.
+  pm.addNestedPass<func::FuncOp>(createTailCallsPass());
+  pm.addNestedPass<func::FuncOp>(createPruneStatePass(options.convention));
+  pm.addPass(createCanonicalizerPass());
+  pm.addPass(createCSEPass());
 }
 
 void kraftwerk::x86::registerX86Passes() {

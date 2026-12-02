@@ -3,6 +3,11 @@
 #include "kraftwerk/Service/Disassembler.h"
 
 #include "kraftwerk/Target/AArch64/Decoder.h"
+#ifdef KRAFTWERK_HAVE_ARM
+#include "kraftwerk/Target/ARM/Decoder.h"
+#include "kraftwerk/Target/ARM/Lifter.h"
+#include "llvm/MC/MCInst.h"
+#endif
 
 #include "llvm/MC/MCInstrDesc.h"
 #include "llvm/Support/FormatVariadic.h"
@@ -76,9 +81,127 @@ static Insn decodeA64(const BinaryImage &image, uint64_t addr) {
   return out;
 }
 
+#ifdef KRAFTWERK_HAVE_ARM
+/// ARMv7 through LLVM MC, in the instruction set the image says for the
+/// address (A32: 4 bytes; T32: 2 or 4).
+static Insn decodeArm(const BinaryImage &image, uint64_t addr) {
+  Insn out;
+  out.addr = addr;
+  llvm::ArrayRef<uint8_t> bytes = image.bytesAt(addr);
+  arm::Decoder &dec = arm::Decoder::get();
+  bool thumb = image.isThumb(addr);
+  unsigned align = thumb ? 2 : 4;
+  llvm::MCInst inst;
+  unsigned size = 0;
+  if (bytes.size() < align || (addr % align) ||
+      !dec.decode(bytes, addr, thumb, inst, size)) {
+    out.kind = Insn::Kind::Invalid;
+    out.length = bytes.size() >= align && !(addr % align) ? align : 1;
+    if (bytes.empty()) {
+      out.text = "?? (unmapped)";
+      out.mnemonic = "db";
+      return out;
+    }
+    out.bytes.assign(bytes.begin(), bytes.begin() + out.length);
+    uint32_t w = 0;
+    for (unsigned i = out.length; i-- > 0;)
+      w = (w << 8) | bytes[i];
+    out.mnemonic = out.length == 1 ? "db" : out.length == 2 ? ".short" : ".word";
+    out.text = out.length == 1 ? llvm::formatv("db 0x{0:x-2}", w).str()
+               : out.length == 2 ? llvm::formatv(".short 0x{0:x-4}", w).str()
+                                 : llvm::formatv(".word 0x{0:x-8}", w).str();
+    return out;
+  }
+  out.length = size;
+  out.bytes.assign(bytes.begin(), bytes.begin() + size);
+  out.text = dec.print(inst, addr, thumb);
+  out.mnemonic = llvm::StringRef(out.text).trim().split(' ').first.str();
+  const llvm::MCInstrDesc &d = dec.desc(inst.getOpcode());
+  llvm::StringRef name = dec.opcodeName(inst.getOpcode());
+  auto reg = [&](unsigned i) {
+    return i < inst.getNumOperands() && inst.getOperand(i).isReg()
+               ? dec.reg(inst.getOperand(i).getReg())
+               : arm::RegRef{};
+  };
+  auto imm = [&](unsigned i) -> int64_t {
+    return i < inst.getNumOperands() && inst.getOperand(i).isImm()
+               ? inst.getOperand(i).getImm()
+               : 0;
+  };
+  // Writes to pc: defs, or a loaded register list (pop {.., pc}).
+  bool toPC = false, popsPC = false;
+  for (unsigned i = 0; i < inst.getNumOperands(); ++i)
+    if (reg(i).kind == arm::RegRef::PC &&
+        (i < d.getNumDefs() ||
+         (d.isVariadic() && i >= d.getNumOperands() && d.mayLoad()))) {
+      toPC = true;
+      popsPC = i >= d.getNumDefs();
+    }
+  int predIdx = d.findFirstPredOperandIdx();
+  unsigned pred = predIdx >= 0 ? unsigned(imm(unsigned(predIdx))) : 14;
+  if (name == "tBcc" || name == "t2Bcc")
+    pred = unsigned(imm(1));
+  uint64_t pcv = addr + (thumb ? 4 : 8);
+  // Literal pool and pc-relative addresses.
+  if (name.contains("pci")) {
+    int64_t k = imm(1) == INT32_MIN ? 0 : imm(1);
+    out.memRef = uint32_t((pcv & ~3ull) + k);
+  } else if ((name == "LDRi12" || name == "LDRBi12") &&
+             reg(1).kind == arm::RegRef::PC) {
+    out.memRef = uint32_t(pcv + imm(2));
+  } else if ((name == "VLDRD" || name == "VLDRS") &&
+             reg(1).kind == arm::RegRef::PC) {
+    int64_t o = (imm(2) & 0xff) * 4;
+    out.memRef = uint32_t((pcv & ~3ull) + ((imm(2) >> 8) & 1 ? -o : o));
+  } else if (name == "tADR") {
+    out.memRef = uint32_t((pcv & ~3ull) + imm(1) * 4);
+  } else if (name == "t2ADR") {
+    out.memRef = uint32_t((pcv & ~3ull) + imm(1));
+  }
+  bool lrReturn = (name == "tBX" || name == "BX") &&
+                  reg(0).kind == arm::RegRef::GPR && reg(0).idx == arm::kLr;
+  bool movPcLr = toPC && name.contains("MOV") &&
+                 reg(1).kind == arm::RegRef::GPR && reg(1).idx == arm::kLr;
+  bool isReturn = d.isReturn() || name == "BX_RET" || name == "tBX_RET" ||
+                  name == "MOVPCLR" || lrReturn || movPcLr ||
+                  (popsPC && (reg(0).idx == arm::kSp || name.starts_with("tPOP")));
+  if (d.isCall()) {
+    out.target = d.isIndirectBranch() ? std::nullopt
+                                      : dec.branchTarget(inst, addr, thumb, size);
+    out.kind = out.target ? Insn::Kind::Call : Insn::Kind::IndirectCall;
+    if (out.target) {
+      bool switches = name == "BLXi" || name == "tBLXi";
+      image.noteCodeMode(*out.target, switches ? !thumb : thumb);
+    }
+  } else if (isReturn) {
+    out.kind = pred == 14 ? Insn::Kind::Ret : Insn::Kind::Other;
+  } else if (d.isBranch() || toPC) {
+    out.target = d.isIndirectBranch() || toPC
+                     ? std::nullopt
+                     : dec.branchTarget(inst, addr, thumb, size);
+    bool cond = pred != 14 || name == "tCBZ" || name == "tCBNZ";
+    out.kind = cond && out.target ? Insn::Kind::CondJump
+               : out.target       ? Insn::Kind::Jump
+               : cond             ? Insn::Kind::Other
+                                  : Insn::Kind::IndirectJump;
+    if (out.target)
+      image.noteCodeMode(*out.target, thumb);
+  } else if (name == "TRAP" || name == "tTRAP" || name == "UDF" ||
+             name == "tUDF" || name == "t2UDF" || name == "BKPT" ||
+             name == "tBKPT") {
+    out.kind = Insn::Kind::Trap;
+  }
+  return out;
+}
+#endif
+
 Insn Disassembler::decode(const BinaryImage &image, uint64_t addr) const {
   if (image.arch() == BinaryImage::Arch::AArch64)
     return decodeA64(image, addr);
+#ifdef KRAFTWERK_HAVE_ARM
+  if (image.arch() == BinaryImage::Arch::ARM)
+    return decodeArm(image, addr);
+#endif
   Insn out;
   out.addr = addr;
   llvm::ArrayRef<uint8_t> bytes = image.bytesAt(addr);

@@ -147,24 +147,14 @@ public:
   /// fminnm/fmaxnm: a quiet NaN operand loses against a number.
   Value fminnm(Value a, Value b2);
   Value fmaxnm(Value a, Value b2);
-  Value fabs(Value a);
   /// NZCV of fcmp: less 1000, equal 0110, greater 0010, unordered 0011.
   void fcmpNZCV(Value a, Value b2);
   /// fccmp: fcmp flags if `c`, else the 4-bit immediate i.
   void fccmp(Value c, Value a, Value b2, unsigned i);
-  /// Rounding modes: 0 nearest even (N), 1 toward -inf (M), 2 toward +inf
-  /// (P), 3 toward zero (Z), 4 nearest away (A).
-  Value frint(unsigned mode, Value a);
-  /// Float -> `w`-bit integer: rounded as `mode` says, then saturated; NaN
-  /// gives 0. `fbits` (fixed point) multiplies by 2^fbits first.
-  Value fcvtInt(unsigned w, bool isSigned, unsigned mode, Value a,
-                unsigned fbits = 0);
   /// Same with the fixed-point fraction bits from immediate i.
   Value fcvtIntFixed(unsigned w, bool isSigned, Value a, unsigned i) {
     return fcvtInt(w, isSigned, 3, a, unsigned(rawImm(i)));
   }
-  /// Integer -> float of width `fw` (round to nearest), divided by 2^fbits.
-  Value itofp(unsigned fw, bool isSigned, Value a, unsigned fbits = 0);
   Value itofpFixed(unsigned fw, bool isSigned, Value a, unsigned i) {
     return itofp(fw, isSigned, a, unsigned(rawImm(i)));
   }
@@ -184,9 +174,6 @@ public:
     Value max = zext(widthOf(v), cst(-1, h));
     return trunc(h, select(ugt(v, max), max, v));
   }
-  /// FP compare of bit patterns with an arith predicate name (oeq, oge, ogt,
-  /// ole, olt, une, uno, ...).
-  Value fcmp(llvm::StringRef pred, Value a, Value b2);
   /// Lane `imm i2` of register operand i, `lw` bits wide.
   Value lane(unsigned i, unsigned lw, unsigned i2);
   /// Modified immediates: each bit of imm i is a byte of 0xff (64 bits);

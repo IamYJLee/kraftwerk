@@ -164,6 +164,7 @@ struct Survey {
   };
   std::map<std::string, Entry> byMnemonic;
   std::map<std::string, unsigned> otherErrors;
+  std::map<std::string, std::vector<std::string>> otherExamples;
   unsigned functions = 0, clean = 0, followed = 0;
   unsigned rTables = 0, rConst = 0, rBranches = 0, rRevoked = 0,
            rUnresolved = 0, rImports = 0, rStubs = 0;
@@ -267,7 +268,11 @@ struct Survey {
         // Strip the leading "ADDR: " to group by message.
         StringRef msg(lastError);
         msg = msg.split(": ").second;
-        ++otherErrors[msg.split(" '").first.str()];
+        std::string key = msg.split(" '").first.str();
+        ++otherErrors[key];
+        auto &ex = otherExamples[key];
+        if (ex.size() < surveyExamples)
+          ex.push_back(lastError);
         dirty = true;
       }
       module.walk([&](mlir::Operation *op) {
@@ -443,8 +448,11 @@ struct Survey {
     }
     if (!otherErrors.empty()) {
       os << "\n  funcs  other failures\n";
-      for (auto &[k, n] : otherErrors)
+      for (auto &[k, n] : otherErrors) {
         os << format("%7u  ", n) << k << "\n";
+        for (const std::string &e : otherExamples.at(k))
+          os << "         " << e << "\n";
+      }
     }
   }
 };

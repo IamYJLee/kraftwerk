@@ -1,4 +1,4 @@
-# Kraftwerk handover (2026-12-01, end of session 7)
+# Kraftwerk handover (2026-12-02, session 9)
 
 Start here in a new session, then read `docs/design.md`.
 
@@ -385,9 +385,30 @@ Plan and status: `docs/dex-design.md`. Committed on branch `android-dex` (no rem
 - Decisions settled, A0 core and A1 done: see "Progress" in `docs/aarch64-plan.md`. x86 output stayed byte-identical (checked against a baseline build of `fe7b035` in the worktree `/home/adam/github/kraftwerk-base`, comparison script in the session scratchpad; remove the worktree with `git worktree remove ../kraftwerk-base` when it is no longer needed).
 - 59/59 lit tests pass (new: `test/Lift/aarch64-functions.test`, `test/Lift/aarch64-forms.test`).
 
+## Session 9 (2026-12-02): i386, ARMv7, Studio jobs
+
+- AArch64 A2-A7 and the dispatcher work are done (`docs/aarch64-plan.md`);
+  i386 with x87 and ARMv7 followed (`docs/x86-armv7-plan.md`, "Progress").
+- ARMv7 needs an LLVM with the ARM target: `build-arm` is configured
+  against `/home/adam/llvm/23.1.6/install-arm` (lit:
+  `/home/adam/llvm/23.1.6/build-arm/bin/llvm-lit build-arm/test`); the
+  regular `build` has no ARM front end and skips `test/Lift/arm.test`.
+- ARM is validated by `kraftwerk-difftest` against Unicorn (functions and
+  `--forms --arch=a32|thumb`): the integer ISA, VFP and all of NEON pass
+  every sampled encoding; the armeabi-v7a libraries of the test APKs lift
+  without gaps.
+- Cross-architecture changes this session: noreturn imports end blocks;
+  table tail calls become call + return (`x86-tail-calls`, after stack
+  promotion); calls through import thunks use the import's prototype for
+  their arity; FP helpers live in SemCore.
+- Studio: stored lifts (renames update them), `p` creates a function,
+  demangled names, background lift jobs with a Jobs pane, ARM listing.
+- 76/76 lit tests in `build-arm`, 75 + 1 unsupported in `build`.
+
 ## Next steps
 
-**AArch64** continues: `docs/aarch64-plan.md` ("Progress", then phases A2-A7).
+**ARMv7** follow-ups: hard-float AAPCS-VFP, records returned through r0,
+64-bit results in a function's own C signature (`docs/x86-armv7-plan.md`).
 
 0. **Android/DEX front end**: D1-D4 and the follow-ups done, including the project database (session 7, above; status
    table and known gaps in `docs/dex-design.md`). Open: a real protected APK as corpus (none on this machine); look at

@@ -79,6 +79,11 @@ createPromoteStackPass(const PromoteStackOptions &options = {});
 /// Replaces state a calling convention makes dead by mach.undef (returns,
 /// call operands, tail calls) and forwards callee-saved registers across
 /// calls: see PruneState.cpp.
+/// Indirect jumps through function tables (load(base + k), base a loaded
+/// pointer or an argument) with the stack pointer and link register at
+/// their entry values become mach.call + return (run after stack
+/// promotion).
+std::unique_ptr<mlir::Pass> createTailCallsPass();
 std::unique_ptr<mlir::Pass> createPruneStatePass(Convention c);
 void registerPruneStatePass();
 
