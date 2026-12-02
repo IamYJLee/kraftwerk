@@ -9,6 +9,8 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <optional>
 #include <string>
@@ -123,6 +125,16 @@ public:
   bool protectionsMayChange() const { return mayProtect; }
   void setProtectionsMayChange(bool v) { mayProtect = v; }
 
+  /// C++ virtual function tables found in the image (MSVC: through the
+  /// RTTI complete object locator before each table and ??_7 symbols;
+  /// Itanium: _ZTV symbols): slot i -> the functions some table has there
+  /// (sorted, unique). Computed on first use.
+  const std::vector<std::vector<uint64_t>> &vtableSlots() const;
+  /// The number of tables vtableSlots() found.
+  unsigned vtableCount() const;
+  /// PE: the image base (RVAs are relative to it); else 0.
+  uint64_t imageBase() const { return peBase; }
+
   std::optional<uint64_t> symbolAddress(llvm::StringRef name) const;
   std::optional<std::string> symbolAt(uint64_t addr) const;
   uint64_t entryPoint() const { return entry; }
@@ -139,6 +151,14 @@ private:
   bool peFormat = false;
   std::set<uint64_t> thumbStarts;
   bool hardFloat = false;
+  uint64_t peBase = 0;
+  struct VtableCache {
+    std::once_flag once;
+    std::vector<std::vector<uint64_t>> slots;
+    unsigned tables = 0;
+  };
+  mutable std::shared_ptr<VtableCache> vtables =
+      std::make_shared<VtableCache>();
   mutable std::map<uint64_t, bool> codeModes;
   std::map<uint64_t, char> mapping;
   /// Writable sections the dynamic linker fills once and protects (RELRO:

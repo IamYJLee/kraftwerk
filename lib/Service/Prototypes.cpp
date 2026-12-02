@@ -88,7 +88,7 @@ llvm::StringRef plainName(llvm::StringRef name) {
 
 std::string Prototype::text() const {
   // Constructors and destructors (a member without return type) show none.
-  std::string s = ret.spelling.empty() ? (hasThis ? "" : "void ") : ret.spelling + " ";
+  std::string s = ret.spelling.empty() ? (hasThis || retUnknown ? "" : "void ") : ret.spelling + " ";
   s += name + "(";
   // `this` and the hidden return pointer are implied by the C++ syntax.
   size_t first = (hasThis ? 1 : 0) + (hiddenReturn ? 1 : 0);
@@ -524,6 +524,7 @@ std::optional<Prototype> fromItanium(llvm::StringRef name) {
     std::free(rt);
   }
   llvm::StringRef ret = p.ret.spelling;
+  p.retUnknown = ret.empty();
   p.ret.cls = ret.empty() || ret == "void" ? CType::Void
               : ret == "float" || ret == "double" ? CType::FP
                                                   : CType::Int;

@@ -185,6 +185,13 @@ registers; exact x87 (f80).
     parameters.
   - Fixed on the way: ARM's special state value for the C wrapper is
     tpidruro (the x86 fs/gs indices hid d9/d10 from signatures).
+  - Studio on an ARM APK checked through the API: native libs, open,
+    functions, listing, JNI C views with the DEX prototypes. Fixed: own
+    prototypes with 64-bit parameters in register pairs (jlong in r2:r3
+    as one parameter) and stack parameters (32-bit targets: the wrapper
+    takes them and fills a stack of its own; ARM slots 4 bytes, 64-bit
+    values 8-byte aligned); Itanium manglings without a return type keep
+    the computed result.
   - Next: obfuscation work on ARM samples when there are any.
 
 ## Material

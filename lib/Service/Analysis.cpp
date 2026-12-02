@@ -1,6 +1,7 @@
 //===- Analysis.cpp - Summaries of many functions in parallel -------------===//
 
 #include "kraftwerk/Service/Analysis.h"
+#include "kraftwerk/Target/Common/Convention.h"
 
 #include "kraftwerk/Service/LiftPipeline.h"
 
@@ -164,6 +165,12 @@ void service::runAnalysis(Session &session, const AnalysisOptions &opts,
   if (opts.roots.empty()) {
     for (const FunctionInfo &f : session.functions())
       g.add(f.addr);
+    // Functions only reached through vtables (virtual calls are typed by
+    // their slot's functions in step 3).
+    for (const auto &slot : img->vtableSlots())
+      for (uint64_t f : slot)
+        if (img->isExecutable(f))
+          g.add(f);
   } else {
     for (uint64_t r : opts.roots)
       g.add(r);
@@ -251,6 +258,9 @@ void service::runAnalysis(Session &session, const AnalysisOptions &opts,
   std::vector<std::thread> pool;
   for (unsigned t = 0; t < threads; ++t)
     pool.emplace_back([&] {
+      // Bottom-up along direct calls only: vtable slot functions are not
+      // ordered before their callers, so their unions wait for step 3.
+      setVtableUnion(false);
       std::vector<std::pair<uint64_t, CallSummary>> batch;
       auto flush = [&] {
         if (!batch.empty())
@@ -302,6 +312,58 @@ void service::runAnalysis(Session &session, const AnalysisOptions &opts,
     });
   for (auto &th : pool)
     th.join();
+
+  // 3. Virtual calls: functions that still take every argument register
+  // (an unknown call passes them all on) are summarized again with virtual
+  // calls typed by their vtable slot (the union of what the image's tables
+  // have there), then the callers of what changed. Each round reads only
+  // the previous round's results, so the outcome does not depend on
+  // scheduling.
+  if (!progress.cancel && img->vtableCount()) {
+    setPhase("virtual calls");
+    common::ConventionInfo ci = common::conventionInfo(opts.convention);
+    auto allRegs = [&](const CallSummary &cs) {
+      return cs.intArgs >= ci.intArgs.size() && cs.fpArgs >= ci.fpArgs.size();
+    };
+    std::vector<std::vector<unsigned>> preds(g.nodes.size());
+    for (unsigned v = 0; v < g.nodes.size(); ++v)
+      for (unsigned w : g.succ[v])
+        preds[w].push_back(v);
+    std::vector<unsigned> todo;
+    for (unsigned v = 0; v < g.nodes.size(); ++v)
+      if (auto cs = session.summary(opts.convention, g.nodes[v]);
+          cs && allRegs(*cs))
+        todo.push_back(v);
+    auto same = [](const CallSummary &a, const CallSummary &b) {
+      return a.intArgs == b.intArgs && a.fpArgs == b.fpArgs &&
+             a.stackArgs == b.stackArgs && a.returnsRax == b.returnsRax &&
+             a.returnsPair == b.returnsPair && a.returnsFP == b.returnsFP &&
+             a.complete == b.complete;
+    };
+    for (unsigned round = 0; round < 4 && !todo.empty() && !progress.cancel;
+         ++round) {
+      std::vector<CallSummary> results(todo.size());
+      parallelFor(todo.size(), threads, progress.cancel, [&](unsigned k) {
+        setVtableUnion(true);
+        results[k] = summarizeFunction(*img, g.nodes[todo[k]], opts.convention,
+                                       lookup, opts.resolve, &progress.cancel);
+      });
+      std::vector<std::pair<uint64_t, CallSummary>> batch;
+      std::set<unsigned> next;
+      for (unsigned k = 0; k < todo.size(); ++k) {
+        auto old = session.summary(opts.convention, g.nodes[todo[k]]);
+        if (old && same(*old, results[k]))
+          continue;
+        batch.push_back({g.nodes[todo[k]], results[k]});
+        for (unsigned p : preds[todo[k]])
+          next.insert(p);
+      }
+      if (progress.cancel)
+        break;
+      session.setSummaries(opts.convention, batch);
+      todo.assign(next.begin(), next.end());
+    }
+  }
   progress.seconds = std::chrono::duration<double>(
                          std::chrono::steady_clock::now() - progress.started)
                          .count();

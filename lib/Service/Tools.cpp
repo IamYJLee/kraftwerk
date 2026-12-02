@@ -1,6 +1,7 @@
 //===- Tools.cpp - Tools the agent can call on a session ------------------===//
 
 #include "kraftwerk/Service/Tools.h"
+#include <set>
 #include "kraftwerk/Service/Prototypes.h"
 
 #include "kraftwerk/Service/Analysis.h"
@@ -217,7 +218,8 @@ std::string liftSummary(const LiftResult &r) {
       .str();
 }
 
-LiftResult liftFor(ToolContext &ctx, const json::Object &a, bool wantText) {
+LiftResult liftFor(ToolContext &ctx, const json::Object &a, bool wantText,
+                   std::set<uint64_t> *deps = nullptr) {
   uint64_t addr = argAddr(ctx, a, "addr");
   LiftRequest req;
   req.addr = addr;
@@ -228,8 +230,17 @@ LiftResult liftFor(ToolContext &ctx, const json::Object &a, bool wantText) {
   req.returnRax = argStr(a, "returns", "rax") == "rax" && !req.abi.empty();
   req.cancel = ctx.cancel;
   {
+    // The names the result contains (deps: kept with a stored lift, so
+    // renames update it).
     Session *sp = &ctx.session;
-    req.nameOf = [sp](uint64_t t) { return sp->nameAt(t); };
+    auto mu = std::make_shared<std::mutex>();
+    req.nameOf = [sp, deps, mu](uint64_t t) {
+      if (deps) {
+        std::lock_guard<std::mutex> g(*mu);
+        deps->insert(t);
+      }
+      return sp->nameAt(t);
+    };
   }
   std::string view = argStr(a, "view", "llvm_o2");
   req.wantLLVM = wantText && view == "llvm";
@@ -314,7 +325,7 @@ std::vector<Tool> makeTools() {
                "callers cannot rely on it (and why).",
                schema({{"addr", prop("string", kAddrDesc)},
                        {"abi", json::Object{{"type", "string"},
-                                            {"enum", json::Array{"win64", "sysv", "aapcs64"}}}}},
+                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "cdecl", "aapcs", "aapcs-vfp"}}}}},
                       {"addr"}),
                [](ToolContext &ctx, const json::Object &a) {
                  uint64_t addr = argAddr(ctx, a, "addr");
@@ -346,7 +357,7 @@ std::vector<Tool> makeTools() {
                "and lifts use exact call arguments. Can take a while on big "
                "binaries.",
                schema({{"abi", json::Object{{"type", "string"},
-                                            {"enum", json::Array{"win64", "sysv", "aapcs64"}}}}}),
+                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "cdecl", "aapcs", "aapcs-vfp"}}}}}),
                [](ToolContext &ctx, const json::Object &a) {
                  std::string abi = defaultAbi(ctx, a);
                  auto conv = common::parseConvention(abi.empty() ? "win64" : abi);
@@ -717,7 +728,7 @@ std::vector<Tool> makeTools() {
                                              {"enum", json::Array{"llvm_o2", "llvm", "mach", "asm", "c"}},
                                              {"description", "c: pseudo C of the C view (needs an abi)"}}},
                        {"abi", json::Object{{"type", "string"},
-                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "none"}}}},
+                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "cdecl", "aapcs", "aapcs-vfp", "none"}}}},
                        {"resolve", prop("boolean", "resolve jump tables and computed jumps (default true)")},
                        {"mba", prop("boolean", "simplify mixed boolean-arithmetic expressions")},
                        {"callee_arity", prop("boolean", "lift callees (2 levels) to give calls their real argument count (default true)")},
@@ -726,15 +737,31 @@ std::vector<Tool> makeTools() {
                                                 {"description", "rax (default): C-like function of the argument registers returning rax, or void if rax is never set; state: the full machine state in and out"}}}},
                       {"addr"}),
                [](ToolContext &ctx, const json::Object &a) {
-                 LiftResult r = liftFor(ctx, a, true);
+                 // Stored lifts (the project database): the same request
+                 // on the same image state is not lifted again; renames
+                 // update the stored text.
+                 uint64_t addr = argAddr(ctx, a, "addr");
+                 std::string view = argStr(a, "view", "llvm_o2");
+                 std::string key = llvm::formatv(
+                     "tool:lift:{0}:{1}:{2}:{3}:{4}:{5}:{6}:{7}",
+                     ctx.session.stateOfImage(), addr, view, defaultAbi(ctx, a),
+                     argBool(a, "resolve", true), argBool(a, "mba", false),
+                     argBool(a, "callee_arity", true),
+                     argStr(a, "returns", "rax"));
+                 if (auto stored = ctx.session.cachedLift(key))
+                   return *stored;
+                 std::set<uint64_t> deps{addr};
+                 LiftResult r = liftFor(ctx, a, true, &deps);
                  if (!r.ok)
                    throw ToolError{"lift failed: " + r.error};
-                 std::string view = argStr(a, "view", "llvm_o2");
                  std::string sig;
                  for (auto &d : r.diagnostics)
                    if (llvm::StringRef(d.message).starts_with("C signature"))
                      sig = "; " + d.message + "\n";
-                 return sig + viewOf(r, view).text + liftSummary(r);
+                 std::string text = sig + viewOf(r, view).text + liftSummary(r);
+                 if (!(ctx.cancel && ctx.cancel->load()))
+                   ctx.session.storeLift(key, addr, deps, text);
+                 return text;
                }});
 
   t.push_back({"lift_diagnostics",
@@ -743,7 +770,7 @@ std::vector<Tool> makeTools() {
                "lifted), jumps to imports, errors, resolution statistics.",
                schema({{"addr", prop("string", kAddrDesc)},
                        {"abi", json::Object{{"type", "string"},
-                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "none"}}}},
+                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "cdecl", "aapcs", "aapcs-vfp", "none"}}}},
                        {"resolve", prop("boolean", "default true")}},
                       {"addr"}),
                [](ToolContext &ctx, const json::Object &a) {

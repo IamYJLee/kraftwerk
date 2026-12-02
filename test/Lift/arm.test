@@ -88,3 +88,13 @@
 # HFC: C signature: double scale(r0, d0, d1, d2)
 # RUN: kraftwerk-server %t.hf --tool=lift --tool-args='{"addr":"mix","view":"c"}' | FileCheck %s --check-prefix=HFM
 # HFM: C signature: float mix(d0, d1)
+
+# Parameters of the function's own prototype (here from its mangled name):
+# long long in r2:r3 as one parameter, the further words from the stack
+# (the wrapper stores them into its own stack); an Itanium mangling has no
+# return type, so the result is the computed one.
+# RUN: clang++ --target=armv7a-linux-androideabi21 -mthumb -O2 -fPIC -shared -nostdlib -fuse-ld=lld %S/../Inputs/arm/proto.cpp -o %t.proto.so
+# RUN: kraftwerk-server %t.proto.so --tool=lift --tool-args='{"addr":"_Z3mixixii","view":"c"}' | FileCheck %s --check-prefix=PROTO
+# PROTO: C signature: i32 _Z3mixixii(r0, r2, int, int)
+# PROTO: uint32_t mix(int r0, long long r2, int arg1, int arg2) {
+# PROTO-NEXT: return fshl32((uint32_t)(r2 >> 32), (uint32_t)r2, 29) + (uint32_t)r0 + arg2 * arg1;

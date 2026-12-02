@@ -1,6 +1,7 @@
 //===- Session.cpp - A loaded binary for the UI and the agent -------------===//
 
 #include "kraftwerk/Service/Session.h"
+#include "llvm/Support/FileSystem.h"
 #include "kraftwerk/Service/Prototypes.h"
 #include "kraftwerk/Target/X86/Lifter.h"
 #include "kraftwerk/Service/JNI.h"
@@ -490,14 +491,22 @@ void Session::openDatabase() {
          " addr INTEGER, int_args INTEGER, fp_args INTEGER, stack_args INTEGER,"
          " returns_rax INTEGER, complete INTEGER, source TEXT,"
          " PRIMARY KEY(conv, state, addr));");
-  // Summaries belong to the exact bytes: drop them if the file changed.
-  llvm::sys::fs::file_status stat;
-  std::string stamp;
-  if (!llvm::sys::fs::status(filePath, stat))
-    stamp = std::to_string(stat.getSize()) + ":" +
-            std::to_string(stat.getLastModificationTime()
-                               .time_since_epoch()
-                               .count());
+  // Derived data (summaries, stored lifts) belongs to the exact bytes and
+  // to the Kraftwerk build that computed it: drop it when either changed.
+  // User annotations (names, comments, types, functions) stay.
+  auto stampOf = [](const std::string &path) {
+    llvm::sys::fs::file_status stat;
+    if (llvm::sys::fs::status(path, stat))
+      return std::string();
+    return std::to_string(stat.getSize()) + ":" +
+           std::to_string(stat.getLastModificationTime()
+                              .time_since_epoch()
+                              .count());
+  };
+  static int anchor;
+  std::string stamp =
+      stampOf(filePath) + "|" +
+      stampOf(llvm::sys::fs::getMainExecutable(nullptr, &anchor));
   std::string old;
   {
     sqlite3_stmt *st = nullptr;
@@ -508,7 +517,7 @@ void Session::openDatabase() {
     sqlite3_finalize(st);
   }
   if (!old.empty() && old != stamp)
-    dbExec("DELETE FROM summaries;");
+    dbExec("DELETE FROM summaries; DELETE FROM lifts;");
   {
     sqlite3_stmt *st = nullptr;
     sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO meta VALUES('file', ?)", -1,
@@ -553,9 +562,11 @@ void Session::openDatabase() {
     c.intArgs = unsigned(sqlite3_column_int(st, 3));
     c.fpArgs = unsigned(sqlite3_column_int(st, 4));
     c.stackArgs = unsigned(sqlite3_column_int(st, 5));
-    // returns_rax: 0 nothing, 1 rax, 32/64 float/double in xmm0.
+    // returns_rax: 0 nothing, 1 rax, 2 a 64-bit pair (r0:r1, eax:edx),
+    // 32/64 float/double in xmm0.
     int ret = sqlite3_column_int(st, 6);
-    c.returnsRax = ret == 1;
+    c.returnsRax = ret == 1 || ret == 2;
+    c.returnsPair = ret == 2;
     c.returnsFP = ret == 32 || ret == 64 ? unsigned(ret) : 0;
     c.complete = sqlite3_column_int(st, 7);
     c.source = text(st, 8);
@@ -650,7 +661,8 @@ void Session::setSummaries(
     sqlite3_bind_int(st, 4, int(c.intArgs));
     sqlite3_bind_int(st, 5, int(c.fpArgs));
     sqlite3_bind_int(st, 6, int(c.stackArgs));
-    sqlite3_bind_int(st, 7, c.returnsRax ? 1 : int(c.returnsFP));
+    sqlite3_bind_int(st, 7, c.returnsRax ? (c.returnsPair ? 2 : 1)
+                                         : int(c.returnsFP));
     sqlite3_bind_int(st, 8, c.complete);
     sqlite3_bind_text(st, 9, c.source.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_step(st);

@@ -40,6 +40,9 @@ struct Prototype {
   bool hasThis = false;
   /// C++: a by-value class return through a hidden pointer argument.
   bool hiddenReturn = false;
+  /// The return type is not known (Itanium manglings of non-template
+  /// functions do not encode it): `ret` is a placeholder.
+  bool retUnknown = false;
   std::string source; // "win64 headers", "msvc mangling", ...
   /// "HANDLE CreateFileW(LPCWSTR, DWORD, ...)".
   std::string text() const;

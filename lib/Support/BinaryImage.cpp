@@ -458,6 +458,7 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
       consumeError(start.takeError());
   }
   else if (auto *coff = dyn_cast<COFFObjectFile>(obj)) {
+    img.peBase = coff->getImageBase();
     if (const auto *pe = coff->getPE32PlusHeader())
       img.entry = coff->getImageBase() + pe->AddressOfEntryPoint;
     if (img.entry && img.isExecutable(img.entry)) {
@@ -1059,4 +1060,89 @@ bool kraftwerk::BinaryImage::isThumb(uint64_t addr) const {
   if (f != funcs.begin())
     return thumbStarts.count(*std::prev(f)) != 0;
   return false;
+}
+
+//===--- C++ virtual function tables ------------------------------------===//
+
+const std::vector<std::vector<uint64_t>> &kraftwerk::BinaryImage::vtableSlots() const {
+  VtableCache &c = *vtables;
+  std::call_once(c.once, [&] {
+    const unsigned pb =
+        archKind == Arch::X86_32 || archKind == Arch::ARM ? 4 : 8;
+    auto ptrAt = [&](uint64_t a) -> std::optional<uint64_t> {
+      ArrayRef<uint8_t> b = bytesAt(a);
+      if (b.size() < pb)
+        return std::nullopt;
+      uint64_t v = 0;
+      for (unsigned k = 0; k < pb; ++k)
+        v |= uint64_t(b[k]) << (8 * k);
+      return v;
+    };
+    auto code = [&](uint64_t v) {
+      if (archKind == Arch::ARM)
+        v &= ~uint64_t(1);
+      return v && isExecutable(v);
+    };
+    std::set<uint64_t> starts;
+    // MSVC: the slot before a vftable points to its complete object
+    // locator { signature 1 (x64), offset, cdOffset, type descriptor RVA,
+    // class descriptor RVA, self RVA }.
+    if (peFormat && pb == 8 && peBase) {
+      for (const Segment &sg : segs) {
+        if (sg.executable)
+          continue;
+        uint64_t a0 = (sg.addr + 7) & ~7ull;
+        for (uint64_t a = a0; a + 16 <= sg.addr + sg.bytes.size(); a += 8) {
+          auto col = ptrAt(a);
+          if (!col || *col < peBase || isExecutable(*col))
+            continue;
+          ArrayRef<uint8_t> b = bytesAt(*col);
+          if (b.size() < 24)
+            continue;
+          auto u32 = [&](unsigned o) {
+            return uint32_t(b[o]) | uint32_t(b[o + 1]) << 8 |
+                   uint32_t(b[o + 2]) << 16 | uint32_t(b[o + 3]) << 24;
+          };
+          if (u32(0) != 1 || u32(20) != uint32_t(*col - peBase))
+            continue;
+          if (auto f = ptrAt(a + 8); f && code(*f))
+            starts.insert(a + 8);
+        }
+      }
+      for (auto &[addr, name] : byAddr)
+        if (llvm::StringRef(name).starts_with("??_7"))
+          starts.insert(addr);
+    }
+    // Itanium: _ZTV symbols: offset to top, typeinfo, then the functions.
+    if (!peFormat)
+      for (auto &[addr, name] : byAddr)
+        if (llvm::StringRef(name).starts_with("_ZTV"))
+          starts.insert(addr + 2 * pb);
+    for (uint64_t s : starts) {
+      bool any = false;
+      for (unsigned i = 0; i < 1024; ++i) {
+        // Another table (or its locator) starts here.
+        if (i && starts.count(s + i * pb))
+          break;
+        auto f = ptrAt(s + i * pb);
+        if (!f || !code(*f))
+          break;
+        if (c.slots.size() <= i)
+          c.slots.resize(i + 1);
+        c.slots[i].push_back(archKind == Arch::ARM ? (*f & ~uint64_t(1)) : *f);
+        any = true;
+      }
+      c.tables += any;
+    }
+    for (auto &v : c.slots) {
+      llvm::sort(v);
+      v.erase(std::unique(v.begin(), v.end()), v.end());
+    }
+  });
+  return c.slots;
+}
+
+unsigned kraftwerk::BinaryImage::vtableCount() const {
+  vtableSlots();
+  return vtables->tables;
 }

@@ -37,6 +37,9 @@
 #include "mlir/IR/Matchers.h"
 #include "mlir/Pass/Pass.h"
 #include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/DenseSet.h"
+#include "mlir/Interfaces/ControlFlowInterfaces.h"
+#include <functional>
 
 using namespace mlir;
 using namespace kraftwerk;
@@ -76,9 +79,35 @@ static void convertTableTailCalls(func::FuncOp fn,
     if (fn.getBody().empty())
       return;
     Block &entry = fn.getBody().front();
-    auto isEntryArg = [&](Value v, unsigned i) {
+    // v is the entry value of state index i, also through merges where
+    // every incoming value is.
+    std::function<bool(Value, unsigned, llvm::DenseSet<Value> &)> entryValue =
+        [&](Value v, unsigned i, llvm::DenseSet<Value> &seen) -> bool {
+      v = peel(v);
       auto ba = dyn_cast<BlockArgument>(v);
-      return ba && ba.getOwner() == &entry && ba.getArgNumber() == i;
+      if (!ba)
+        return false;
+      if (ba.getOwner() == &entry)
+        return ba.getArgNumber() == i;
+      if (!seen.insert(v).second)
+        return true; // a loop: the other incoming values decide
+      Block *blk = ba.getOwner();
+      if (blk->hasNoPredecessors())
+        return false;
+      for (auto it = blk->pred_begin(); it != blk->pred_end(); ++it) {
+        auto br = dyn_cast<BranchOpInterface>((*it)->getTerminator());
+        if (!br)
+          return false;
+        Value in = br.getSuccessorOperands(it.getSuccessorIndex())
+                       [ba.getArgNumber()];
+        if (!in || !entryValue(in, i, seen))
+          return false;
+      }
+      return true;
+    };
+    auto isEntryArg = [&](Value v, unsigned i) {
+      llvm::DenseSet<Value> seen;
+      return entryValue(v, i, seen);
     };
     SmallVector<mach::JumpIndirectOp> tails;
     fn.walk([&](mach::JumpIndirectOp j) {
@@ -86,10 +115,19 @@ static void convertTableTailCalls(func::FuncOp fn,
       if (st.size() != arch.numValues ||
           !isEntryArg(peel(st[arch.spIdx]), arch.spIdx))
         return;
-      if (arch.linkReg && !isEntryArg(peel(st[*arch.linkReg]), *arch.linkReg) &&
-          !isEntryArg(st[*arch.linkReg], *arch.linkReg))
+      if (arch.linkReg && !isEntryArg(st[*arch.linkReg], *arch.linkReg))
         return;
-      auto ld = peel(j.getTarget()).getDefiningOp<mach::LoadOp>();
+      Value tgt = peel(j.getTarget());
+      // A pointer a call returned, or a function pointer argument: no
+      // jump table either.
+      if (auto r = dyn_cast<OpResult>(tgt);
+          (r && isa<mach::CallOp>(r.getOwner())) ||
+          (isa<BlockArgument>(tgt) &&
+           cast<BlockArgument>(tgt).getOwner() == &entry)) {
+        tails.push_back(j);
+        return;
+      }
+      auto ld = tgt.getDefiningOp<mach::LoadOp>();
       if (!ld)
         return;
       Value a = peel(ld.getAddr());
@@ -98,9 +136,15 @@ static void convertTableTailCalls(func::FuncOp fn,
           return;
         a = peel(add.getLhs());
       }
-      bool base = a.getDefiningOp<mach::LoadOp>() ||
+      // A loaded pointer (vtable, struct of callbacks, global handler
+      // table), or a choice between loaded pointers (cmov), or an argument.
+      auto loaded = [](Value v) { return bool(v.getDefiningOp<mach::LoadOp>()); };
+      bool base = loaded(a) ||
                   (isa<BlockArgument>(a) &&
                    cast<BlockArgument>(a).getOwner() == &entry);
+      if (auto sel = a.getDefiningOp<arith::SelectOp>())
+        base = base || (loaded(peel(sel.getTrueValue())) &&
+                        loaded(peel(sel.getFalseValue())));
       if (base)
         tails.push_back(j);
     });

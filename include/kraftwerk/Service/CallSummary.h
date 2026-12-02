@@ -51,6 +51,11 @@ std::optional<CallSummary> importSummary(llvm::StringRef name,
 /// Argument registers, stack slots and rax return of a C prototype under
 /// `conv` (Win64 assigns registers by position, SysV per class).
 CallSummary summaryFromPrototype(const Prototype &p, x86::Convention conv);
+/// Per thread: whether signature analysis types other virtual calls by the
+/// union of the functions some vtable of the image has in their slot (on by
+/// default; the first, bottom-up analysis pass turns it off so its results
+/// do not depend on which slot functions happen to be summarized already).
+void setVtableUnion(bool on);
 
 } // namespace kraftwerk::service
 
