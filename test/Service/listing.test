@@ -2,7 +2,7 @@
 # between segments, backwards (items that end at an address), and with data
 # items the user defined (d / a / u, stored in the project database).
 # RUN: rm -rf %t && mkdir -p %t
-# RUN: clang --target=aarch64-linux-gnu -O2 -fPIC -shared -nostdlib -fuse-ld=lld %S/../Inputs/jni/native.c -o %t/lib.so
+# RUN: clang --target=aarch64-linux-gnu -O2 -fPIC -shared -nostdlib -fuse-ld=lld %S/../Inputs/listing/lib.c -o %t/lib.so
 # RUN: llvm-strip %t/lib.so
 
 # Forward from the end of the read-only data into .text (0x10000 apart).

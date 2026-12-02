@@ -2,6 +2,7 @@
 
 #include "kraftwerk/Service/LiftPipeline.h"
 #include "kraftwerk/Service/Prototypes.h"
+#include "kraftwerk/Service/JNI.h"
 #include "kraftwerk/Service/PseudoC.h"
 #include "kraftwerk/Service/LLVMMBA.h"
 
@@ -1879,6 +1880,79 @@ unsigned nameStructArgs(llvm::Module &m, x86::Convention conv) {
 /// In the C view of a method `?f@Class@@...` whose first parameter is
 /// `this`: if `target` is `load(inttoptr(load(this) + N))`, the prototype
 /// of the function in slot N of Class's vftable and its name.
+/// `load(load(%env) + off)` in a function with a JNIEnv parameter named
+/// env: the JNI function in that table slot.
+std::optional<Prototype> jniCall(llvm::CallInst *c, llvm::Value *target) {
+  llvm::Function *f = c->getFunction();
+  llvm::Argument *env = nullptr;
+  for (llvm::Argument &a : f->args())
+    if (a.getName() == "env")
+      env = &a;
+  if (!env)
+    return std::nullopt;
+  auto strip = [](llvm::Value *v) {
+    while (true) {
+      if (auto *ci = llvm::dyn_cast<llvm::CastInst>(v))
+        v = ci->getOperand(0);
+      else
+        return v;
+    }
+  };
+  auto *ld = llvm::dyn_cast<llvm::LoadInst>(strip(target));
+  if (!ld)
+    return std::nullopt;
+  unsigned pb = ld->getType()->isIntegerTy(32) ? 4 : 8;
+  llvm::Value *p = strip(ld->getPointerOperand());
+  int64_t off = 0;
+  if (auto *add = llvm::dyn_cast<llvm::BinaryOperator>(p);
+      add && add->getOpcode() == llvm::Instruction::Add)
+    if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(add->getOperand(1))) {
+      off = k->getSExtValue();
+      p = strip(add->getOperand(0));
+    }
+  if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(p))
+    if (gep->getNumIndices() == 1)
+      if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1))) {
+        off += k->getSExtValue() *
+               int64_t(gep->getSourceElementType()->getPrimitiveSizeInBits() / 8 ?: 1);
+        p = strip(gep->getPointerOperand());
+      }
+  auto *table = llvm::dyn_cast<llvm::LoadInst>(p);
+  if (!table || off < 0 || off % pb)
+    return std::nullopt;
+  // env itself, or (i386) env reloaded from the stack slot the wrapper
+  // stored it to.
+  auto isEnv = [&](llvm::Value *v) {
+    v = strip(v);
+    if (v == env)
+      return true;
+    auto *reload = llvm::dyn_cast<llvm::LoadInst>(v);
+    if (!reload)
+      return false;
+    auto addrKey = [&](llvm::Value *a) -> std::pair<llvm::Value *, int64_t> {
+      a = strip(a);
+      int64_t o = 0;
+      if (auto *add = llvm::dyn_cast<llvm::BinaryOperator>(a);
+          add && add->getOpcode() == llvm::Instruction::Add)
+        if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(add->getOperand(1))) {
+          o = k->getSExtValue();
+          a = strip(add->getOperand(0));
+        }
+      return {a, o};
+    };
+    auto want = addrKey(reload->getPointerOperand());
+    for (llvm::Instruction &i : f->getEntryBlock())
+      if (auto *st = llvm::dyn_cast<llvm::StoreInst>(&i))
+        if (strip(st->getValueOperand()) == env &&
+            addrKey(st->getPointerOperand()) == want)
+          return true;
+    return false;
+  };
+  if (!isEnv(table->getPointerOperand()))
+    return std::nullopt;
+  return service::jniFunction(unsigned(off / pb));
+}
+
 std::optional<std::pair<Prototype, std::string>>
 virtualCallPrototype(llvm::CallInst *c, llvm::Value *target,
                      const BinaryImage &image, x86::Convention conv) {
@@ -2172,6 +2246,17 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
                   }
             }
     }
+    // A call through the JNI function table (`(*env)->Fn(env, ...)`:
+    // load(load(%env) + slot * pointer size)) in a JNI function.
+    if (name.empty() && conv != Convention::None)
+      if (auto jc = jniCall(c, target)) {
+        if (llvm::CallInst *nc = typedImportCall(c, *jc, conv, "", target)) {
+          if (auto *ti = llvm::dyn_cast<llvm::Instruction>(nc->getCalledOperand()))
+            ti->setName("env->" + jc->name);
+          ++rewritten;
+          continue;
+        }
+      }
     // A virtual call on `this` in a method (`load(load(%this) + N)`): typed
     // with the prototype of the function in that slot of the class's
     // vftable (overrides share it), still called through the pointer.

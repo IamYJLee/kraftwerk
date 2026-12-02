@@ -60,6 +60,44 @@ CType jniType(llvm::StringRef desc) {
   }
 }
 
+/// A C type spelling of jni.h ("const char*", "jint", "jobject").
+CType jniCType(llvm::StringRef sp) {
+  std::string s = sp.trim().str();
+  bool ptr = s.find('*') != std::string::npos;
+  if (ptr)
+    return CType{s, CType::Int, 8, true};
+  static const std::map<std::string, CType> prims = {
+      {"void", {"void", CType::Void, 0, false}},
+      {"jboolean", {"jboolean", CType::Int, 1, false}},
+      {"jbyte", {"jbyte", CType::Int, 1, false}},
+      {"jchar", {"jchar", CType::Int, 2, false}},
+      {"jshort", {"jshort", CType::Int, 2, false}},
+      {"jint", {"jint", CType::Int, 4, false}},
+      {"jsize", {"jsize", CType::Int, 4, false}},
+      {"jobjectRefType", {"jobjectRefType", CType::Int, 4, false}},
+      {"jlong", {"jlong", CType::Int, 8, false}},
+      {"jfloat", {"jfloat", CType::FP, 4, false}},
+      {"jdouble", {"jdouble", CType::FP, 8, false}}};
+  if (auto it = prims.find(s); it != prims.end())
+    return it->second;
+  // jobject and its kinds, jmethodID, jfieldID, va_list: pointers.
+  return CType{s, CType::Int, 8, true};
+}
+
+struct JNIFunctionEntry {
+  unsigned slot;
+  const char *name;
+  const char *ret;
+  std::vector<const char *> params;
+  bool variadic;
+};
+const std::vector<JNIFunctionEntry> &jniTable() {
+  static const std::vector<JNIFunctionEntry> t = {
+#include "JNITable.inc"
+  };
+  return t;
+}
+
 /// The type descriptors of a signature's parameters and its return type.
 bool splitSignature(llvm::StringRef sig, std::vector<std::string> &params,
                     std::string &ret) {
@@ -320,4 +358,19 @@ std::string service::extractApkEntry(const std::string &apkPath,
   }
   os.write(reinterpret_cast<const char *>(bytes->data()), bytes->size());
   return path.str().str();
+}
+
+std::optional<Prototype> service::jniFunction(unsigned slot) {
+  for (const JNIFunctionEntry &e : jniTable())
+    if (e.slot == slot) {
+      Prototype p;
+      p.name = e.name;
+      p.ret = jniCType(e.ret);
+      for (size_t i = 0; i < e.params.size(); ++i)
+        p.params.push_back({i == 0 ? "env" : "", jniCType(e.params[i])});
+      p.variadic = e.variadic;
+      p.source = "jni.h";
+      return p;
+    }
+  return std::nullopt;
 }

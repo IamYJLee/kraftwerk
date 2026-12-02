@@ -21,3 +21,8 @@
 # SCALE: jfloat jni_scale(JNIEnv *env, jobject thiz, jfloat p0, jdouble p1) {
 # RUN: kraftwerk-server %t/app.apk.kraftwerk-libs/lib/arm64-v8a/libnative.so --tool=lift --tool-args='{"addr":"Java_kw_jni_Native_checksum","view":"c"}' | FileCheck %s --check-prefix=EXPORT
 # EXPORT: jint Java_kw_jni_Native_checksum(JNIEnv *env, jclass clazz, jbyteArray p0, jint p1) {
+
+# Calls through the JNIEnv function table are named and typed from jni.h.
+# RUN: kraftwerk-server %t/app.apk.kraftwerk-libs/lib/arm64-v8a/libnative.so --tool=lift --tool-args='{"addr":"Java_kw_jni_Native_length","view":"c"}' | FileCheck %s --check-prefix=ENV
+# ENV: jint Java_kw_jni_Native_length(JNIEnv *env, jclass clazz, jstring p0) {
+# ENV: (*env)->GetStringUTFChars(env, p0, 0)

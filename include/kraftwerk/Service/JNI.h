@@ -43,6 +43,10 @@ std::string jniSymbol(llvm::StringRef classDesc, llvm::StringRef method,
 /// Extra prototypes (JNI entry points) consulted by PrototypeDB::function
 /// before the headers; process-wide.
 void registerPrototype(const Prototype &p);
+
+/// The JNIEnv function in table slot `slot` (offset / pointer size):
+/// "GetStringUTFChars" with its prototype (from the NDK jni.h).
+std::optional<Prototype> jniFunction(unsigned slot);
 std::optional<Prototype> extraPrototype(llvm::StringRef name);
 
 /// Finds JNINativeMethod tables (pointer triples: identifier string, JNI

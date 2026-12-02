@@ -168,6 +168,7 @@ An APK session has a "Native libs" pane (`GET /api/dex/native-libs`: `lib/<abi>/
 - `RegisterNatives` tables (JNINativeMethod triples: identifier string, JNI signature, code pointer) are found in the data of every ELF at load (`addJNIEntryPoints`, needs the ELF RELATIVE relocations, which `BinaryImage` now applies); their functions are named `jni_<method>` (a real symbol wins) and typed from the signature (`jstring jni_greet(JNIEnv *env, jobject thiz, jstring p0, jlong p1)`; static or not is not in the table: jobject).
 - A library opened from `APK.kraftwerk-libs/...` registers the prototypes of the app's native methods under their `Java_*` symbols (short and long JNI mangling; static methods get `jclass clazz`), so exports read like their Java declaration.
 - The C view also keeps a declared FP return spelling (jfloat); AAPCS64 saves of x30 and of d8-d15 are not inputs.
+- Calls through the JNIEnv function table are named and typed from jni.h (`(*env)->GetStringUTFChars(env, p0, 0)`; `lib/Service/JNITable.inc`).
 - `test/Service/jni.test` (own Java class + shared library packed into an APK).
 
 ## Naming classes and methods of a DEX/APK (agent)

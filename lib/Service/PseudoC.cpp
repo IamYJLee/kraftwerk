@@ -854,6 +854,8 @@ class Printer {
       const llvm::Value *t = c->getCalledOperand();
       if (t->hasName() && t->getName().starts_with("vfn."))
         callee = "/* virtual */ " + t->getName().drop_front(4).str();
+      else if (t->hasName() && t->getName().starts_with("env->"))
+        callee = "(*env)->" + t->getName().drop_front(5).str(); // JNI
       else
         callee = "(*(void (*)())" + Paren(Value(t), kUnary) + ")";
     }

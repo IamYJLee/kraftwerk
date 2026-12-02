@@ -21,3 +21,16 @@ const JNINativeMethod kMethods[] = {
     {"greet", "(Ljava/lang/String;J)Ljava/lang/String;", (void *)greetImpl},
     {"scale", "(FD)F", (void *)scaleImpl},
 };
+
+// A call through the JNIEnv function table: slot 169 is GetStringUTFChars.
+struct JNIFunctions {
+  void *before[169];
+  const char *(*GetStringUTFChars)(void **env, jstring s, unsigned char *copy);
+};
+jint Java_kw_jni_Native_length(void **env, jobject clazz, jstring s) {
+  const char *p = (*(struct JNIFunctions **)env)->GetStringUTFChars(env, s, 0);
+  jint n = 0;
+  while (p[n])
+    ++n;
+  return n;
+}

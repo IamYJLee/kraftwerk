@@ -81,8 +81,12 @@ registers; exact x87 (f80).
   promotion (`PromoteStackOptions::callPops`) for targets that become an
   import slot load after state pruning (`call esi`); calls typed from the
   Windows headers; `@N` decorations dropped from import names.
-- Next: JNIEnv function table prototypes (calls through env), RELRO for
-  x86-64 (behind the baseline check), then ARMv7.
+- JNI (all architectures): calls through the JNIEnv function table
+  (`load(load(env) + slot * pointer size)`, env the parameter or its stack
+  slot) print as `(*env)->GetStringUTFChars(env, ...)` with the jni.h
+  prototype (`lib/Service/JNITable.inc`, generated from the NDK jni.h by
+  `utils/gen-jni-table.py`).
+- Next: RELRO for x86-64 (behind the baseline check), then ARMv7.
 
 ## Material
 
