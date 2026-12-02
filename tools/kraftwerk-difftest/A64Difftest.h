@@ -28,11 +28,17 @@ struct A64Options {
 /// --func=... on an AArch64 binary; returns the process exit code.
 int runA64Functions(mlir::MLIRContext &ctx, const BinaryImage &image,
                     llvm::ArrayRef<std::string> funcs, const A64Options &o);
+/// ARMv7 forms: random A32 and/or T32 encodings, one instruction each.
+int runArmForms(mlir::MLIRContext &ctx, const A64Options &o, bool thumbOnly,
+                bool armOnly);
 /// --forms --arch=aarch64.
 int runA64Forms(mlir::MLIRContext &ctx, const A64Options &o);
 /// ARMv7 functions (ArmDifftest.cpp; with an LLVM that has the ARM target).
 int runArmFunctions(mlir::MLIRContext &ctx, const BinaryImage &image,
                     llvm::ArrayRef<std::string> funcs, const A64Options &o);
+/// ARMv7 forms: random A32 and/or T32 encodings, one instruction each.
+int runArmForms(mlir::MLIRContext &ctx, const A64Options &o, bool thumbOnly,
+                bool armOnly);
 
 } // namespace kraftwerk
 

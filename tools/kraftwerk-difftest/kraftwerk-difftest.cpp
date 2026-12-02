@@ -2430,6 +2430,10 @@ int main(int argc, char **argv) {
   a64.mba = mbaSimplify;
   if (forms && (archOpt == "aarch64" || archOpt == "arm64"))
     return runA64Forms(ctx, a64);
+#ifdef KRAFTWERK_HAVE_ARM
+  if (forms && (archOpt == "arm" || archOpt == "thumb" || archOpt == "a32"))
+    return runArmForms(ctx, a64, archOpt == "thumb", archOpt == "a32");
+#endif
   if (forms)
     return runForms(ctx);
   if (inputFile.empty() || funcs.empty()) {

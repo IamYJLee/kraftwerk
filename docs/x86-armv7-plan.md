@@ -118,8 +118,20 @@ registers; exact x87 (f80).
     (imm12, reg+shift, pre/post, halfword/dual), register-shifted
     operands. `test/Lift/arm.test` (REQUIRES: arm): 12 functions exact
     as Thumb-2 and A32, plain and with AAPCS + resolve.
-  - Next: forms mode for ARM (random encodings), the remaining integer
-    gaps (RBIT, A32 LDR_POST pc), VFP, NEON, Studio listing of ARM code.
+  - Forms mode (`--forms --arch=thumb|a32`): random encodings, one
+    instruction each; unsupported opcodes are counted, not failed. All
+    sampled encodings pass (2197 T32 / 1433 A32 at 10 variants). Fixed on
+    the way: predicated instructions without semantics are reported (were
+    a jump to themselves), fall-through keeps the instruction set,
+    register-shift and T32 modified-immediate carries, long multiply
+    operands/flags, ldrd/strd/ldrex/adr/ldm forms, A32 T and PRE_IMM forms.
+  - State: GE0-GE3 added as flags (indices 20-23; d0 now 24, tpidruro 56).
+  - Next: integer gaps with operand layouts already dumped: ldm/stm
+    DA/DB/IB, ldrexd, mrs/msr, rrx, rsc, rbit, rev16/revsh, A32
+    sxta*/uxta*, x16 extends, pkh, ssat/usat, Q arithmetic, DSP
+    multiplies (smulxy, smlaxy, smulw, smlad/smlsd, smlald, smmul*, umaal,
+    usad8), parallel add/sub + sel (GE), mrc tpidruro, pld/pli, traps,
+    swp; then VFP, NEON, Studio listing of ARM code.
 
 ## Material
 

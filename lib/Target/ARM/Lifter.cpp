@@ -99,6 +99,8 @@ common::FrontEnd::Decoded ArmFrontEnd::decode(uint64_t addr,
     return Decoded::Undecodable;
   using Flow = common::InsnInfo::Flow;
   info.length = size;
+  // The fall-through (and a call's return) stays in this instruction set.
+  modes.try_emplace(addr + size, thumb);
   const llvm::MCInstrDesc &d = dec.desc(inst.getOpcode());
   llvm::StringRef name = dec.opcodeName(inst.getOpcode());
   unsigned pred = predicate(inst, d);
@@ -218,20 +220,26 @@ ArmFrontEnd::liftPredicated(common::LiftContext &ctx,
   body->addArguments(types, SmallVector<Location>(types.size(), loc));
   header->getParent()->getBlocks().insertAfter(Region::iterator(header), body);
   SmallVector<Value> args(flat.begin(), flat.end());
-  cf::CondBranchOp::create(b, loc, cond, body, args, next, args);
 
   b.setInsertionPointToEnd(body);
   MachineState state = MachineState::fromRange(body->getArguments());
   SemBuilder sb(b, state, dec);
-  if (!sb.lift(info.addr, di.thumb, di.size, di.inst, loc) ||
-      failed(sb.finish())) {
-    err = sb.error().empty() ? "no semantics for '" + info.text + "'"
-                             : sb.error();
-    // Keep the IR valid: continue at the instruction, unlifted.
-    Value at = arith::ConstantOp::create(b, loc, b.getI64Type(),
-                                         b.getI64IntegerAttr(int64_t(info.addr)));
-    mach::JumpIndirectOp::create(b, loc, at, body->getArguments());
-    return Status::Done;
+  bool lifted = sb.lift(info.addr, di.thumb, di.size, di.inst, loc);
+  if (!lifted || failed(sb.finish())) {
+    // Nothing of the instruction stays: the caller reports it (or leaves a
+    // gap) as for an unpredicated one.
+    body->dropAllReferences();
+    body->erase();
+    b.setInsertionPointToEnd(header);
+    if (!lifted)
+      return Status::NoSemantics;
+    err = sb.error();
+    return Status::Failed;
+  }
+  {
+    OpBuilder::InsertionGuard g(b);
+    b.setInsertionPointToEnd(header);
+    cf::CondBranchOp::create(b, loc, cond, body, args, next, args);
   }
   auto out = state.flatten();
   const Terminator &t = sb.terminator();

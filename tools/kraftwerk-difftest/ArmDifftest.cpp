@@ -18,6 +18,7 @@
 #include "A64Difftest.h"
 
 #include "kraftwerk/Conversion/Passes.h"
+#include "kraftwerk/Target/ARM/Decoder.h"
 #include "kraftwerk/Target/ARM/Lifter.h"
 #include "kraftwerk/Target/Common/Convention.h"
 #include "kraftwerk/Target/X86/Passes.h"
@@ -30,7 +31,10 @@
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/Passes.h"
 #include "llvm/ADT/BitVector.h"
+#include "llvm/MC/MCInst.h"
+#include "llvm/MC/MCInstrDesc.h"
 #include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/Regex.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <unicorn/unicorn.h>
@@ -38,6 +42,7 @@
 #include <csetjmp>
 #include <csignal>
 #include <cstring>
+#include <map>
 #include <random>
 #include <sys/mman.h>
 
@@ -55,7 +60,7 @@ constexpr uint64_t kReturnAddr = 0xdead0000;
 struct State {
   uint64_t r[kNumGPRs];
   uint8_t flags[kNumFlags];
-  uint8_t pad[3];
+  uint8_t pad[16 - kNumFlags];
   uint64_t d[kNumD];
   uint64_t tpidr;
 };
@@ -189,6 +194,13 @@ class Harness {
 public:
   Harness(const BinaryImage &img, const A64Options &o)
       : image(img), opts(o), rng(o.seed) {}
+  /// Forms mode: the code region holds `fill` everywhere and `code` at `at`.
+  void setCode(uint64_t at, ArrayRef<uint8_t> fill, ArrayRef<uint8_t> code) {
+    Region &r = regions[0];
+    for (size_t i = 0; i + fill.size() <= r.size; i += fill.size())
+      std::memcpy(&r.initial[i], fill.data(), fill.size());
+    std::memcpy(&r.initial[at - r.addr], code.data(), code.size());
+  }
   ~Harness() {
     if (uc)
       uc_close(uc);
@@ -229,16 +241,39 @@ public:
         }
     stack = alloc32(kStackSize);
     scratch = alloc32(kScratchSize);
+    // VFP/NEON on: CPACR cp10/cp11 full access, FPEXC.EN.
+    uint32_t cpacr = 0;
+    uc_reg_read(uc, UC_ARM_REG_C1_C0_2, &cpacr);
+    cpacr |= 0xf << 20;
+    uc_reg_write(uc, UC_ARM_REG_C1_C0_2, &cpacr);
+    uint32_t fpexc = 0x40000000;
+    uc_reg_write(uc, UC_ARM_REG_FPEXC, &fpexc);
     return stack && scratch;
   }
 
   enum Outcome { Ok, Mismatch, Skipped, Incomplete };
 
   Outcome trial(uint64_t entry, bool thumb, void (*lifted)(void *),
-                ArrayRef<std::string> argKinds, unsigned n) {
+                ArrayRef<std::string> argKinds, unsigned n,
+                bool formsMode = false, bool keepLr = true) {
     State in{};
     for (auto &r : in.r)
       r = uint32_t(rng());
+    if (formsMode)
+      for (auto &r : in.r) {
+        static const uint32_t edges[] = {0, 1, 2, 0xffffffff, 0xfffffffe,
+                                         0x7fffffff, 0x80000000, 0x80000001,
+                                         31, 32, 33, 0xffff, 0x8000, 0x7f};
+        unsigned k = rng() % 24;
+        if (k >= 19)
+          r = edges[rng() % std::size(edges)];
+        else if (k < 5)
+          r = uint32_t(rng());
+        else if (k < 11)
+          r = rng() % 64;
+        else
+          r = uint32_t(scratch + kScratchSize / 2 + (rng() % 512) - 256);
+      }
     for (auto &f : in.flags)
       f = rng() & 1;
     for (auto &d : in.d)
@@ -256,7 +291,8 @@ public:
     }
     uint32_t sp = uint32_t((stack + kStackSize / 2) & ~uint64_t(15));
     in.r[kSp] = sp;
-    in.r[kLr] = kReturnAddr;
+    if (!formsMode || keepLr)
+      in.r[kLr] = kReturnAddr;
     std::vector<uint8_t> scratchInit(kScratchSize);
     for (auto &b : scratchInit)
       b = rng();
@@ -272,15 +308,26 @@ public:
       uc_reg_write(uc, UC_ARM_REG_D0 + i, &in.d[i]);
     uint32_t tp = uint32_t(in.tpidr);
     uc_reg_write(uc, UC_ARM_REG_C13_C0_3, &tp);
+    uint32_t fpscr = 0;
+    uc_reg_write(uc, UC_ARM_REG_FPSCR, &fpscr);
     uc_err e = uc_emu_start(uc, entry | (thumb ? 1 : 0), kReturnAddr, 0,
-                            50'000'000);
+                            formsMode ? 2 : 50'000'000);
     uint32_t pc = 0;
     uc_reg_read(uc, UC_ARM_REG_PC, &pc);
-    if (e != UC_ERR_OK)
+    if (formsMode && (e == UC_ERR_EXCEPTION || pc == entry))
+      return Skipped; // the instruction itself trapped
+    if (e != UC_ERR_OK) {
+      if (formsMode &&
+          (e == UC_ERR_READ_UNMAPPED || e == UC_ERR_WRITE_UNMAPPED ||
+           e == UC_ERR_FETCH_UNMAPPED || e == UC_ERR_READ_UNALIGNED ||
+           e == UC_ERR_WRITE_UNALIGNED || e == UC_ERR_FETCH_UNALIGNED ||
+           e == UC_ERR_INSN_INVALID))
+        return Skipped;
       return mismatch(formatv("trial {0}: unicorn: {1} at {2:x}", n,
                               uc_strerror(e), pc)
                           .str());
-    if ((pc & ~1u) != kReturnAddr)
+    }
+    if (!formsMode && (pc & ~1u) != kReturnAddr)
       return mismatch(formatv("trial {0}: unicorn stopped at {1:x}", n, pc).str());
     State hw{};
     for (unsigned i = 0; i < kNumGPRs; ++i) {
@@ -351,7 +398,8 @@ public:
                                            : "r" + std::to_string(i),
                                 out.r[i], hw.r[i], in.r[i])
                             .str());
-    static const char *const flagNames[] = {"N", "Z", "C", "V", "Q"};
+    static const char *const flagNames[] = {"N", "Z", "C", "V", "Q",
+                                            "GE0", "GE1", "GE2", "GE3"};
     if (!abi)
       for (unsigned i = 0; i < kNumFlags; ++i)
         if ((out.flags[i] & 1) != hw.flags[i])
@@ -417,20 +465,22 @@ public:
   const std::string &error() const { return err; }
 
 private:
-  // N Z C V Q are CPSR bits 31..27; the rest (mode, T) is kept.
+  // N Z C V Q are CPSR bits 31..27, GE[3:0] bits 19..16; the rest
+  // (mode, T) is kept.
+  static unsigned cpsrBit(unsigned i) { return i < 5 ? 31 - i : 16 + (i - 5); }
   void writeFlags(const uint8_t *f) {
     uint32_t cpsr = 0;
     uc_reg_read(uc, UC_ARM_REG_CPSR, &cpsr);
-    cpsr &= ~0xf8000000u;
+    cpsr &= ~0xf80f0000u;
     for (unsigned i = 0; i < kNumFlags; ++i)
-      cpsr |= uint32_t(f[i] & 1) << (31 - i);
+      cpsr |= uint32_t(f[i] & 1) << cpsrBit(i);
     uc_reg_write(uc, UC_ARM_REG_CPSR, &cpsr);
   }
   void readFlags(uint8_t *f) {
     uint32_t cpsr = 0;
     uc_reg_read(uc, UC_ARM_REG_CPSR, &cpsr);
     for (unsigned i = 0; i < kNumFlags; ++i)
-      f[i] = (cpsr >> (31 - i)) & 1;
+      f[i] = (cpsr >> cpsrBit(i)) & 1;
   }
   bool fail(const std::string &m) {
     err = m;
@@ -502,7 +552,208 @@ void kraftwerkArmCallState(uint64_t target, uint8_t *buf) {
   activeHarness->bridge(target, buf);
 }
 
+/// Forms mode for one instruction set.
+unsigned runForms(mlir::MLIRContext &ctx, const A64Options &o, bool thumb,
+                  std::map<std::string, unsigned> &unsupported,
+                  unsigned &formsOut, unsigned &opcodesOut,
+                  unsigned &neverCompared) {
+  Decoder &dec = Decoder::get();
+  std::optional<Regex> re;
+  if (!o.filter.empty())
+    re.emplace("^(" + o.filter + ")$");
+  constexpr uint64_t kCode = 0x40000000, kCodeSize = 1 << 20;
+  constexpr uint64_t kAt = kCode + kCodeSize / 2;
+  std::mt19937_64 rng(o.seed + thumb);
+  // bx lr, and add r12, r12, #1 after the instruction (no flags).
+  std::vector<uint8_t> fill = thumb ? std::vector<uint8_t>{0x70, 0x47}
+                                    : std::vector<uint8_t>{0x1e, 0xff, 0x2f,
+                                                           0xe1};
+  std::vector<uint8_t> addR12 =
+      thumb ? std::vector<uint8_t>{0x0c, 0xf1, 0x01, 0x0c}
+            : std::vector<uint8_t>{0x01, 0xc0, 0x8c, 0xe2};
+
+  struct Sample {
+    std::vector<uint8_t> bytes;
+  };
+  std::map<std::string, std::vector<Sample>> samples;
+  std::vector<uint32_t> pool;
+  auto consider = [&](uint32_t w) {
+    uint8_t bytes[4];
+    std::memcpy(bytes, &w, 4);
+    MCInst inst;
+    unsigned size = 0;
+    if (!dec.decode(ArrayRef<uint8_t>(bytes, 4), kAt + 0x1000, thumb, inst,
+                    size))
+      return;
+    if (pool.size() < 1'000'000)
+      pool.push_back(w);
+    std::string name = dec.opcodeName(inst.getOpcode()).str();
+    if (re && !re->match(name))
+      return;
+    StringRef n(name);
+    const MCInstrDesc &d = dec.desc(inst.getOpcode());
+    // IT starts a block the next instructions belong to; exclusive stores
+    // fail without a monitor (the semantics model the compiled loop).
+    if (n == "t2IT" || n.starts_with("STREX") || n.starts_with("t2STREX"))
+      return;
+    // UNPREDICTABLE encodings the decoder accepts (hardware differs).
+    if (thumb && size == 4 &&
+        (n == "t2CLZ" || n == "t2REV" || n == "t2REV16" || n == "t2REVSH" ||
+         n == "t2RBIT") &&
+        ((w & 0xf) != ((w >> 16) & 0xf)))
+      return;
+    if ((n.contains("MULL") || n.contains("MLAL")) &&
+        inst.getOperand(0).getReg() == inst.getOperand(1).getReg())
+      return;
+    // Dual loads with writeback into a destination register.
+    if ((n == "t2LDRD_PRE" || n == "t2LDRD_POST" || n == "LDRD_PRE" ||
+         n == "LDRD_POST") &&
+        (inst.getOperand(2).getReg() == inst.getOperand(0).getReg() ||
+         inst.getOperand(2).getReg() == inst.getOperand(1).getReg()))
+      return;
+    // wfi / wfe stop the emulator.
+    if (n.contains("HINT") && inst.getNumOperands() && inst.getOperand(0).isImm() &&
+        (inst.getOperand(0).getImm() == 2 || inst.getOperand(0).getImm() == 3))
+      return;
+    bool lrReturn = (n == "BX" || n == "tBX") && inst.getOperand(0).isReg() &&
+                    dec.reg(inst.getOperand(0).getReg()).idx == kLr;
+    if (d.isCall() || (d.isIndirectBranch() && !d.isReturn() && !lrReturn))
+      return;
+    // Other writes to pc continue at a random address.
+    for (unsigned i = 0; i < inst.getNumOperands(); ++i) {
+      const MCOperand &op = inst.getOperand(i);
+      if (op.isReg() && dec.reg(op.getReg()).kind == RegRef::PC &&
+          (i < d.getNumDefs() || d.mayLoad() || i >= d.getNumOperands()))
+        return;
+    }
+    if (auto t = dec.branchTarget(inst, kAt, thumb, size))
+      if (*t < kCode || *t >= kCode + kCodeSize)
+        return;
+    auto &v = samples[name];
+    std::vector<uint8_t> b(bytes, bytes + size);
+    if (v.size() < o.variants &&
+        llvm::none_of(v, [&](const Sample &s) { return s.bytes == b; }))
+      v.push_back({b});
+  };
+  auto randomWord = [&]() -> uint32_t {
+    uint32_t w = uint32_t(rng());
+    if (thumb) {
+      // Swap halfwords: the first (low) one decides the size.
+      uint16_t h1 = uint16_t(w), h2 = uint16_t(w >> 16);
+      if (rng() % 2) // a 32-bit encoding half of the time
+        h1 = uint16_t(0xe800 | (rng() % 0x1800));
+      return uint32_t(h1) | (uint32_t(h2) << 16);
+    }
+    return w;
+  };
+  for (unsigned i = 0; i < o.samples / 2; ++i)
+    consider(randomWord());
+  for (unsigned i = 0; i < o.samples / 2 && !pool.empty(); ++i) {
+    uint32_t w = pool[rng() % pool.size()];
+    unsigned flips = 1 + rng() % 3;
+    for (unsigned k = 0; k < flips; ++k)
+      w ^= 1u << (rng() % (thumb ? 32 : 28));
+    consider(w);
+  }
+
+  std::vector<uint8_t> page(kCodeSize);
+  BinaryImage image =
+      BinaryImage::fromBytes(kCode, page, BinaryImage::Arch::ARM);
+  Harness harness(image, o);
+  if (!harness.setup()) {
+    errs() << harness.error() << "\n";
+    return 1;
+  }
+  unsigned failed = 0;
+  for (auto &[name, list] : samples) {
+    bool any = false;
+    for (const Sample &smp : list) {
+      std::vector<uint8_t> code(kCodeSize);
+      for (size_t i = 0; i + fill.size() <= kCodeSize; i += fill.size())
+        std::memcpy(&code[i], fill.data(), fill.size());
+      std::vector<uint8_t> at(smp.bytes);
+      at.insert(at.end(), addR12.begin(), addR12.end());
+      std::memcpy(&code[kAt - kCode], at.data(), at.size());
+      BinaryImage formImage =
+          BinaryImage::fromBytes(kCode, code, BinaryImage::Arch::ARM);
+      if (thumb)
+        formImage.markThumb(kAt);
+      MCInst inst;
+      unsigned size;
+      dec.decode(smp.bytes, kAt + 0x2000, thumb, inst, size);
+      dec.decode(smp.bytes, kAt, thumb, inst, size);
+      std::string text = dec.print(inst, kAt, thumb);
+      std::string hex;
+      for (uint8_t b : smp.bytes)
+        hex += formatv("{0:x-2}", unsigned(b)).str();
+      auto j = liftAndJit(ctx, formImage, kAt, "form", o);
+      if (!j) {
+        std::string why = toString(j.takeError());
+        if (StringRef(why).contains("cannot lift") ||
+            StringRef(why).contains("no semantics") ||
+            StringRef(why).contains("not modelled")) {
+          ++unsupported[name];
+          break;
+        }
+        outs() << "FAIL " << name << " [" << text << "] " << hex << ": "
+               << why << "\n";
+        ++failed;
+        continue;
+      }
+      if (!any) {
+        any = true;
+        ++opcodesOut;
+      }
+      ++formsOut;
+      harness.setCode(kAt, fill, at);
+      const MCInstrDesc &d = dec.desc(inst.getOpcode());
+      bool keepLr = d.isBranch() || d.isReturn() || StringRef(name).contains("BX");
+      unsigned compared = 0;
+      bool ok = true;
+      for (unsigned t = 0; t < o.trials && ok; ++t) {
+        auto r = harness.trial(kAt, thumb, j->fn, {}, t, true, keepLr);
+        if (r == Harness::Mismatch || r == Harness::Incomplete) {
+          ok = false;
+          outs() << "FAIL " << name << " [" << text << "] " << hex << ": "
+                 << harness.error() << "\n";
+        }
+        compared += r == Harness::Ok;
+      }
+      if (!ok) {
+        ++failed;
+        continue;
+      }
+      if (!compared)
+        ++neverCompared;
+      if (o.verbose)
+        outs() << "ok   " << name << " [" << text << "] (" << compared
+               << " compared)\n";
+    }
+  }
+  return failed;
+}
+
 } // namespace
+
+int kraftwerk::runArmForms(mlir::MLIRContext &ctx, const A64Options &o,
+                           bool thumbOnly, bool armOnly) {
+  unsigned failed = 0, forms = 0, opcodes = 0, never = 0;
+  std::map<std::string, unsigned> unsupported;
+  if (!thumbOnly)
+    failed += runForms(ctx, o, false, unsupported, forms, opcodes, never);
+  if (!armOnly)
+    failed += runForms(ctx, o, true, unsupported, forms, opcodes, never);
+  outs() << forms << " encodings of " << opcodes << " opcodes, " << failed
+         << " failed, " << never << " never compared; " << unsupported.size()
+         << " opcodes without a semantic";
+  if (o.verbose) {
+    outs() << ":";
+    for (auto &[n, c] : unsupported)
+      outs() << " " << n;
+  }
+  outs() << "\n";
+  return failed ? 1 : 0;
+}
 
 int kraftwerk::runArmFunctions(mlir::MLIRContext &ctx, const BinaryImage &image,
                                ArrayRef<std::string> funcs,
