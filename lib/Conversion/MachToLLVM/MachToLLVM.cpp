@@ -452,8 +452,41 @@ struct ConvertMachToLLVMPass
 
     LLVMConversionTarget target(*ctx);
     target.addLegalOp<ModuleOp>();
-    if (failed(applyFullConversion(module, target, std::move(patterns))))
+    if (failed(applyFullConversion(module, target, std::move(patterns)))) {
       signalPassFailure();
+      return;
+    }
+    module.walk([](LLVM::LLVMFuncOp f) { distinctSuccessors(f); });
+  }
+
+  /// LLVM IR needs a terminator's successors distinct when they pass block
+  /// arguments (a switch reaching one block from several cases). MLIR's
+  /// export legalization splits them iterating a map keyed by block
+  /// pointers, so the new blocks' order (and the printed IR) changed from
+  /// run to run; this splits them first, in successor order.
+  static void distinctSuccessors(LLVM::LLVMFuncOp f) {
+    SmallVector<Block *> blocks;
+    for (Block &b : f.getBody())
+      blocks.push_back(&b);
+    for (Block *bb : blocks) {
+      Operation *term = bb->getTerminator();
+      auto br = dyn_cast<BranchOpInterface>(term);
+      if (!br || term->getNumSuccessors() < 2)
+        continue;
+      llvm::SmallPtrSet<Block *, 8> seen;
+      for (unsigned i = 0; i < term->getNumSuccessors(); ++i) {
+        Block *succ = term->getSuccessor(i);
+        if (seen.insert(succ).second)
+          continue;
+        // A block forwarding this edge's operands to the successor.
+        OpBuilder b(f.getContext());
+        Block *fwd = b.createBlock(succ);
+        SmallVector<Location> locs(succ->getNumArguments(), term->getLoc());
+        fwd->addArguments(succ->getArgumentTypes(), locs);
+        LLVM::BrOp::create(b, term->getLoc(), fwd->getArguments(), succ);
+        term->setSuccessor(fwd, i);
+      }
+    }
   }
 };
 
