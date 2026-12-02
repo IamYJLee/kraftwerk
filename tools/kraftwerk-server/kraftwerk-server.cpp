@@ -1816,6 +1816,19 @@ void handleCfg(const httplib::Request &req, httplib::Response &res) {
 }
 
 void addRoutes(httplib::Server &svr) {
+  // A 1x1 GIF after a delay (the UI's ?hold=MS: holds back the page's load
+  // event so headless screenshots show finished work). At most 60 s.
+  svr.Get("/api/hold", [](const httplib::Request &req, httplib::Response &res) {
+    unsigned ms = 0;
+    if (req.has_param("ms"))
+      ms = unsigned(std::min<long>(std::atol(req.get_param_value("ms").c_str()), 60000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    static const unsigned char gif[] = {
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0x80, 0, 0, 0, 0, 0,
+        0xff, 0xff, 0xff, 0x21, 0xf9, 4, 1, 0, 0, 0, 0, 0x2c, 0, 0, 0, 0, 1,
+        0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3b};
+    res.set_content(reinterpret_cast<const char *>(gif), sizeof(gif), "image/gif");
+  });
   svr.Get("/api/state", [](const httplib::Request &, httplib::Response &res) {
     sendJson(res, json::Object{{"session", currentSessionJson()},
                                {"agent", agentConfigJson()}});
@@ -2297,6 +2310,7 @@ void addRoutes(httplib::Server &svr) {
     lr.resolveIterations =
         unsigned(body->getInteger("resolveIterations").value_or(256));
     lr.mba = body->getBoolean("mba").value_or(false);
+    lr.devirtualize = body->getBoolean("devirtualize").value_or(false);
     lr.vectorize = body->getBoolean("vectorize").value_or(true);
     lr.returnRax = body->getString("returns").value_or("state") == "rax";
     lr.llvmOptLevel = unsigned(body->getInteger("optLevel").value_or(2));
@@ -2322,7 +2336,7 @@ void addRoutes(httplib::Server &svr) {
                               lr.resolve, lr.resolveIterations, lr.mba,
                               lr.vectorize, lr.returnRax, lr.llvmOptLevel,
                               calleeArityOpt, calleeDepthOpt)
-                          .str();
+                          .str() + (lr.devirtualize ? ":devirt" : "");
     bool fresh = body->getBoolean("fresh").value_or(false);
     if (!fresh)
       if (auto stored = s->cachedLift(key)) {

@@ -1,6 +1,7 @@
 //===- LiftPipeline.cpp - Lift a function into all output views -----------===//
 
 #include "kraftwerk/Service/LiftPipeline.h"
+#include "kraftwerk/VM/Devirtualize.h"
 #include "kraftwerk/Support/Copyright.h"
 #include "kraftwerk/Service/Prototypes.h"
 #include "kraftwerk/Service/JNI.h"
@@ -3002,6 +3003,29 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
     res.error = diagText.empty() ? "lifting failed" : diagText;
     return false;
   }
+  if (req.devirtualize) {
+    // The function, evaluated through the interpreter it runs.
+    func::FuncOp fn = module.lookupSymbol<func::FuncOp>(name);
+    vm::DevirtualizeOptions dvo;
+    dvo.resolve.maxIterations = req.resolveIterations;
+    dvo.resolve.cancel = req.cancel;
+    if (conv)
+      dvo.resolve.stack.convention = *conv;
+    vm::DevirtualizeStats dvs;
+    if (fn && succeeded(vm::devirtualize(fn, image, dvo, dvs)))
+      res.diagnostics.push_back(
+          {0, "note",
+           llvm::formatv("devirtualized: {0} virtual instructions in {1} "
+                         "interpreter run(s), {2} callee(s) evaluated, {3} "
+                         "operations",
+                         dvs.insns, dvs.interpreters, dvs.callees,
+                         dvs.evaluated)
+               .str()});
+    else
+      res.diagnostics.push_back(
+          {0, "note", "not devirtualized: " +
+                          (fn ? dvs.failure : std::string("no function"))});
+  }
   if (req.cancel && req.cancel->load()) {
     res.error = "cancelled";
     return false;
@@ -3180,6 +3204,7 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
   }
   addressesToLines(*module, base);
   PassManager lower(&ctx);
+  lower.addPass(vm::createStripVMPass());
   lower.addPass(createConvertMachToLLVM());
   lower.addPass(LLVM::createDIScopeForLLVMFuncOpPass());
   if (failed(lower.run(*module))) {

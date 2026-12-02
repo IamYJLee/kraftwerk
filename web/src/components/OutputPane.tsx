@@ -21,6 +21,7 @@ function optionsText(o: LiftOptions) {
   if (o.returns === 'rax') parts.push('C signature');
   if (o.resolve) parts.push('resolve');
   if (o.mba) parts.push('MBA');
+  if (o.devirtualize) parts.push('devirt');
   parts.push(o.optimize ? `-O${o.optLevel}` : 'unoptimized');
   return parts.join(' · ');
 }

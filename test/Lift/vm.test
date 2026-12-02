@@ -1,0 +1,21 @@
+# A virtualizing interpreter (test/Inputs/vm/vm.c): the groundwork for VM
+# devirtualization. The interpreters lift exactly with --resolve (the
+# handler dispatch is a jump table): random bytecode (ptr) against Unicorn,
+# with the rolling-key variant too; the entry points that run the real
+# programs pass with the interpreter called through the bridge.
+# RUN: clang -O2 -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,0 -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/vm/vm.c -o %t
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --trials=200 --func=vm_run:ptr,ptr --func=vm_run_keyed:ptr,ptr,small | FileCheck %s --check-prefix=INTERP
+# INTERP: PASS vm_run (200 trials)
+# INTERP: PASS vm_run_keyed (200 trials)
+# RUN: kraftwerk-difftest %t --bridge-calls --abi=sysv --resolve --trials=100 --func=vm_mix --func=vm_keyed | FileCheck %s --check-prefix=ENTRY
+# ENTRY: PASS vm_mix
+# ENTRY: PASS vm_keyed
+
+# Today's shape (what devirtualization starts from): the interpreter is a
+# loop over a resolved handler switch, vm_mix a call into it.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_run","view":"c","abi":"sysv","resolve":true}' | FileCheck %s --check-prefix=SHAPE
+# SHAPE: for (;;) {
+# SHAPE: switch (
+# SHAPE: 0 unresolved jumps
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_mix","view":"c","abi":"sysv","resolve":true}' | FileCheck %s --check-prefix=CALL
+# CALL: vm_run(

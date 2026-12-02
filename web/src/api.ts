@@ -54,6 +54,9 @@ export interface LiftOptions {
   abi: string; resolve: boolean; mba: boolean; optimize: boolean; optLevel: number;
   returns?: 'state' | 'rax';
   calleeArity?: boolean;
+  /** Evaluate the function through an interpreter it runs over constant
+   *  bytecode (VM devirtualization). */
+  devirtualize?: boolean;
   /** Lift again instead of using the result stored in the project database. */
   fresh?: boolean;
 }

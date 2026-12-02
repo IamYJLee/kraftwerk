@@ -226,6 +226,7 @@ LiftResult liftFor(ToolContext &ctx, const json::Object &a, bool wantText,
   req.name = ctx.session.displayName(addr);
   req.abi = defaultAbi(ctx, a);
   req.resolve = argBool(a, "resolve", true);
+  req.devirtualize = argBool(a, "devirtualize", false);
   req.mba = argBool(a, "mba", false);
   req.returnRax = argStr(a, "returns", "rax") == "rax" && !req.abi.empty();
   req.cancel = ctx.cancel;
@@ -731,6 +732,7 @@ std::vector<Tool> makeTools() {
                                             {"enum", json::Array{"win64", "sysv", "aapcs64", "cdecl", "aapcs", "aapcs-vfp", "none"}}}},
                        {"resolve", prop("boolean", "resolve jump tables and computed jumps (default true)")},
                        {"mba", prop("boolean", "simplify mixed boolean-arithmetic expressions")},
+                       {"devirtualize", prop("boolean", "evaluate the function through an interpreter it runs over constant bytecode (VM devirtualization; the trace shows as vm.insn in the mach view)")},
                        {"callee_arity", prop("boolean", "lift callees (2 levels) to give calls their real argument count (default true)")},
                        {"returns", json::Object{{"type", "string"},
                                                 {"enum", json::Array{"rax", "state"}},
@@ -747,7 +749,8 @@ std::vector<Tool> makeTools() {
                      ctx.session.stateOfImage(), addr, view, defaultAbi(ctx, a),
                      argBool(a, "resolve", true), argBool(a, "mba", false),
                      argBool(a, "callee_arity", true),
-                     argStr(a, "returns", "rax"));
+                     argStr(a, "returns", "rax")).str() +
+                     (argBool(a, "devirtualize", false) ? ":devirt" : "");
                  if (auto stored = ctx.session.cachedLift(key))
                    return *stored;
                  std::set<uint64_t> deps{addr};
@@ -756,8 +759,9 @@ std::vector<Tool> makeTools() {
                    throw ToolError{"lift failed: " + r.error};
                  std::string sig;
                  for (auto &d : r.diagnostics)
-                   if (llvm::StringRef(d.message).starts_with("C signature"))
-                     sig = "; " + d.message + "\n";
+                   if (llvm::StringRef(d.message).starts_with("C signature") ||
+                       llvm::StringRef(d.message).contains("devirtualized"))
+                     sig += "; " + d.message + "\n";
                  std::string text = sig + viewOf(r, view).text + liftSummary(r);
                  if (!(ctx.cancel && ctx.cancel->load()))
                    ctx.session.storeLift(key, addr, deps, text);

@@ -302,7 +302,7 @@ export function nameOf(addr: bigint): string | undefined {
 const liftCache = new Map<string, LiftResult>();
 
 function liftKey(addr: bigint, o: LiftOptions) {
-  return `${hex(addr)}|${o.abi}|${o.resolve}|${o.mba}|${o.optimize}|${o.optLevel}|${o.returns ?? 'state'}|${o.calleeArity ?? true}|${state.session?.loader ? 'L' : ''}`;
+  return `${hex(addr)}|${o.abi}|${o.resolve}|${o.mba}|${o.optimize}|${o.optLevel}|${o.returns ?? 'state'}|${o.calleeArity ?? true}|${o.devirtualize ? 'V' : ''}|${state.session?.loader ? 'L' : ''}`;
 }
 
 export function clearLiftCache() { liftCache.clear(); }

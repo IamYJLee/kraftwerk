@@ -3,7 +3,7 @@ import { useEffect, useRef } from 'react';
 import { DockviewReact, type DockviewApi, type DockviewReadyEvent, type IDockviewPanelProps } from 'dockview';
 import { api, big, hex } from './api';
 import {
-  applyTheme, getState, goBack, goForward, liftCurrent, loadSession, setPaneFocus, setState, useStore, displayName, pollAnalysis,
+  applyTheme, getState, goBack, goForward, liftCurrent, loadSession, setPaneFocus, setState, useStore, displayName, pollAnalysis, openFunction, setLiftOptions,
 } from './store';
 import { Toolbar } from './components/Toolbar';
 import { FunctionsPane } from './components/FunctionsPane';
@@ -96,6 +96,27 @@ function defaultLayout(a: DockviewApi) {
   a.getPanel('disasm')?.api.setActive();
 }
 
+/** Deep links: ?fn=ADDR opens a function (and lifts it); view=c|mach|llvm|
+ *  llvmOpt|asm picks the output tab, graph=1 shows the graph, show=ID,ID
+ *  brings panes to the front (patch, jobs, xrefs, ...); abi=, resolve=,
+ *  mba= set the lift options first. */
+function openDeepLink() {
+  const q = new URLSearchParams(location.search);
+  const opts: Record<string, unknown> = {};
+  if (q.has('abi')) opts.abi = q.get('abi');
+  if (q.has('resolve')) opts.resolve = q.get('resolve') === '1';
+  if (q.has('mba')) opts.mba = q.get('mba') === '1';
+  if (q.has('devirt')) opts.devirtualize = q.get('devirt') === '1';
+  if (Object.keys(opts).length) setLiftOptions(opts as any);
+  const view = q.get('view');
+  if (view) setState({ outputTab: view as any });
+  if (q.get('graph') === '1') showPane('graph');
+  for (const id of (q.get('show') ?? '').split(',').filter(Boolean))
+    if (PANES.some((p) => p.id === id)) showPane(id);
+  const fn = q.get('fn');
+  if (fn) openFunction(big(fn));
+}
+
 export function App() {
   const dock = useRef<DockviewApi | null>(null);
   const session = useStore((s) => s.session);
@@ -109,7 +130,7 @@ export function App() {
     applyTheme(theme);
     api.state().then(async (r) => {
       setState({ agent: r.agent });
-      if (r.session) { await loadSession(r.session); pollAnalysis(); }
+      if (r.session) { await loadSession(r.session); pollAnalysis(); openDeepLink(); }
       else setState({ dialog: { kind: 'open' } });
     }).catch((e) => setState({ status: 'server not reachable: ' + e.message }));
     // eslint-disable-next-line react-hooks/exhaustive-deps

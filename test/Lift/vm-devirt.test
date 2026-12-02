@@ -1,0 +1,45 @@
+# VM devirtualization (docs/vm-dialect.md, lib/VM/Devirtualize.cpp): vm_mix
+# interprets the bytecode for (x * 3 + y) ^ 0x55 (test/Inputs/vm/vm.c).
+# Devirtualized, its C view is that expression, with no interpreter loop and
+# no call into vm_run left; the mach view keeps the recovered program as vm
+# operations; and the devirtualized lift runs like the native code.
+# RUN: clang -O2 -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,0 -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/vm/vm.c -o %t
+
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_mix","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s
+# CHECK: ; devirtualized: 8 virtual instructions in 1 interpreter run(s)
+# CHECK: uint64_t vm_mix(
+# CHECK-NOT: vm_run
+# CHECK-NOT: for (
+# CHECK-NOT: switch
+# CHECK: return (rdi * 3 + rsi) ^ 0x55;
+
+# The trace: ARG 0, IMM 3, MUL, ARG 1, ADD, IMM 0x55, XOR, RET (opcodes 0 1
+# 4 0 2 1 5 7), each through the same dispatcher, one vip per opcode; the
+# code of the MUL, ADD and XOR handlers follows their vm.insn, on the real
+# arguments (rdi, rsi) with the bytecode's immediates folded in.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_mix","view":"mach","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=TRACE
+# TRACE: vm.enter {bytecode = [[BC:[0-9]+]] : i64, interpreter = {{[0-9]+}} : i64}
+# TRACE-NEXT: vm.insn {dispatch = [[D:[0-9]+]] : i64, handler = [[ARG:[0-9]+]] : i64, opcode = 0 : i64, vip = [[BC]] : i64}
+# TRACE-NEXT: vm.insn {dispatch = [[D]] : i64, handler = [[IMM:[0-9]+]] : i64, opcode = 1 : i64,
+# TRACE-NEXT: vm.insn {dispatch = [[D]] : i64, handler = {{[0-9]+}} : i64, opcode = 4 : i64,
+# TRACE-NEXT: [[MUL:%[0-9]+]] = arith.muli %arg7, %c3_i64
+# TRACE-NEXT: vm.insn {dispatch = [[D]] : i64, handler = [[ARG]] : i64, opcode = 0 : i64,
+# TRACE-NEXT: vm.insn {dispatch = [[D]] : i64, handler = {{[0-9]+}} : i64, opcode = 2 : i64,
+# TRACE-NEXT: [[ADD:%[0-9]+]] = arith.addi [[MUL]], %arg6
+# TRACE-NEXT: vm.insn {dispatch = [[D]] : i64, handler = [[IMM]] : i64, opcode = 1 : i64,
+# TRACE-NEXT: vm.insn {dispatch = [[D]] : i64, handler = {{[0-9]+}} : i64, opcode = 5 : i64,
+# TRACE-NEXT: [[XOR:%[0-9]+]] = arith.xori [[ADD]], %c85_i64
+# TRACE-NEXT: vm.insn {dispatch = [[D]] : i64, handler = {{[0-9]+}} : i64, opcode = 7 : i64,
+# TRACE-NEXT: vm.exit {insns = 8 : i64}
+# TRACE: return [[XOR]],
+
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --trials=200 --func=vm_mix 2>&1 | FileCheck %s --check-prefix=DIFF
+# DIFF: vm_mix: devirtualized, 8 virtual instructions
+# DIFF: PASS vm_mix
+
+# vm_keyed decrypts its bytecode in a run-once initializer guarded by a
+# writable global: what it runs depends on state the evaluation does not
+# assume, so it is left as it was (with the reason).
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_keyed","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=KEYED
+# KEYED: ; not devirtualized: a branch on input data
+# KEYED: vm_run_keyed(

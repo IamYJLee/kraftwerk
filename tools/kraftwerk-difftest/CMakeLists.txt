@@ -8,6 +8,7 @@ add_llvm_executable(kraftwerk-difftest ${KRAFTWERK_DIFFTEST_SOURCES})
 llvm_update_compile_flags(kraftwerk-difftest)
 target_link_libraries(kraftwerk-difftest PRIVATE
   KraftwerkX86
+  KraftwerkVM
   KraftwerkAArch64
   KraftwerkEmu
   KraftwerkMachToLLVM

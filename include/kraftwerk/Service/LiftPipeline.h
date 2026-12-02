@@ -28,6 +28,9 @@ struct LiftRequest {
   std::string abi;           // "", "sysv", "win64"
   bool optimize = true;      // canonicalize, CSE, image constants, vectorize
   bool resolve = false;
+  /// Devirtualize: evaluate the function through the interpreter it runs
+  /// over constant bytecode (vm dialect, lib/VM/Devirtualize.cpp).
+  bool devirtualize = false;
   unsigned resolveIterations = 256;
   bool mba = false;
   bool vectorize = true;

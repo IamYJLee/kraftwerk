@@ -29,6 +29,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "A64Difftest.h"
+#include "kraftwerk/VM/Devirtualize.h"
 #include "kraftwerk/Support/Copyright.h"
 #include "kraftwerk/Conversion/Passes.h"
 #include "kraftwerk/Dialect/Mach/MachDialect.h"
@@ -120,6 +121,11 @@ static cl::opt<bool> bridgeCalls(
              "memory) instead of aborting at calls"));
 static cl::opt<bool> resolve(
     "resolve", cl::desc("resolve indirect jumps and constant branches"));
+static cl::opt<bool> devirtualizeOpt(
+    "devirtualize",
+    cl::desc("devirtualize the function (evaluate it through the "
+             "interpreter it runs over constant bytecode, lib/VM) and test "
+             "that; an error if it cannot be devirtualized"));
 static cl::opt<bool> noVectorize(
     "no-vectorize", cl::desc("do not run mach-vectorize before export"));
 static cl::opt<std::string> abi(
@@ -686,6 +692,8 @@ public:
         r = rng() % 64;
       else if (argKinds[i] == "ptr")
         r = scratch + kScratchSize / 2 + 8 * (rng() % 64);
+      else if (StringRef(argKinds[i]).starts_with("0x"))
+        StringRef(argKinds[i]).drop_front(2).getAsInteger(16, r); // a fixed value
     }
     // Segment bases point into the scratch buffer (fs:[disp8] etc.).
     for (unsigned i = 0; i < kNumSegs; ++i)
@@ -707,6 +715,8 @@ public:
           v = rng() % 64;
         else if (argKinds[i] == "ptr")
           v = uint32_t(scratch + kScratchSize / 2 + 8 * (rng() % 64));
+        else if (StringRef(argKinds[i]).starts_with("0x"))
+          StringRef(argKinds[i]).drop_front(2).getAsInteger(16, v);
         stackArgs.push_back({sp + 4 + 4 * i, v});
       }
     if (snapshot) {
@@ -1213,6 +1223,16 @@ Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
                                             ro)
                      : liftFunction(*module, image, addr, name, opts)))
     return createStringError("lift failed");
+  if (devirtualizeOpt) {
+    kraftwerk::vm::DevirtualizeOptions dvo;
+    dvo.resolve = ro;
+    kraftwerk::vm::DevirtualizeStats dvs;
+    auto fn = module->lookupSymbol<mlir::func::FuncOp>(name);
+    if (!fn || failed(kraftwerk::vm::devirtualize(fn, image, dvo, dvs)))
+      return createStringError("not devirtualized: " + dvs.failure);
+    errs() << name << ": devirtualized, " << dvs.insns
+           << " virtual instructions\n";
+  }
   mlir::PassManager pm(&ctx);
   pm.addPass(mlir::createCanonicalizerPass());
   pm.addPass(mlir::createCSEPass());
@@ -1252,6 +1272,7 @@ Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
   }
   kraftwerk::ConvertMachToLLVMOptions lowerOpts;
   lowerOpts.callBridge = bridgeCalls || emulateLoaderOpt;
+  pm.addPass(kraftwerk::vm::createStripVMPass());
   pm.addPass(kraftwerk::createConvertMachToLLVM(lowerOpts));
   if (failed(pm.run(*module)))
     return createStringError("lowering failed");

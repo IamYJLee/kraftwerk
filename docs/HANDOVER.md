@@ -409,6 +409,13 @@ Plan and status: `docs/dex-design.md`. Committed on branch `android-dex` (no rem
   (`test/Lift/arm.test` covers soft float, hard float, NEON, forms and
   the ABI typing).
 
+## Session 10 (2026-12-02): VM devirtualization, first cut
+
+- `vm` dialect (`include/kraftwerk/Dialect/VM`): `vm.enter`, `vm.insn`, `vm.exit` records; `vm-strip` before export.
+- `lib/VM/Devirtualize.cpp`: partial evaluation of a lifted function through the interpreter it calls with constant bytecode (symbolic inputs, exact stack bytes, read-only folds, callees evaluated inline, constant-decided control flow); refuses with a reason otherwise. Wired as `LiftRequest::devirtualize`, `"devirtualize"` in the lift tool and `/api/lift`, the Studio "devirt" checkbox (`?devirt=1`), `kraftwerk-difftest --devirtualize`.
+- `test/Lift/vm.test` (interpreters lift exactly) and `test/Lift/vm-devirt.test` (vm_mix becomes `(rdi * 3 + rsi) ^ 0x55`, trace checked, difftest PASS; vm_keyed refused). Design and next steps: docs/vm-dialect.md.
+- Studio deep links (`?fn=&view=&graph=1&show=&abi=&resolve=&mba=&devirt=`), `?hold=MS` / `/api/hold` for headless screenshots; difftest `0xADDR` argument kind.
+
 ## Next steps
 
 **ARMv7** is complete for compiled code (soft and hard float, see

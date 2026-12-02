@@ -60,6 +60,7 @@ export function Toolbar() {
       <label title="Lift called functions (2 levels) to give calls their real argument count (with returns: rax)"><input type="checkbox" checked={o.calleeArity ?? true} disabled={o.returns !== 'rax'} onChange={(e) => setLiftOptions({ calleeArity: e.target.checked })} />callee arity</label>
       <label title="Resolve jump tables, computed jumps and constant branches"><input type="checkbox" checked={o.resolve} onChange={(e) => setLiftOptions({ resolve: e.target.checked })} />resolve</label>
       <label title="Simplify mixed boolean-arithmetic expressions with SiMBA"><input type="checkbox" checked={o.mba} onChange={(e) => setLiftOptions({ mba: e.target.checked })} />MBA</label>
+      <label title="Devirtualize: evaluate the function through the interpreter it calls with constant bytecode; the recovered program shows as vm.insn in the mach view, the note in Diagnostics"><input type="checkbox" checked={!!o.devirtualize} onChange={(e) => setLiftOptions({ devirtualize: e.target.checked })} />devirt</label>
       <label title="Canonicalize, CSE, fold image constants, vectorize"><input type="checkbox" checked={o.optimize} onChange={(e) => setLiftOptions({ optimize: e.target.checked })} />simplify</label>
       <label title="LLVM optimization level for the -O tab and the assembly">
         LLVM
