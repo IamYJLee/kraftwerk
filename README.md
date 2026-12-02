@@ -1,46 +1,292 @@
-<p align="center"><img src="docs/images/logo.svg" width="96" alt="Kraftwerk"></p>
+<p align="center">
+  <img src="docs/images/logo.svg" width="96" alt="Kraftwerk logo">
+</p>
 
-# Kraftwerk™
+<h1 align="center">Kraftwerk™</h1>
 
-An MLIR-based binary lifter for x86-64 and AArch64, built for obfuscated code:
-mixed boolean-arithmetic (MBA) expressions and virtualization-based protection.
-
-Registers, flags and memory are SSA values in Kraftwerk's own dialects from the
-first lift. MBA simplification and VM devirtualization are core passes, not
-cleanup on LLVM IR; LLVM IR is only an export format.
-
-Status: milestone 1 (skeleton) done: x86-64 functions lift to `mach`, export to
-LLVM IR and match Unicorn emulation. 347 mnemonics (integer, string, SSE up to
-SSE4.1, scalar/packed FP, cpuid/rdtsc as environment queries); ELF and PE
-images. 99.99% of the functions in the LLVM tools and 99.84% in a set of
-Windows DLLs/EXEs lift without gaps (`kraftwerk-lift --survey`). Under a calling
-convention (`--abi=sysv|win64`: stack promotion and state pruning) compiled
-functions reduce to their computation, and lane-wise SSE code becomes vector
-code. `--resolve` recovers jump tables, constant computed jumps and constant
-branches (milestone 2, started). See [docs/design.md](docs/design.md)
-and [docs/HANDOVER.md](docs/HANDOVER.md).
-
-## Building
-
-Requires LLVM/MLIR 23.1.6 built with `-DLLVM_ENABLE_PROJECTS=mlir`, Zydis 4.1
-(fetched if not installed), Unicorn 2 and pkg-config.
-
-```sh
-cmake -G Ninja -S . -B build \
-  -DMLIR_DIR=<llvm-install>/lib/cmake/mlir \
-  -DLLVM_EXTERNAL_LIT=<llvm-build>/bin/llvm-lit
-ninja -C build check-kraftwerk
-```
-
-## Usage
-
-```sh
-build/bin/kraftwerk-lift ./a.out --func=main -O            # mach IR
-build/bin/kraftwerk-lift ./a.out --func=0x401000 --emit=llvm
-build/bin/kraftwerk-lift --hex="48 01 d8 c3" -O             # raw bytes
-build/bin/kraftwerk-difftest ./a.out --func=foo:ptr,small    # vs. Unicorn
-```
+<p align="center">
+  An MLIR-based binary lifter for obfuscated code.<br>
+  x86-64 · i386 · AArch64 · ARMv7 · Android DEX
+</p>
 
 ---
 
-Kraftwerk™ © 2026 Peter Garba
+Kraftwerk lifts machine code and Dalvik bytecode into MLIR, simplifies it
+there, and gives you LLVM IR, pseudo C or Java back. It is built for code
+that does not want to be read: computed jumps, opaque predicates, mixed
+boolean-arithmetic (MBA), encrypted strings, flattened control flow and
+virtual-machine protection.
+
+- **Exact lifting.** Registers are SSA values from the first instruction;
+  flags are lazy; memory is an explicit token chain. Semantics are
+  differentially tested against Unicorn and real hardware.
+- **Deobfuscation that proves what it does.** Jump tables and computed jumps
+  are resolved exactly (unresolved edges stay visible), MBA expressions are
+  simplified with SiMBA++ and proven equivalent, DEX strings are decrypted
+  and flattened methods un-flattened.
+- **VM devirtualization** (first cut): a function that runs an interpreter
+  over constant bytecode is evaluated through it; the recovered program is
+  kept in the IR as a `vm` dialect.
+- **Kraftwerk Studio**, a local web UI with a built-in LLM agent.
+
+![Kraftwerk Studio](docs/images/studio.png)
+<sub>Kraftwerk Studio on an obfuscated AArch64 function from an Android
+library (binary and function names hidden): functions, listing and graph,
+hex view, and the resolved, MBA-simplified pseudo C.</sub>
+
+## Contents
+
+- [Quick start](#quick-start)
+- [Examples](#examples)
+- [Kraftwerk Studio](#kraftwerk-studio)
+- [Building from source](#building-from-source)
+- [How it works](#how-it-works)
+- [Documentation](#documentation)
+
+## Quick start
+
+Download a release (Linux x64 or Windows x64), unpack it, and run:
+
+```sh
+# Kraftwerk Studio: open http://127.0.0.1:8765
+kraftwerk-server path/to/binary
+
+# Lift one function to the C view from the command line
+kraftwerk-server path/to/binary --tool=lift \
+  --tool-args='{"addr":"main","view":"c","abi":"sysv"}'
+
+# Lift an Android app's classes to Java, deobfuscated
+kraftwerk-dex --emit=java --deobfuscate app.apk
+```
+
+Every tool prints its options with `--help`.
+
+## Examples
+
+All output below is real, produced by the tools from the test inputs in
+`test/Inputs`.
+
+### Mixed boolean-arithmetic
+
+`mba_mul` hides a multiplication behind ands, ors and nots:
+
+```asm
+mov  rax, rdi
+and  rax, rsi
+mov  rcx, rdi
+or   rcx, rsi
+imul rax, rcx
+mov  rcx, rsi
+not  rcx
+and  rcx, rdi
+mov  rdx, rdi
+not  rdx
+and  rdx, rsi
+imul rcx, rdx
+add  rax, rcx
+ret
+```
+
+Lifted to the C view, as written:
+
+```sh
+kraftwerk-server mba --tool=lift --tool-args='{"addr":"mba_mul","view":"c","abi":"sysv"}'
+```
+
+```c
+uint64_t mba_mul(uint64_t rdi, uint64_t rsi) {
+    uint64_t t1 = (rsi & rdi) * (rsi | rdi) + (rdi & ~rsi) * (rsi & ~rdi);
+    return t1;
+}
+```
+
+With MBA simplification (`"mba":true`, or `--mba` for `kraftwerk-lift`),
+the result is proven equal at 64 bits before it is used:
+
+```c
+uint64_t mba_mul(uint64_t rdi, uint64_t rsi) {
+    return rsi * rdi;
+}
+```
+
+### VM devirtualization
+
+`vm_mix` calls a small bytecode interpreter (`vm_run`: fetch, decode,
+dispatch through a jump table) with a constant program. With
+`"devirtualize":true` it is evaluated through the interpreter:
+
+```sh
+kraftwerk-server vm --tool=lift \
+  --tool-args='{"addr":"vm_mix","view":"c","abi":"sysv","devirtualize":true}'
+```
+
+```c
+; devirtualized: 8 virtual instructions in 1 interpreter run(s), 1 callee(s) evaluated, 429 operations
+uint64_t vm_mix(uint64_t rdi, uint64_t rsi) {
+    return (rdi * 3 + rsi) ^ 0x55;
+}
+```
+
+The `mach` view keeps the recovered bytecode program, each instruction
+followed by what its handler computed:
+
+```mlir
+vm.enter {bytecode = …, interpreter = …}
+vm.insn {opcode = 0, …}            // ARG 0
+vm.insn {opcode = 1, …}            // IMM 3
+vm.insn {opcode = 4, …}            // MUL
+%0 = arith.muli %arg7, %c3_i64 : i64
+vm.insn {opcode = 0, …}            // ARG 1
+vm.insn {opcode = 2, …}            // ADD
+%1 = arith.addi %0, %arg6 : i64
+vm.insn {opcode = 1, …}            // IMM 0x55
+vm.insn {opcode = 5, …}            // XOR
+%2 = arith.xori %1, %c85_i64 : i64
+vm.insn {opcode = 7, …}            // RET
+vm.exit {insns = 8 : i64}
+```
+
+![Devirtualization in Studio](docs/images/devirt.png)
+<sub>The same in Studio: the listing still shows the call into the
+interpreter, the pseudo C shows what it computes.</sub>
+
+### Android DEX
+
+`Obf.classify` is a flattened state machine whose strings are encrypted
+byte arrays:
+
+![Obf.classify before deobfuscation](docs/images/dex-before.png)
+
+```sh
+kraftwerk-dex --emit=java --deobfuscate --class='LObf;' --method=classify classes.dex
+```
+
+```java
+// deobfuscation: 4 strings decrypted, 10 jumps threaded, 2 rounds
+public static String classify(int p0) {
+    String str0;
+    if (p0 != 1) {
+        if (p0 != 2) {
+            if (p0 >= 0) {
+                str0 = "many";
+            } else {
+                str0 = "neg";
+            }
+        } else {
+            str0 = "two";
+        }
+    } else {
+        str0 = "one";
+    }
+    return str0;
+}
+```
+
+### More from the command line
+
+```sh
+kraftwerk-lift app --list-functions                      # function starts
+kraftwerk-lift app --func=0x401130 -O                    # the mach dialect, cleaned up
+kraftwerk-lift app --func=main --resolve --abi=sysv --emit=llvm
+kraftwerk-lift app --func=main --resolve --mba --abi=win64 --emit=llvm
+kraftwerk-lift --hex "48 8d 04 37 c3" --abi=sysv         # raw bytes
+kraftwerk-lift app --survey --resolve                    # what does not lift yet
+kraftwerk-dex --emit=smali|jir|jni|llvm app.apk          # other DEX views
+```
+
+`kraftwerk-server BINARY --tool=NAME --tool-args=JSON` runs any of the
+agent's tools once and prints the result (`lift`, `disassemble`,
+`xrefs_to`, `search_strings`, `function_signature`, …), which is handy in
+scripts.
+
+## Kraftwerk Studio
+
+`kraftwerk-server BINARY` starts a local server on `127.0.0.1:8765` and
+serves the UI; nothing leaves your machine.
+
+- Functions, strings, imports and exports; linear disassembly, graph and hex
+  views with rename (`n`), comment (`;`), xrefs (`x`) and back/forward.
+- Output tabs for pseudo C, `mach`, LLVM IR, optimized LLVM IR, recompiled
+  assembly and diagnostics, synced to the listing.
+- Lift options in the toolbar: ABI, resolve, MBA, devirtualize.
+- Background lifts (Jobs), a project database next to the binary
+  (`BINARY.kraftwerk.db`) with names, comments and stored lifts.
+- APKs and DEX files with Java, smali, `jir` and JNI C views and a
+  deobfuscate switch.
+- An agent pane that talks to a local OpenAI-compatible endpoint (for
+  example `llama-server` on `127.0.0.1:8080`) and uses the lifter's tools
+  itself: it lifts, disassembles, searches and renames instead of guessing.
+
+## Building from source
+
+The build scripts do everything: the Studio frontend, LLVM/MLIR 23.1.6
+(built once into `deps/`), SiMBA++ and the tools.
+
+**Linux**
+
+```sh
+# Ubuntu: apt install cmake ninja-build git clang lld nodejs npm \
+#                     zlib1g-dev libsqlite3-dev libz3-dev pkg-config
+scripts/build.sh                 # binaries in build-release/bin
+scripts/build.sh --package       # and kraftwerk-VERSION-linux-x64.tar.gz
+```
+
+**Windows** (Visual Studio 2022 with the C++ workload and "C++ Clang
+tools", Git, Node.js; dependencies come from vcpkg)
+
+```powershell
+scripts\build.ps1                # binaries in build-release\bin
+scripts\build.ps1 -Package       # and kraftwerk-VERSION-windows-x64.zip
+```
+
+Options: `--llvm DIR` / `-Llvm DIR` reuses an existing LLVM/MLIR install,
+`--no-simba` builds without MBA simplification, and `--unicorn` /
+`-Unicorn` adds the emulation features (Studio's emulate tool, PE loader
+emulation, `--emulate-loader`). Release builds leave Unicorn out because
+it is GPL-2.0-only.
+
+**Development build and tests** (Linux, with Unicorn):
+
+```sh
+cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DMLIR_DIR=deps/llvm-install/lib/cmake/mlir \
+  -DKRAFTWERK_SIMBA_DIR=deps/simba
+ninja -C build && ninja -C build check-kraftwerk
+
+# Check a lift against Unicorn on random inputs
+build/bin/kraftwerk-difftest app --abi=sysv --resolve --func=foo:ptr,small
+```
+
+## How it works
+
+```
+  binary / APK
+       │  decode (Zydis, LLVM MC, own DEX reader)
+       ▼
+  mach / dex          registers as SSA values, lazy flags, explicit memory
+       │  resolve indirect jumps (iterate lift + simplify), stack promotion,
+       │  calling conventions, MBA (SiMBA++), devirtualization (vm)
+       ▼
+  arith / cf / jir    plain MLIR, simplified by the standard passes
+       │
+       ▼
+  LLVM IR  ──►  pseudo C · Java · recompiled assembly
+```
+
+Each step stays exact: what cannot be proven is left explicit (an
+unresolved `mach.jump_indirect`, an MBA that is not replaced, a function
+that is not devirtualized, with the reason) instead of being guessed.
+
+## Documentation
+
+- [`docs/design.md`](docs/design.md): the design
+- [`docs/vm-dialect.md`](docs/vm-dialect.md): VM devirtualization
+- [`docs/dex-design.md`](docs/dex-design.md): the Android DEX front end
+- [`docs/webui.md`](docs/webui.md): Kraftwerk Studio
+- [`docs/HANDOVER.md`](docs/HANDOVER.md): current state and next steps
+
+---
+
+<sub>Kraftwerk™ © 2026 Peter Garba. MBA simplification uses
+[SiMBA++](https://github.com/pgarba/SiMBA-). The optional emulation
+features use [Unicorn](https://www.unicorn-engine.org/) (GPL-2.0).</sub>
