@@ -14,6 +14,8 @@ std::optional<Convention> common::parseConvention(llvm::StringRef s) {
     return Convention::Win64;
   if (s == "aapcs64")
     return Convention::AAPCS64;
+  if (s == "cdecl")
+    return Convention::Cdecl;
   return std::nullopt;
 }
 
@@ -23,6 +25,7 @@ llvm::StringRef common::conventionName(Convention c) {
   case Convention::SysV: return "sysv";
   case Convention::Win64: return "win64";
   case Convention::AAPCS64: return "aapcs64";
+  case Convention::Cdecl: return "cdecl";
   }
   return "none";
 }
@@ -33,6 +36,7 @@ std::optional<Arch> common::conventionArch(Convention c) {
   case Convention::SysV:
   case Convention::Win64: return Arch::X86_64;
   case Convention::AAPCS64: return Arch::AArch64;
+  case Convention::Cdecl: return Arch::X86_32;
   }
   return std::nullopt;
 }
@@ -98,6 +102,17 @@ void initX86(ConventionInfo &info, Convention c) {
     info.intRets = {RAX};
     info.fpRets = {xmm(0)};
     info.homeSpace = 32;
+  } else if (c == Convention::Cdecl) {
+    // r8 is the x87 control word on i386 (X87.cpp): preserved.
+    for (unsigned r : {RBX, RBP, RSI, RDI, R8})
+      info.calleeSaved.set(r);
+    for (unsigned r : {RAX, RDX})
+      info.returned.set(r);
+    info.intRets = {RAX, RDX};
+    // Float results in st0 (xmm8 on i386). Arguments are on the stack (no
+    // argument registers).
+    info.returned.set(xmm(8));
+    info.fpRets = {xmm(8)};
   }
 }
 
@@ -140,7 +155,7 @@ ConventionInfo common::conventionInfo(Convention c, Arch arch) {
   info.calleeSaved.resize(n);
   info.returned.resize(n);
   info.arguments.resize(n);
-  if (arch == Arch::X86_64)
+  if (arch == Arch::X86_64 || arch == Arch::X86_32)
     initX86(info, c);
   else
     initA64(info, c);

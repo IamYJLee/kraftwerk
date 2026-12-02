@@ -289,6 +289,87 @@ std::vector<std::vector<APInt>> samples(const std::vector<unsigned> &widths) {
 
 } // namespace
 
+std::optional<int64_t> kraftwerk::mba::proveStackOffset(
+    Value v, const std::function<int(Value, int64_t &)> &leafKind,
+    int64_t spBias) {
+  static const bool debug = getenv("KRAFTWERK_PROVE_SP_DEBUG") != nullptr;
+  auto why = [&](const char *w) -> std::optional<int64_t> {
+    if (debug) {
+      std::string at;
+      llvm::raw_string_ostream os(at);
+      v.getLoc().print(os);
+      llvm::errs() << "prove-sp " << at << ": " << w << "\n";
+    }
+    return std::nullopt;
+  };
+  if (widthOf(v) != 64)
+    return why("width");
+  Cone c;
+  if (!build(v, c, 400, 8) || c.ops.empty())
+    return why("cone");
+  // Leaves: stack addresses (sp + off) or any value.
+  std::vector<int> kind;
+  std::vector<int64_t> offs;
+  bool anySP = false;
+  for (Value l : c.leaves) {
+    int64_t off = 0;
+    int k = widthOf(l) == 64 ? leafKind(l, off) : 0;
+    if (k == 2)
+      return why("unknown leaf");
+    anySP |= k == 1;
+    kind.push_back(k);
+    offs.push_back(off);
+  }
+  if (!anySP)
+    return why("no stack leaf");
+  // Samples: aligned sp values and arbitrary other leaves; f - sp must be
+  // one constant.
+  std::mt19937_64 rng(0x737461);
+  std::optional<APInt> diff;
+  for (unsigned k = 0; k < 96; ++k) {
+    uint64_t s = k < 4 ? uint64_t(k) * 0x1111111111111111ull : rng();
+    APInt sp(64, (s << 4) + uint64_t(spBias));
+    std::vector<APInt> in;
+    for (unsigned j = 0; j < c.leaves.size(); ++j) {
+      unsigned w = widthOf(c.leaves[j]);
+      if (kind[j] == 1)
+        in.push_back(sp + APInt(64, uint64_t(offs[j])));
+      else
+        in.push_back(APInt(64, rng()).zextOrTrunc(w));
+    }
+    auto r = evaluate(c, v, in);
+    if (!r)
+      return why("evaluation");
+    APInt d = *r - sp;
+    if (diff && *diff != d)
+      return why("differs on samples");
+    diff = d;
+  }
+  z3::context z;
+  z3::expr s = z.bv_const("s", 60);
+  z3::expr sp = z3::concat(s, z.bv_val(0, 4)) + z.bv_val(uint64_t(spBias), 64);
+  std::vector<z3::expr> vars;
+  for (unsigned j = 0; j < c.leaves.size(); ++j) {
+    if (kind[j] == 1)
+      vars.push_back(sp + z.bv_val(uint64_t(offs[j]), 64));
+    else
+      vars.push_back(z.bv_const(("l" + std::to_string(j)).c_str(),
+                                widthOf(c.leaves[j])));
+  }
+  auto e = encode(z, c, v, vars);
+  if (!e)
+    return std::nullopt;
+  z3::solver solver(z);
+  z3::params p(z);
+  p.set("timeout", 2000u);
+  solver.set(p);
+  solver.add(*e - sp != z.bv_val(diff->getZExtValue(), 64));
+  if (solver.check() != z3::unsat)
+    return why("not proven");
+  why("proven");
+  return int64_t(diff->getZExtValue());
+}
+
 std::optional<bool> kraftwerk::mba::proveConstantCondition(Value cond) {
   if (widthOf(cond) != 1 || matchPattern(cond, m_Constant()))
     return std::nullopt;

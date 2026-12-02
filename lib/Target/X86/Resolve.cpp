@@ -41,9 +41,12 @@
 #include "mlir/Transforms/Passes.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/FormatVariadic.h"
 #include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/InstrTypes.h"
+#include "llvm/IR/Instructions.h"
 
+#include <chrono>
 #include <set>
 
 using namespace mlir;
@@ -359,6 +362,299 @@ bool decompose(Value v, int64_t scale, Affine &out, unsigned depth) {
   return true;
 }
 
+
+/// The exact set of values a value can have, when it is computed from
+/// constants and read-only memory only: block arguments are the union of
+/// what their predecessors pass (iterated to a fixed point, so a
+/// flattened dispatcher's state loop is fine as long as the states are
+/// finitely many), arithmetic is evaluated per combination, and loads read
+/// the image at each possible address. Anything else (an entry value, a
+/// call result, writable memory, too many values) gives no set, so a set is
+/// always complete: a jump whose targets come out of it needs no fallback.
+class ValueSets {
+public:
+  ValueSets(const BinaryImage &image, unsigned maxValues = 256,
+            bool partial = false)
+      : image(image), maxValues(maxValues), partial(partial) {}
+  /// Partial mode: values that cannot be followed (entry values, call
+  /// results, writable memory) contribute nothing instead of failing, so
+  /// the set holds what the computable paths give (not complete).
+
+  std::optional<std::vector<APInt>> of(Value v) {
+    if (failedOnce.count(v))
+      return std::nullopt;
+    if (auto it = known.find(v); it != known.end())
+      return it->second;
+    // The slice: every value the result depends on (values with a known
+    // set from an earlier query are leaves).
+    llvm::SetVector<Value> slice;
+    SmallVector<Value> work{v};
+    parent.clear();
+    auto push = [&](Value y, Value from) {
+      parent.try_emplace(y, from);
+      work.push_back(y);
+    };
+    current = v;
+    while (!work.empty()) {
+      Value x = work.pop_back_val();
+      if (!slice.insert(x))
+        continue;
+      at = x;
+      if (slice.size() > 200000 || failedOnce.count(x))
+        return fail(v);
+      if (known.count(x))
+        continue;
+      if (auto arg = dyn_cast<BlockArgument>(x)) {
+        Block *blk = arg.getOwner();
+        if (blk->isEntryBlock()) {
+          if (partial) {
+            unknownLeaf.insert(x);
+            continue;
+          }
+          return fail(v, "entry value");
+        }
+        for (auto it = blk->pred_begin(); it != blk->pred_end(); ++it) {
+          auto br = dyn_cast<BranchOpInterface>((*it)->getTerminator());
+          if (!br)
+            return fail(v, "non-branch predecessor");
+          Value in = br.getSuccessorOperands(it.getSuccessorIndex())
+                         [arg.getArgNumber()];
+          if (!in)
+            return fail(v);
+          push(in, x);
+        }
+        continue;
+      }
+      Operation *op = x.getDefiningOp();
+      if (!supported(op) && partial) {
+        unknownLeaf.insert(x);
+        continue;
+      }
+      if (!supported(op)) {
+        std::string why = op ? op->getName().getStringRef().str() : "?";
+        if (auto call = dyn_cast_or_null<mach::CallOp>(op)) {
+          std::string callee = "?";
+          if (auto k = constOf(call.getTarget()))
+            callee = "0x" + llvm::utohexstr(uint64_t(*k));
+          else if (auto ld = call.getTarget().getDefiningOp<mach::LoadOp>())
+            callee = "load";
+          why += " result " +
+                 std::to_string(cast<OpResult>(x).getResultNumber()) +
+                 " callee " + callee;
+        }
+        return fail(v, why);
+      }
+      if (auto ld = dyn_cast<mach::LoadOp>(op)) {
+        push(ld.getAddr(), x); // not the memory token
+        continue;
+      }
+      for (Value o : op->getOperands())
+        push(o, x);
+    }
+    // Chaotic iteration from empty sets; every step only adds values.
+    llvm::DenseMap<Value, std::vector<APInt>> sets;
+    for (unsigned round = 0;; ++round) {
+      if (round > 64)
+        return fail(v, "no fixpoint");
+      bool changed = false;
+      for (Value x : llvm::reverse(slice)) {
+        if (auto it = known.find(x); it != known.end()) {
+          sets[x] = it->second;
+          continue;
+        }
+        std::vector<APInt> next;
+        if (!eval(x, sets, next))
+          return fail(v, x.getDefiningOp() && isa<mach::LoadOp>(x.getDefiningOp())
+                             ? "load not read-only"
+                             : "too many values");
+        auto &cur = sets[x];
+        if (next.size() != cur.size()) {
+          cur = std::move(next);
+          changed = true;
+        }
+      }
+      if (!changed)
+        break;
+    }
+    for (Value x : slice)
+      known.try_emplace(x, sets[x]);
+    return sets[v];
+  }
+
+private:
+  const BinaryImage &image;
+  unsigned maxValues;
+  bool partial;
+  llvm::DenseSet<Value> unknownLeaf; // partial mode: contributes nothing
+  llvm::DenseSet<Value> failedOnce;
+  llvm::DenseMap<Value, std::vector<APInt>> known;
+
+  std::nullopt_t fail(Value v, const std::string &why = "") {
+    failedOnce.insert(v);
+    if (!why.empty())
+      lastFailure = why;
+    if (trace && !why.empty()) {
+      // The dependency chain from the failing value up to the query.
+      llvm::errs() << "  vsa failure (" << why << "), chain:\n";
+      unsigned n = 0;
+      for (Value x = at; x && n < 400; ++n) {
+        std::string loc;
+        llvm::raw_string_ostream os(loc);
+        if (auto arg = dyn_cast<BlockArgument>(x)) {
+          os << "arg #" << arg.getArgNumber() << " of block at ";
+          Block *b = arg.getOwner();
+          if (!b->empty())
+            if (auto a = addrOf(b->front().getLoc()))
+              os << "0x" << llvm::utohexstr(*a);
+          os << " (" << std::distance(b->pred_begin(), b->pred_end()) << " preds)";
+        } else {
+          Operation *op = x.getDefiningOp();
+          os << op->getName().getStringRef();
+          if (auto a = addrOf(op->getLoc()))
+            os << " at 0x" << llvm::utohexstr(*a);
+        }
+        llvm::errs() << "    " << loc << "\n";
+        auto it = parent.find(x);
+        if (it == parent.end())
+          break;
+        x = it->second;
+      }
+    }
+    return std::nullopt;
+  }
+
+public:
+  std::string lastFailure;
+  bool trace = false;
+
+private:
+  llvm::DenseMap<Value, Value> parent;
+  Value at, current;
+
+public:
+
+  static bool supported(Operation *op) {
+    return op &&
+           isa<arith::ConstantOp, arith::AddIOp, arith::SubIOp, arith::MulIOp,
+               arith::AndIOp, arith::OrIOp, arith::XOrIOp, arith::ShLIOp,
+               arith::ShRUIOp, arith::ShRSIOp, arith::ExtUIOp, arith::ExtSIOp,
+               arith::TruncIOp, arith::SelectOp, arith::CmpIOp, mach::SliceOp,
+               mach::InsertOp, mach::LoadOp>(op);
+  }
+
+  static void add(std::vector<APInt> &out, const APInt &x) {
+    for (const APInt &y : out)
+      if (y == x)
+        return;
+    out.push_back(x);
+  }
+
+  /// One evaluation of `x` from the current sets of its operands (a
+  /// union, so the sets only grow); false when it cannot be a set.
+  bool eval(Value x, llvm::DenseMap<Value, std::vector<APInt>> &sets,
+            std::vector<APInt> &out) {
+    auto get = [&](Value o) -> const std::vector<APInt> & { return sets[o]; };
+    if (unknownLeaf.count(x))
+      return true; // partial mode: no values
+    if (auto arg = dyn_cast<BlockArgument>(x)) {
+      Block *blk = arg.getOwner();
+      for (auto it = blk->pred_begin(); it != blk->pred_end(); ++it) {
+        auto br = cast<BranchOpInterface>((*it)->getTerminator());
+        Value in = br.getSuccessorOperands(it.getSuccessorIndex())
+                       [arg.getArgNumber()];
+        for (const APInt &k : get(in))
+          add(out, k);
+      }
+      return out.size() <= maxValues;
+    }
+    Operation *op = x.getDefiningOp();
+    unsigned w = x.getType().getIntOrFloatBitWidth();
+    APInt c;
+    if (matchPattern(x, m_ConstantInt(&c))) {
+      out.push_back(c);
+      return true;
+    }
+    if (auto sel = dyn_cast<arith::SelectOp>(op)) {
+      for (const APInt &k : get(sel.getTrueValue()))
+        add(out, k);
+      for (const APInt &k : get(sel.getFalseValue()))
+        add(out, k);
+      return out.size() <= maxValues;
+    }
+    if (auto ld = dyn_cast<mach::LoadOp>(op)) {
+      for (const APInt &a : get(ld.getAddr())) {
+        ArrayRef<uint8_t> bytes = image.readOnlyBytes(a.getZExtValue(), w / 8);
+        if ((bytes.size() != w / 8 || w % 8) && partial)
+          continue;
+        if (bytes.size() != w / 8 || w % 8)
+          return false;
+        APInt v(w, 0);
+        for (unsigned i = 0; i < w / 8; ++i)
+          v.insertBits(APInt(8, bytes[i]), 8 * i);
+        add(out, v);
+      }
+      return out.size() <= maxValues;
+    }
+    auto unary = [&](Value in, auto f) {
+      for (const APInt &k : get(in))
+        add(out, f(k));
+      return out.size() <= maxValues;
+    };
+    if (auto e = dyn_cast<arith::ExtUIOp>(op))
+      return unary(e.getIn(), [&](const APInt &k) { return k.zext(w); });
+    if (auto e = dyn_cast<arith::ExtSIOp>(op))
+      return unary(e.getIn(), [&](const APInt &k) { return k.sext(w); });
+    if (auto t = dyn_cast<arith::TruncIOp>(op))
+      return unary(t.getIn(), [&](const APInt &k) { return k.trunc(w); });
+    if (auto sl = dyn_cast<mach::SliceOp>(op)) {
+      unsigned off = sl.getOffset();
+      return unary(sl.getInput(),
+                   [&](const APInt &k) { return k.extractBits(w, off); });
+    }
+    auto binary = [&](Value l, Value r, auto f) {
+      const auto &a = get(l), &b = get(r);
+      if (a.size() * b.size() > 16 * maxValues)
+        return false;
+      for (const APInt &x : a)
+        for (const APInt &y : b)
+          add(out, f(x, y));
+      return out.size() <= maxValues;
+    };
+    if (auto ins = dyn_cast<mach::InsertOp>(op)) {
+      unsigned off = ins.getOffset();
+      return binary(ins.getValue(), ins.getDest(),
+                    [&](const APInt &val, const APInt &dst) {
+                      APInt r = dst;
+                      r.insertBits(val, off);
+                      return r;
+                    });
+    }
+    if (auto cmp = dyn_cast<arith::CmpIOp>(op)) {
+      auto pred = toLLVM(cmp.getPredicate());
+      return binary(cmp.getLhs(), cmp.getRhs(),
+                    [&](const APInt &a, const APInt &b) {
+                      return APInt(1, llvm::ICmpInst::compare(a, b, pred));
+                    });
+    }
+    auto shiftOk = [&](const APInt &b) { return b.ult(w); };
+#define KW_BIN(OP, EXPR)                                                       \
+  if (auto o = dyn_cast<OP>(op))                                               \
+    return binary(o.getLhs(), o.getRhs(),                                      \
+                  [&](const APInt &a, const APInt &b) { return EXPR; });
+    KW_BIN(arith::AddIOp, a + b)
+    KW_BIN(arith::SubIOp, a - b)
+    KW_BIN(arith::MulIOp, a * b)
+    KW_BIN(arith::AndIOp, a & b)
+    KW_BIN(arith::OrIOp, a | b)
+    KW_BIN(arith::XOrIOp, a ^ b)
+    KW_BIN(arith::ShLIOp, shiftOk(b) ? a.shl(b) : APInt(w, 0))
+    KW_BIN(arith::ShRUIOp, shiftOk(b) ? a.lshr(b) : APInt(w, 0))
+    KW_BIN(arith::ShRSIOp, shiftOk(b) ? a.ashr(b) : APInt(w, 0))
+#undef KW_BIN
+    return false;
+  }
+};
+
 class Resolver {
 public:
   Resolver(const BinaryImage &image, const ResolveOptions &opts)
@@ -366,13 +662,46 @@ public:
 
   /// Targets of `target` (the operand of a jump_indirect), or empty.
   std::vector<uint64_t> targetsOf(Value target, Block *at, RangeAnalysis &ra,
-                                  bool &isTable, uint64_t jumpAddr = 0) {
+                                  bool &isTable, uint64_t jumpAddr = 0,
+                                  ValueSets *vs = nullptr,
+                                  bool *complete = nullptr) {
     isTable = false;
+    if (complete)
+      *complete = false;
     if (auto k = constOf(target)) {
       if (image.isExecutable(uint64_t(*k)))
         return {uint64_t(*k)};
       return {};
     }
+    // The exact set (a dispatcher over constant states and read-only
+    // tables): complete when every value is code.
+    if (vs && getenv("KRAFTWERK_VSA_DEBUG")) {
+      static const char *tr = getenv("KRAFTWERK_VSA_TRACE");
+      vs->trace = tr && std::strtoull(tr, nullptr, 16) == jumpAddr;
+      vs->lastFailure = "dependent on an earlier failure";
+      if (!vs->of(target))
+        llvm::errs() << "vsa 0x" << llvm::utohexstr(jumpAddr) << ": "
+                     << vs->lastFailure << "\n";
+    }
+    if (vs)
+      if (auto set = vs->of(target); set && !set->empty()) {
+        std::vector<uint64_t> out;
+        bool allCode = true;
+        for (const APInt &k : *set) {
+          uint64_t t = k.getZExtValue();
+          if (!image.isExecutable(t))
+            allCode = false;
+          else if (!llvm::is_contained(out, t))
+            out.push_back(t);
+        }
+        if (!out.empty()) {
+          if (complete)
+            *complete = allCode;
+          isTable = set->size() > 1;
+          return out;
+        }
+      }
+
     // A merge of constants (block arguments, selects): code shared between
     // places that pass their continuation in a register.
     {
@@ -505,7 +834,8 @@ public:
       // "if target == X go to X", so any set is correct: take entries from
       // index 0 while they point at code near the jump.
       uint64_t jmp = jumpAddr;
-      for (uint64_t i = 0; i < opts.maxScannedEntries && inTable(i); ++i) {
+      static bool noScan = getenv("KRAFTWERK_NO_TABLE_SCAN");
+      for (uint64_t i = 0; !noScan && i < opts.maxScannedEntries && inTable(i); ++i) {
         auto t = tableEntry(i);
         if (!t || !image.isExecutable(*t) ||
             (*t > jmp ? *t - jmp : jmp - *t) > opts.scanDistance)
@@ -638,12 +968,17 @@ struct CanonicalizeKeepCFGPass
 };
 
 void addSimplify(OpPassManager &pm, const BinaryImage &image,
-                 const PromoteStackOptions &stack) {
+                 const PromoteStackOptions &stack,
+                 const std::function<std::unique_ptr<Pass>()> &mbaPass = {}) {
   auto canon = [&] {
     pm.addNestedPass<func::FuncOp>(std::make_unique<CanonicalizeKeepCFGPass>());
     pm.addPass(createCSEPass());
   };
   canon();
+  if (mbaPass) {
+    pm.addNestedPass<func::FuncOp>(mbaPass());
+    canon();
+  }
   pm.addNestedPass<func::FuncOp>(createFoldImageLoadsPass(image));
   // With a calling convention, callee-saved registers survive calls (a
   // table index kept in rbx/rbp across a call stays bounded).
@@ -1022,11 +1357,14 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
   std::set<uint64_t> revokedBranches;
   unsigned leftReachable = 0;
   bool converged = false;
+  // Jumps whose target set was exact in the last iteration (ValueSets).
+  std::set<uint64_t> complete;
 
   for (unsigned iter = 0; iter < resolve.maxIterations; ++iter) {
     if (resolve.cancel && resolve.cancel->load())
       return emitError(UnknownLoc::get(ctx), "resolution cancelled");
     st.iterations = iter + 1;
+    auto tLift = std::chrono::steady_clock::now();
     OwningOpRef<ModuleOp> scratch = ModuleOp::create(UnknownLoc::get(ctx));
     LiftOptions::Info info;
     opts.info = &info;
@@ -1036,10 +1374,14 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
     opts.info = nullptr;
     if (failed(fn))
       return failure();
+    auto tSimplify = std::chrono::steady_clock::now();
     PassManager pm(ctx);
-    addSimplify(pm, image, resolve.stack);
+    if (getenv("KRAFTWERK_RESOLVE_TIMING"))
+      pm.enableTiming();
+    addSimplify(pm, image, resolve.stack, resolve.mbaPass);
     if (failed(pm.run(*scratch)))
       return failure();
+    auto tAnalyze = std::chrono::steady_clock::now();
 
     bool changed = false;
     // Proven branches are lifted with their other side as a stub (see
@@ -1062,6 +1404,10 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
       if (isa<mach::JumpIndirectOp>(blk->getTerminator()))
         ++leftReachable;
     RangeAnalysis ra(*fn, image);
+    ValueSets vs(image);
+    ValueSets partialVs(image, 256, /*partial=*/true);
+    static const bool usePartial = !getenv("KRAFTWERK_NO_PARTIAL_VSA");
+    std::set<uint64_t> completeNow;
     for (Block *blk : live) {
       Operation *term = blk->getTerminator();
       auto at = addrOf(term->getLoc());
@@ -1099,11 +1445,25 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
       }
       if (!info.indirectJumps.count(*at))
         continue;
-      bool isTable = false;
-      std::vector<uint64_t> targets =
-          resolver.targetsOf(jmp.getTarget(), blk, ra, isTable, *at);
+      bool isTable = false, isComplete = false;
+      std::vector<uint64_t> targets = resolver.targetsOf(
+          jmp.getTarget(), blk, ra, isTable, *at, &vs, &isComplete);
+      // Nothing else: what the computable paths give (the jump keeps its
+      // fallback, so a partial set is never wrong).
+      if (targets.empty() && usePartial)
+        if (auto set = partialVs.of(jmp.getTarget()); set) {
+          for (const APInt &k : *set)
+            if (uint64_t t = k.getZExtValue();
+                image.isExecutable(t) && !llvm::is_contained(targets, t))
+              targets.push_back(t);
+          isTable = !targets.empty();
+        }
       if (targets.empty())
         continue;
+      if (isComplete) {
+        completeNow.insert(*at);
+        --leftReachable; // its default goes away in the final lift
+      }
       auto &known = opts.indirectTargets[*at];
       bool added = false;
       for (uint64_t t : targets)
@@ -1119,6 +1479,27 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
           ++st.constantTargets;
       }
     }
+    if (getenv("KRAFTWERK_VSA_DEBUG"))
+      llvm::errs() << "iteration " << iter << ": " << completeNow.size()
+                   << " exact target sets\n";
+    if (getenv("KRAFTWERK_RESOLVE_PROGRESS")) {
+      static auto t0 = std::chrono::steady_clock::now();
+      double sec = std::chrono::duration<double>(
+                       std::chrono::steady_clock::now() - t0)
+                       .count();
+      auto d = [](auto a, auto b) {
+        return std::chrono::duration<double>(b - a).count();
+      };
+      llvm::errs() << llvm::formatv(
+          "resolve iteration {0}: {1} blocks, {2} jumps left, {3} targets "
+          "known, {4:f1}s (lift {5:f1}s, simplify {6:f1}s, analyses "
+          "{7:f1}s)\n",
+          iter, info.blockAddrs.size(), leftReachable,
+          opts.indirectTargets.size(), sec, d(tLift, tSimplify),
+          d(tSimplify, tAnalyze),
+          d(tAnalyze, std::chrono::steady_clock::now()));
+    }
+    complete = std::move(completeNow);
     // Opaque predicates: conditions that do not fold but are constant for
     // all inputs. The prover sees a copy with mach ops expanded into arith;
     // the copy keeps the block structure (no region simplification), so its
@@ -1233,6 +1614,13 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
         }
       }
     }
+    if (changed && iter + 1 == resolve.maxIterations)
+      if (const char *dump = getenv("KRAFTWERK_RESOLVE_DUMP")) {
+        std::error_code ec;
+        llvm::raw_fd_ostream os(dump, ec);
+        if (!ec)
+          fn->print(os, OpPrintingFlags().enableDebugInfo(true, false));
+      }
     if (!changed) {
       // KRAFTWERK_RESOLVE_DEBUG=1: what is left reachable after the last
       // simplification (switch defaults over known targets included).
@@ -1344,8 +1732,11 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
     }
   }
 
-  // Final lift with everything learnt.
+  // Final lift with everything learnt. Exact target sets were proven on
+  // the last iteration's lift, which is the final one only at a fixpoint.
   opts.emitStateWrapper = options.emitStateWrapper;
+  if (converged)
+    opts.indirectComplete = complete;
   auto fn = liftForArch(module, image, entry, name, opts);
   if (succeeded(fn)) {
     // Counted on the simplified copy of the last iteration, which is the

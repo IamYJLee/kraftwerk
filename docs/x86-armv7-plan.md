@@ -1,6 +1,6 @@
 # 32-bit x86 (i386) and ARMv7 support: plan
 
-Status (2026-12-02): plan only, nothing started. Read `docs/HANDOVER.md`,
+Status (2026-12-02): P0 (for i386), X1 and X2 mostly done, see Progress. Read `docs/HANDOVER.md`,
 `docs/design.md` and `docs/aarch64-plan.md` first: the AArch64 work made
 the core arch-neutral (`ArchInfo`, `ConventionInfo`, `FrontEnd`, `SemCore`)
 and both new targets plug into it the same way. "x86" here means 32-bit
@@ -25,6 +25,58 @@ x86; x86-64 is done.
 5. ARMv7 needs LLVM rebuilt with the ARM target (the build has X86 and
    AArch64 only); same version (23.1.6), keep the current install until
    the new one builds.
+
+## Progress
+
+Decision taken without the user (they asked to continue without waiting):
+i386 first; registers as 64-bit containers holding zero-extended 32-bit
+values (the x86-64 layout as is: the x86-64 semantics already write 32-bit
+results that way, every pass keeps working) instead of the plan's i32
+registers; exact x87 (f80).
+- `Arch::X86_32` ("i386", pointerBytes 4, callPushBytes 4), ELF32 i386
+  (`Triple::x86`, REL relocations: RELATIVE in place, R_386_32 S+A,
+  JUMP_SLOT/GLOB_DAT imports, PLT `jmp [abs]` and PIC `jmp [ebx+d]`),
+  glibc `_start` (main from the pushed arguments), `Convention::Cdecl`
+  (ebx/esi/edi/ebp preserved, eax/edx and st0 results, stack arguments).
+- Front end: Zydis 32-bit mode; 4-byte return addresses; jump/call targets
+  widened. Addresses wrap at 32 bits in the lift; PromoteStack removes the
+  wrap of containers and stack arithmetic (`unwrapI386Addresses`: no address
+  computation crosses 4 GiB, assumed) and keeps stack addresses through
+  32-bit truncation and extension.
+- x87 (`lib/Target/X86/X87.cpp`): logical st0-st7 in xmm8-15 (unused on
+  i386), the control word in r8, C0-C3 in r9-r12 (state names st0.., fpcw,
+  c0..); push/pop rotate like the physical registers, so TOP needs no
+  state. Loads/stores of all widths, integer conversions with the control
+  word's rounding (the fnstcw/fldcw idiom folds), arithmetic with reversed
+  and popping forms, compares (fnstsw, fcomi), fxch, fcmov, constants.
+  Not modelled: TOP in fnstsw, tags, exception flags, precision control,
+  rounding control for arithmetic and fst.
+- C views: stack arguments become parameters (the wrapper stores them into
+  a stack of its own, LLVM forwards them), typed from prototypes (JNI);
+  float results from st0 (`long double`; a function that leaves st0 as it
+  found it returns no float); the control word is the ABI default
+  (0x37f); `long double` in the C printer.
+- Difftest: Unicorn 32-bit mode (stack/scratch below 4 GiB, cdecl stack
+  arguments, x87 compared through the physical registers and TOP).
+- test/Lift/i386.test. Surveys: the i386 Android libraries lift 98.9-100%
+  of their functions without gaps (the gaps were x87 before X2).
+- PIC: `call $+5; pop` is a push, `call __x86.get_pc_thunk.REG` (by its
+  bytes) is REG = return address; GOT slots of symbols the image defines
+  hold their address (GLOB_DAT/JUMP_SLOT), and .got/.data.rel.ro (RELRO)
+  fold as read-only (i386 only for now; x86-64 would change its output).
+- Stack realignment: `PromoteStackOptions::entryAlign/entryBias` (System V
+  i386 ELF: 16 and 12) keep `and esp, -16` at known offsets; the i386
+  address unwrapping rebuilds 32-bit esp computations (+/- c, & -2^k) in
+  64 bits.
+- stdcall/fastcall: the callee's `ret N` (read from its code along direct
+  branches) is recorded on the call (`kraftwerk.pops`) and balances the
+  caller's esp. PE32 loads; Win32 decorations (_f@8, @f@12) resolve
+  undecorated and print as C names. The difftest's call bridge and native
+  fault guard work in 32-bit mode.
+- Next: fastcall/thiscall parameters (ecx/edx show as registers), the
+  `; C signature:` line for stack parameters, prototypes for Win32 imports
+  (stdcall pops of imports), JNIEnv function table prototypes (calls
+  through env), RELRO for x86-64 (behind the baseline check), then ARMv7.
 
 ## Material
 

@@ -58,15 +58,20 @@ public:
     auto img = image();
     return img && img->arch() == BinaryImage::Arch::AArch64;
   }
-  /// The binary's calling convention: AAPCS64 for AArch64, Win64 for PE,
-  /// SysV otherwise; and its name ("aapcs64", "win64", "sysv").
+  bool isX86_32() const {
+    auto img = image();
+    return img && img->arch() == BinaryImage::Arch::X86_32;
+  }
+  /// The binary's calling convention: AAPCS64 for AArch64, cdecl for i386,
+  /// Win64 for PE, SysV otherwise; and its name.
   x86::Convention defaultConvention() const {
     return isAArch64() ? x86::Convention::AAPCS64
-           : pe        ? x86::Convention::Win64
-                       : x86::Convention::SysV;
+           : isX86_32() ? x86::Convention::Cdecl
+           : pe         ? x86::Convention::Win64
+                        : x86::Convention::SysV;
   }
   const char *defaultAbi() const {
-    return isAArch64() ? "aapcs64" : pe ? "win64" : "sysv";
+    return isAArch64() ? "aapcs64" : isX86_32() ? "cdecl" : pe ? "win64" : "sysv";
   }
   /// The current image; copies of the pointer stay valid when the loader
   /// emulation replaces it.

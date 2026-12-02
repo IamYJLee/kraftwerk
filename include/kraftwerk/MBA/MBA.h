@@ -9,6 +9,7 @@
 #define KRAFTWERK_MBA_MBA_H
 
 #include "mlir/Pass/Pass.h"
+#include <functional>
 
 #include <memory>
 #include <optional>
@@ -39,6 +40,14 @@ createSimplifyMBAPass(const SimplifyOptions &options = {},
                       SimplifyStats *stats = nullptr);
 
 void registerMBAPasses();
+
+/// Whether `v` equals entry sp + c for every sp = 16 * s + spBias and all
+/// values of its other leaves (leafKind: 0 any value, 1 sp + off, 2 give
+/// up): evaluated on samples, then proven by Z3. Returns c.
+std::optional<int64_t>
+proveStackOffset(mlir::Value v,
+                 const std::function<int(mlir::Value, int64_t &)> &leafKind,
+                 int64_t spBias);
 
 /// Whether the i1 value `cond`, computed by arith ops (expand mach ops
 /// first), is the same for all inputs: evaluated on samples, then proven

@@ -46,6 +46,10 @@ struct LiftOptions {
   /// The jump becomes a cf.switch over them whose default edge stays a
   /// mach.jump_indirect, so an incomplete set is never wrong.
   std::map<uint64_t, std::vector<uint64_t>> indirectTargets;
+  /// Jumps whose target set is proven complete (every value the target can
+  /// have, see ValueSets in Resolve.cpp): their switch has no
+  /// mach.jump_indirect default.
+  std::set<uint64_t> indirectComplete;
   /// Conditional branches whose condition was proven constant (instruction
   /// address -> taken target). The other side is not decoded; it becomes a
   /// stub block continuing at its address through mach.jump_indirect, so

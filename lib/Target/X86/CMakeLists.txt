@@ -11,6 +11,7 @@ add_mlir_library(KraftwerkX86
   PruneState.cpp
   Resolve.cpp
   SemBuilder.cpp
+  X87.cpp
   X86Semantics.cpp
 
   DEPENDS

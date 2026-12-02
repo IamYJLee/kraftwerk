@@ -104,15 +104,21 @@ bool unsupportedEvex(const Insn &in) {
 
 class X86FrontEnd : public common::FrontEnd {
 public:
-  X86FrontEnd() {
-    ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64,
-                     ZYDIS_STACK_WIDTH_64);
+  explicit X86FrontEnd(bool mode32 = false) : mode32(mode32) {
+    ZydisDecoderInit(&decoder,
+                     mode32 ? ZYDIS_MACHINE_MODE_LEGACY_32
+                            : ZYDIS_MACHINE_MODE_LONG_64,
+                     mode32 ? ZYDIS_STACK_WIDTH_32 : ZYDIS_STACK_WIDTH_64);
     ZydisFormatterInit(&formatter, ZYDIS_FORMATTER_STYLE_INTEL);
   }
-  X86FrontEnd(const BinaryImage &image) : X86FrontEnd() { img = &image; }
+  X86FrontEnd(const BinaryImage &image)
+      : X86FrontEnd(image.arch() == BinaryImage::Arch::X86_32) {
+    img = &image;
+  }
 
   const common::ArchInfo &arch() const override {
-    return common::archInfo(common::Arch::X86_64);
+    return common::archInfo(mode32 ? common::Arch::X86_32
+                                   : common::Arch::X86_64);
   }
   Decoded decode(uint64_t addr, common::InsnInfo &info, bool keep) override;
   Status lift(common::LiftContext &ctx, const common::InsnInfo &info,
@@ -124,7 +130,51 @@ private:
   Status emitRepString(common::LiftContext &ctx, const Insn &in,
                        MachineState &state, SemBuilder &sb, std::string &err);
 
+  /// The N of the callee's `ret N` (0 for a plain ret or if not found):
+  /// its code is walked along direct branches.
+  unsigned calleePops(uint64_t entry) {
+    if (auto it = popsCache.find(entry); it != popsCache.end())
+      return it->second;
+    unsigned pops = 0;
+    std::vector<uint64_t> work{entry};
+    std::set<uint64_t> seen;
+    while (!work.empty() && seen.size() < 4000) {
+      uint64_t a = work.back();
+      work.pop_back();
+      if (!seen.insert(a).second || !img->isExecutable(a))
+        continue;
+      ArrayRef<uint8_t> bytes = img->bytesAt(a);
+      ZydisDecodedInstruction d;
+      ZydisDecodedOperand o[ZYDIS_MAX_OPERAND_COUNT];
+      if (ZYAN_FAILED(ZydisDecoderDecodeFull(&decoder, bytes.data(),
+                                             bytes.size(), &d, o)))
+        continue;
+      uint64_t next = a + d.length;
+      if (d.mnemonic == ZYDIS_MNEMONIC_RET) {
+        if (d.operand_count_visible > 0 &&
+            o[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+          pops = unsigned(o[0].imm.value.u);
+          break;
+        }
+        continue;
+      }
+      if (d.meta.category == ZYDIS_CATEGORY_UNCOND_BR ||
+          d.meta.category == ZYDIS_CATEGORY_COND_BR) {
+        if (o[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && o[0].imm.is_relative)
+          work.push_back(uint32_t(next + o[0].imm.value.u));
+        if (d.meta.category == ZYDIS_CATEGORY_COND_BR)
+          work.push_back(next);
+        continue;
+      }
+      work.push_back(next);
+    }
+    popsCache[entry] = pops;
+    return pops;
+  }
+  std::map<uint64_t, unsigned> popsCache;
+
   const BinaryImage *img = nullptr;
+  bool mode32 = false;
   ZydisDecoder decoder;
   ZydisFormatter formatter;
   std::map<uint64_t, Insn> insns;
@@ -210,12 +260,59 @@ common::FrontEnd::Status X86FrontEnd::lift(common::LiftContext &ctx,
   }
   MachineState state = MachineState::fromRange(flat);
   SemBuilder sb(b, state);
+  sb.mode32 = mode32;
   if (in.isRepString())
     return emitRepString(ctx, in, state, sb, err);
   sb.begin(addr, in.insn, in.ops, loc);
   bool sysInt = in.insn.mnemonic == ZYDIS_MNEMONIC_INT && !in.isFastFail();
-  if (sysInt || unsupportedEvex(in) || !liftInstruction(sb, in.insn.mnemonic))
+  // i386 PIC: `call __x86.get_pc_thunk.REG` (mov REG, [esp]; ret) is
+  // REG = the return address; the pushed slot below esp is dead after it.
+  if (mode32 && in.insn.mnemonic == ZYDIS_MNEMONIC_CALL &&
+      in.ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+      in.ops[0].imm.is_relative) {
+    uint64_t t = uint32_t(in.next() + in.ops[0].imm.value.u);
+    // `call $+5; pop REG`: a push of the return address, not a call.
+    if (t == in.next()) {
+      sb.push(sb.nextPc());
+      if (failed(sb.finish())) {
+        err = sb.error();
+        return Status::Failed;
+      }
+      term = sb.terminator();
+      auto out = state.flatten();
+      flat.assign(out.begin(), out.end());
+      return Status::Ok;
+    }
+    ArrayRef<uint8_t> tb = img->bytesAt(t);
+    if (tb.size() >= 4 && tb[0] == 0x8B && (tb[1] & 0xC7) == 0x04 &&
+        tb[2] == 0x24 && tb[3] == 0xC3) {
+      static const Reg kRegs[8] = {Reg::RAX, Reg::RCX, Reg::RDX, Reg::RBX,
+                                   Reg::RSP, Reg::RBP, Reg::RSI, Reg::RDI};
+      Reg r = kRegs[(tb[1] >> 3) & 7];
+      if (r != Reg::RSP) {
+        sb.setGpr(r, sb.cst(int64_t(uint32_t(in.next())), 64));
+        if (failed(sb.finish())) {
+          err = sb.error();
+          return Status::Failed;
+        }
+        term = sb.terminator();
+        auto out = state.flatten();
+        flat.assign(out.begin(), out.end());
+        return Status::Ok;
+      }
+    }
+  }
+  if (mode32 && SemBuilder::isX87(in.insn.mnemonic)) {
+    if (!sb.x87())
+      return Status::NoSemantics;
+  } else if (sysInt || unsupportedEvex(in) ||
+             !liftInstruction(sb, in.insn.mnemonic)) {
     return Status::NoSemantics;
+  }
+  // i386 callees that pop their arguments (stdcall, fastcall: `ret N`).
+  if (mode32)
+    if (auto t = sb.callTarget())
+      sb.callPops = calleePops(*t);
   if (failed(sb.finish())) {
     err = sb.error();
     return Status::Failed;

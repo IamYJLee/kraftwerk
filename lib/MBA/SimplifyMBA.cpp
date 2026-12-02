@@ -10,6 +10,7 @@
 //===----------------------------------------------------------------------===//
 
 #include <mutex>
+#include <unordered_map>
 #include "kraftwerk/MBA/MBA.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -244,6 +245,30 @@ Value rebuild(OpBuilder &b, Location loc, IntegerType t, const simba::Expr &e,
   return {};
 }
 
+/// Process-wide cache of simplification results (see runOnOperation).
+std::mutex &cacheMutex() {
+  static std::mutex m;
+  return m;
+}
+std::unordered_map<std::string, simba::Result> &resultCache() {
+  static std::unordered_map<std::string, simba::Result> c;
+  return c;
+}
+bool cachedResult(const std::string &key, simba::Result &r) {
+  std::lock_guard<std::mutex> g(cacheMutex());
+  auto it = resultCache().find(key);
+  if (it == resultCache().end())
+    return false;
+  r = it->second;
+  return true;
+}
+void storeResult(const std::string &key, const simba::Result &r) {
+  std::lock_guard<std::mutex> g(cacheMutex());
+  if (resultCache().size() > 200000)
+    resultCache().clear();
+  resultCache()[key] = r;
+}
+
 struct SimplifyMBAPass
     : PassWrapper<SimplifyMBAPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SimplifyMBAPass)
@@ -296,29 +321,39 @@ struct SimplifyMBAPass
       if (before < opts.minNodes)
         continue;
       ++st.candidates;
-      // Linear MBAs come back exact by construction; anything else is
-      // proven with Z3 before it is used.
-      simba::Result r = simba::simplify(e);
-      if (r.status == simba::Status::Simplified &&
-          r.guarantee == simba::Guarantee::Sampled && opts.requireProof) {
-        simba::Options prove;
-        prove.prove = true;
-        r = simba::simplify(e, prove);
-      }
-      // SiMBA's general route works up to 16 bits. For wider slices,
-      // simplify at 16 bits and keep the candidate only if it is proven
-      // equal at the full width.
-      if (r.status != simba::Status::Simplified && t.getWidth() > 16) {
-        simba::ExprBuilder narrow(16);
-        simba::Result r16 = simba::simplify(narrow.import(e));
-        if (r16.status == simba::Status::Simplified) {
-          simba::Expr wide = conv.b.import(r16.expr);
-          if (simba::proveEquivalent(e, wide)) {
-            r.status = simba::Status::Simplified;
-            r.guarantee = simba::Guarantee::Proven;
-            r.expr = wide;
+      // The same expressions come back on every lift of the same code (the
+      // resolver lifts a function once per iteration): results are cached
+      // by the canonical text (variables numbered in visiting order, so the
+      // result's variables mean the same leaves).
+      std::string key = std::to_string(t.getWidth()) +
+                        (opts.requireProof ? "p:" : "s:") + e.str();
+      simba::Result r;
+      if (!cachedResult(key, r)) {
+        // Linear MBAs come back exact by construction; anything else is
+        // proven with Z3 before it is used.
+        r = simba::simplify(e);
+        if (r.status == simba::Status::Simplified &&
+            r.guarantee == simba::Guarantee::Sampled && opts.requireProof) {
+          simba::Options prove;
+          prove.prove = true;
+          r = simba::simplify(e, prove);
+        }
+        // SiMBA's general route works up to 16 bits. For wider slices,
+        // simplify at 16 bits and keep the candidate only if it is proven
+        // equal at the full width.
+        if (r.status != simba::Status::Simplified && t.getWidth() > 16) {
+          simba::ExprBuilder narrow(16);
+          simba::Result r16 = simba::simplify(narrow.import(e));
+          if (r16.status == simba::Status::Simplified) {
+            simba::Expr wide = conv.b.import(r16.expr);
+            if (simba::proveEquivalent(e, wide)) {
+              r.status = simba::Status::Simplified;
+              r.guarantee = simba::Guarantee::Proven;
+              r.expr = wide;
+            }
           }
         }
+        storeResult(key, r);
       }
       bool exact = r.guarantee == simba::Guarantee::Construction ||
                    r.guarantee == simba::Guarantee::Proven;

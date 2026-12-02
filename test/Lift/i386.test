@@ -1,0 +1,74 @@
+# i386 (32-bit x86, the x86-64 state layout with 32-bit values) and x87
+# (lib/Target/X86/X87.cpp): exact against Unicorn's 32-bit mode, with and
+# without cdecl stack promotion; C views with stack arguments as parameters
+# and float results from st0.
+# RUN: clang --target=i386-linux-gnu -O2 -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/i386/basic.c -o %t.basic
+# RUN: clang --target=i386-linux-gnu -O2 -mno-sse -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/i386/x87.c -o %t.x87
+
+# RUN: kraftwerk-difftest %t.basic --trials=100 --func=add3:any,any,any --func=sum:ptr,small --func=callee:any --func=sw:small --func=mul64:any,any,any,any | FileCheck %s --check-prefix=BASIC
+# RUN: kraftwerk-difftest %t.basic --abi=cdecl --resolve --trials=100 --func=add3:any,any,any --func=sum:ptr,small --func=callee:any --func=sw:small --func=mul64:any,any,any,any | FileCheck %s --check-prefix=BASIC
+# BASIC: PASS add3
+# BASIC: PASS sum
+# BASIC: PASS callee
+# BASIC: PASS sw
+# BASIC: PASS mul64
+
+# All eight x87 registers, the control word and C0/C2/C3 are compared
+# (logical st(i) = physical register (TOP + i) mod 8).
+# RUN: kraftwerk-difftest %t.x87 --trials=200 --func=dadd:any,any,any,any --func=fmix:any,small --func=toint:any,any --func=tol:any,any --func=less:any,any,any,any --func=ld:any,any,any,any,any,any --func=dsel:any,any,any,any --func=dabs:any,any --func=conv:any,small | FileCheck %s --check-prefix=X87
+# RUN: kraftwerk-difftest %t.x87 --abi=cdecl --trials=200 --func=dadd:any,any,any,any --func=fmix:any,small --func=toint:any,any --func=tol:any,any --func=less:any,any,any,any --func=ld:any,any,any,any,any,any --func=dsel:any,any,any,any --func=dabs:any,any --func=conv:any,small | FileCheck %s --check-prefix=X87
+# X87: PASS dadd
+# X87: PASS fmix
+# X87: PASS toint
+# X87: PASS tol
+# X87: PASS less
+# X87: PASS ld
+# X87: PASS dsel
+# X87: PASS dabs
+# X87: PASS conv
+
+# RUN: kraftwerk-server %t.basic --tool=lift --tool-args='{"addr":"add3","view":"c"}' | FileCheck %s --check-prefix=ADD3
+# ADD3: uint32_t add3(uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+# ADD3-NEXT: return arg3 * arg2 + arg1;
+
+# Float results come from st0 even when eax is a scratch register.
+# RUN: kraftwerk-server %t.x87 --tool=lift --tool-args='{"addr":"fmix","view":"c"}' | FileCheck %s --check-prefix=FMIX
+# FMIX: long double fmix(uint32_t arg1, uint32_t arg2) {
+# FMIX-NEXT: return (long double)f32_bits(arg1) * (long double)(int32_t)arg2 + -1.5E+0L;
+
+# The fnstcw/fldcw truncation idiom folds with the default control word.
+# RUN: kraftwerk-server %t.x87 --tool=lift --tool-args='{"addr":"toint","view":"c"}' | FileCheck %s --check-prefix=TOINT
+# TOINT: uint32_t toint(uint32_t arg1, uint32_t arg2) {
+# TOINT: __builtin_trunc(
+
+# Win32 (PE32): decorated names (_f@8 stdcall, @f@12 fastcall) resolve
+# undecorated and print as C names; a stdcall callee pops its arguments
+# (`ret N`, read from its code), which the caller's stack promotion
+# accounts for (checked with the callee run in Unicorn).
+# RUN: clang --target=i686-pc-windows-msvc -O2 -c %S/../Inputs/i386/win32.c -o %t.obj
+# RUN: lld-link /dll /noentry /nodefaultlib /out:%t.dll %t.obj
+# RUN: kraftwerk-difftest %t.dll --abi=cdecl --bridge-calls --trials=100 --func=add3:any,any,any --func=_sadd@8:any,any --func=@fadd@12:any --func=usepick:any,any 2>&1 | FileCheck %s --check-prefix=WIN
+# WIN: PASS add3
+# WIN: PASS _sadd@8
+# WIN: PASS @fadd@12
+# WIN: PASS usepick
+# RUN: kraftwerk-server %t.dll --tool=lift --tool-args='{"addr":"sadd","view":"c"}' | FileCheck %s --check-prefix=SADD
+# SADD: uint32_t sadd(uint32_t arg1, uint32_t arg2) {
+# SADD-NEXT: return arg1 - arg2;
+# RUN: kraftwerk-server %t.dll --tool=lift --tool-args='{"addr":"usepick","view":"c"}' | FileCheck %s --check-prefix=PICK
+# PICK: uint32_t usepick(uint32_t arg1, uint32_t arg2) {
+# PICK: return ret_2 * 3 + ret;
+
+# PIC (call $+5 / get_pc_thunk: the return address as a constant; GOT slots
+# of defined symbols hold their address and fold, RELRO) and stack
+# realignment (System V i386: entry esp = 12 mod 16, so `and esp, -16`
+# keeps known offsets). Linked above vm.mmap_min_addr for the native runs.
+# RUN: clang --target=i386-linux-gnu -O2 -fPIC -shared -nostdlib -fuse-ld=lld -mstackrealign -Wl,--image-base=0x10000000 %S/../Inputs/i386/pic.c -o %t.pic
+# RUN: kraftwerk-difftest %t.pic --abi=cdecl --resolve --trials=100 --func=lookup:any --func=local_sum:small --func=bump:any 2>&1 | FileCheck %s --check-prefix=PIC
+# PIC: PASS lookup
+# PIC: PASS local_sum
+# PIC: PASS bump
+# RUN: kraftwerk-server %t.pic --tool=lift --tool-args='{"addr":"local_sum","view":"c"}' | FileCheck %s --check-prefix=LSUM
+# LSUM: return arg1 * 120;
+# RUN: kraftwerk-server %t.pic --tool=lift --tool-args='{"addr":"bump","view":"c"}' | FileCheck %s --check-prefix=BUMP
+# BUMP: *(uint32_t *)0x{{[0-9a-f]+}} = *(uint32_t *)0x{{[0-9a-f]+}} + arg1;

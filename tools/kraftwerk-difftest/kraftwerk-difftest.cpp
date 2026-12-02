@@ -136,6 +136,17 @@ static cl::opt<std::string> promoteStack(
 
 namespace {
 
+sigjmp_buf x86LiftedFault;
+volatile sig_atomic_t x86LiftedFaultArmed = 0;
+void onX86LiftedFault(int sig) {
+  if (x86LiftedFaultArmed) {
+    x86LiftedFaultArmed = 0;
+    siglongjmp(x86LiftedFault, sig);
+  }
+  signal(sig, SIG_DFL);
+  raise(sig);
+}
+
 constexpr uint64_t kPage = 0x1000;
 constexpr uint64_t kStackSize = 1 << 20;
 constexpr uint64_t kScratchSize = 1 << 16;
@@ -146,6 +157,9 @@ const int kUcGpr[kNumGPRs] = {
     UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
     UC_X86_REG_R8,  UC_X86_REG_R9,  UC_X86_REG_R10, UC_X86_REG_R11,
     UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15};
+const int kUcGpr32[8] = {UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX,
+                         UC_X86_REG_EBX, UC_X86_REG_ESP, UC_X86_REG_EBP,
+                         UC_X86_REG_ESI, UC_X86_REG_EDI};
 const unsigned kEflagsBit[kNumFlags] = {0, 2, 4, 6, 7, 11};
 const Reg kArgRegs[] = {Reg::RDI, Reg::RSI, Reg::RDX,
                         Reg::RCX, Reg::R8,  Reg::R9};
@@ -195,6 +209,7 @@ bool bothNaN(const uint8_t *a, const uint8_t *b, unsigned lw) {
 struct Region {
   uint64_t addr, size;
   std::vector<uint8_t> initial;
+  bool emulatorOnly = false; // below mmap_min_addr: Unicorn's own memory
 };
 
 // Reaching an unresolved jump means the lift is incomplete on this path,
@@ -398,7 +413,9 @@ public:
   Harness(const BinaryImage &img) : image(img), rng(seed) {}
 
   bool setup() {
-    if (uc_open(UC_ARCH_X86, UC_MODE_64, &uc) != UC_ERR_OK)
+    mode32 = image.arch() == BinaryImage::Arch::X86_32;
+    if (uc_open(UC_ARCH_X86, mode32 ? UC_MODE_32 : UC_MODE_64, &uc) !=
+        UC_ERR_OK)
       return fail("unicorn init failed");
     // A CPU with BMI1/LZCNT/POPCNT, so tzcnt/lzcnt are not bsf/bsr.
     if (uc_ctl_set_cpu_model(uc, UC_CPU_X86_HASWELL) != UC_ERR_OK)
@@ -409,6 +426,16 @@ public:
       // Segments may share pages: extend existing regions.
       if (!regions.empty() && lo < regions.back().addr + regions.back().size)
         lo = regions.back().addr + regions.back().size;
+      // PIEs and shared objects are linked at 0: pages below the lowest
+      // address this process may map (vm.mmap_min_addr) exist in Unicorn
+      // only; a native access there faults (reported as a lifted fault).
+      if (lo < hi && lo < minHostAddr()) {
+        uint64_t top = std::min(hi, minHostAddr());
+        if (uc_mem_map(uc, lo, top - lo, UC_PROT_ALL) != UC_ERR_OK)
+          return fail("cannot map 0x" + utohexstr(lo) + " in unicorn");
+        regions.push_back({lo, top - lo, std::vector<uint8_t>(top - lo), true});
+        lo = top;
+      }
       if (lo < hi) {
         if (!mapBoth(lo, hi - lo))
           return false;
@@ -492,6 +519,10 @@ public:
   /// address on top of the stack, and writes the state back.
   void bridge(uint64_t target, uint8_t *buf) {
     auto slot = [&](unsigned i) { return buf + 16 * i; };
+    if (mode32) {
+      bridge32(target, slot);
+      return;
+    }
     for (unsigned i = 0; i < kNumGPRs; ++i)
       uc_reg_write(uc, kUcGpr[i], slot(i));
     uint64_t eflags = 0x202;
@@ -529,6 +560,77 @@ public:
     // (their slots are left as they are).
   }
 
+  /// The i386 call bridge: eax..edi, xmm0-7, the x87 stack (logical st(i)
+  /// in xmm8-15 slots, physical registers through TOP), the control word
+  /// (r8) and C0-C3 (r9-r12).
+  template <typename Slot> void bridge32(uint64_t target, Slot slot) {
+    for (unsigned i = 0; i < 8; ++i) {
+      uint64_t v = 0;
+      std::memcpy(&v, slot(i), 8);
+      v &= 0xffffffff;
+      uc_reg_write(uc, kUcGpr32[i], &v);
+    }
+    uint64_t eflags = 0x202;
+    for (unsigned i = 0; i < kNumFlags; ++i)
+      eflags |= uint64_t(*slot(kFlagIdx0 + i) & 1) << kEflagsBit[i];
+    uc_reg_write(uc, UC_X86_REG_EFLAGS, &eflags);
+    for (unsigned i = 0; i < 8; ++i)
+      uc_reg_write(uc, UC_X86_REG_XMM0 + i, slot(kXmmIdx0 + i));
+    uint64_t cw = 0;
+    std::memcpy(&cw, slot(8), 8);
+    uint64_t sw = 0, tag = 0xffff;
+    cw &= 0xffff;
+    uc_reg_write(uc, UC_X86_REG_FPCW, &cw);
+    uc_reg_write(uc, UC_X86_REG_FPSW, &sw);
+    uc_reg_write(uc, UC_X86_REG_FPTAG, &tag);
+    for (unsigned i = 0; i < 8; ++i) {
+      uint8_t r[16] = {};
+      std::memcpy(r, slot(kXmmIdx0 + 8 + i), 10);
+      uc_reg_write(uc, UC_X86_REG_FP0 + i, r);
+    }
+    uint64_t esp = 0;
+    std::memcpy(&esp, slot(unsigned(Reg::RSP)), 8);
+    uint32_t retAddr = *reinterpret_cast<uint32_t *>(esp);
+    envStop.clear();
+    uc_err e = uc_emu_start(uc, target, retAddr, 0, 50'000'000);
+    uint64_t pc = 0;
+    uc_reg_read(uc, UC_X86_REG_EIP, &pc);
+    if (bridgeError.empty() &&
+        (e != UC_ERR_OK || !envStop.empty() || pc != retAddr))
+      bridgeError = formatv("call to {0:x}: {1}", target,
+                            !envStop.empty() ? envStop
+                            : e != UC_ERR_OK ? std::string(uc_strerror(e))
+                                             : "did not return")
+                        .str();
+    for (unsigned i = 0; i < 8; ++i) {
+      uint64_t v = 0;
+      uc_reg_read(uc, kUcGpr32[i], &v);
+      v &= 0xffffffff;
+      std::memcpy(slot(i), &v, 8);
+    }
+    uc_reg_read(uc, UC_X86_REG_EFLAGS, &eflags);
+    for (unsigned i = 0; i < kNumFlags; ++i)
+      *slot(kFlagIdx0 + i) = (eflags >> kEflagsBit[i]) & 1;
+    for (unsigned i = 0; i < 8; ++i)
+      uc_reg_read(uc, UC_X86_REG_XMM0 + i, slot(kXmmIdx0 + i));
+    uc_reg_read(uc, UC_X86_REG_FPCW, &cw);
+    uc_reg_read(uc, UC_X86_REG_FPSW, &sw);
+    unsigned top = (sw >> 11) & 7;
+    for (unsigned i = 0; i < 8; ++i) {
+      uint8_t r[16] = {};
+      uc_reg_read(uc, UC_X86_REG_FP0 + ((top + i) & 7), r);
+      std::memset(slot(kXmmIdx0 + 8 + i), 0, 16);
+      std::memcpy(slot(kXmmIdx0 + 8 + i), r, 10);
+    }
+    uint64_t v = cw & 0xffff;
+    std::memcpy(slot(8), &v, 8);
+    unsigned bits[4] = {8, 9, 10, 14};
+    for (unsigned k = 0; k < 4; ++k) {
+      v = (sw >> bits[k]) & 1;
+      std::memcpy(slot(9 + k), &v, 8);
+    }
+  }
+
   /// Runs one trial; returns false and prints the first difference.
   /// Adjusts a trial's input: the state, given a pointer into the scratch
   /// buffer and the buffer's initial contents (at address `scratchBase()`).
@@ -561,7 +663,19 @@ public:
     for (auto &x : in.ymmh)
       for (auto &byte : x)
         byte = rng();
-    for (size_t i = 0; i < argKinds.size() && i < 6; ++i) {
+    if (mode32) {
+      // 32-bit registers zero-extended in the containers; r8-r15 and
+      // xmm8-15 do not exist.
+      for (unsigned i = 0; i < kNumGPRs; ++i)
+        in.gpr[i] = i < 8 ? in.gpr[i] & 0xffffffff : 0;
+      // xmm8-15 hold the x87 stack, r8 the control word, r9-r12 C0-C3
+      // (lib/Target/X86/X87.cpp): an empty stack of zeros, the default
+      // control word.
+      for (unsigned i = 8; i < kNumXMMs; ++i)
+        std::memset(in.xmm[i], 0, 16);
+      in.gpr[8] = 0x37f;
+    }
+    for (size_t i = 0; !mode32 && i < argKinds.size() && i < 6; ++i) {
       static const Reg kWinArgRegs[] = {Reg::RCX, Reg::RDX, Reg::R8, Reg::R9};
       if (abi == "win64" && i >= 4)
         break;
@@ -580,8 +694,20 @@ public:
       in.seg[1] = WinEnvironment::kTeb; // gs: the TEB
     }
     uint64_t sp = (stack + kStackSize / 2) & ~uint64_t(15);
-    sp -= 8; // as after the call instruction
+    sp -= mode32 ? 4 : 8; // as after the call instruction
     in.gpr[unsigned(Reg::RSP)] = sp;
+    // cdecl: arguments in the slots above the return address (written
+    // into the scratch image of the stack below, before both runs).
+    std::vector<std::pair<uint64_t, uint32_t>> stackArgs;
+    if (mode32)
+      for (size_t i = 0; i < argKinds.size() && i < 16; ++i) {
+        uint32_t v = uint32_t(rng());
+        if (argKinds[i] == "small")
+          v = rng() % 64;
+        else if (argKinds[i] == "ptr")
+          v = uint32_t(scratch + kScratchSize / 2 + 8 * (rng() % 64));
+        stackArgs.push_back({sp + 4 + 4 * i, v});
+      }
     if (snapshot) {
       in = *snapshot;
       sp = in.gpr[unsigned(Reg::RSP)];
@@ -595,6 +721,12 @@ public:
     // Hardware run.
     resetMemory(scratchInit);
     uint64_t ret = kReturnAddr;
+    // The return address (and i386 stack arguments) at the entry rsp.
+    auto placeFrame = [&] {
+      std::memcpy(reinterpret_cast<void *>(sp), &ret, mode32 ? 4 : 8);
+      for (auto [at, v] : stackArgs)
+        std::memcpy(reinterpret_cast<void *>(at), &v, 4);
+    };
     State hw{};
     std::vector<uint8_t> hwStack(kStackSize), hwScratch(kScratchSize);
     if (useHost) {
@@ -608,7 +740,7 @@ public:
         std::memcpy(hs.ymm[i], in.xmm[i], 16);
         std::memcpy(hs.ymm[i] + 16, in.ymmh[i], 16);
       }
-      std::memcpy(reinterpret_cast<void *>(sp), &ret, 8);
+      placeFrame();
       if (runOnHost(hs, entry))
         return Skipped;
       std::copy(std::begin(hs.gpr), std::end(hs.gpr), hw.gpr);
@@ -623,10 +755,9 @@ public:
       std::memcpy(hwScratch.data(), reinterpret_cast<void *>(scratch),
                   kScratchSize);
     } else {
-      std::memcpy(reinterpret_cast<void *>(sp), &ret, 8);
-      uc_mem_write(uc, sp, &ret, 8);
-      for (unsigned i = 0; i < kNumGPRs; ++i)
-        uc_reg_write(uc, kUcGpr[i], &in.gpr[i]);
+      placeFrame();
+      for (unsigned i = 0; i < (mode32 ? 8u : kNumGPRs); ++i)
+        uc_reg_write(uc, mode32 ? kUcGpr32[i] : kUcGpr[i], &in.gpr[i]);
       uint64_t eflags = 0x202;
       for (unsigned i = 0; i < kNumFlags; ++i)
         eflags |= uint64_t(in.flags[i]) << kEflagsBit[i];
@@ -634,10 +765,21 @@ public:
       // The lifter assumes the process default MXCSR.
       uint32_t mxcsr = 0x1F80;
       uc_reg_write(uc, UC_X86_REG_MXCSR, &mxcsr);
-      for (unsigned i = 0; i < kNumXMMs; ++i)
+      for (unsigned i = 0; i < (mode32 ? 8u : kNumXMMs); ++i)
         uc_reg_write(uc, UC_X86_REG_XMM0 + i, in.xmm[i]);
-      for (unsigned i = 0; i < kNumSegs; ++i)
+      for (unsigned i = 0; !mode32 && i < kNumSegs; ++i)
         uc_reg_write(uc, kUcSeg[i], &in.seg[i]);
+      if (mode32) {
+        uint64_t cw = in.gpr[8], sw = 0, tag = 0xffff;
+        uc_reg_write(uc, UC_X86_REG_FPCW, &cw);
+        uc_reg_write(uc, UC_X86_REG_FPSW, &sw);
+        uc_reg_write(uc, UC_X86_REG_FPTAG, &tag);
+        for (unsigned i = 0; i < 8; ++i) {
+          uint8_t r[16] = {};
+          std::memcpy(r, in.xmm[8 + i], 10);
+          uc_reg_write(uc, UC_X86_REG_FP0 + i, r);
+        }
+      }
       envStop.clear();
       // KRAFTWERK_DIFFTEST_TRACE=FILE: every instruction address of the
       // reference run, one per line (to compare a lift's decisions with
@@ -679,23 +821,48 @@ public:
       }
       if (e != UC_ERR_OK)
         return mismatch("unicorn: " + std::string(uc_strerror(e)));
-      uint64_t pcAfter;
-      uc_reg_read(uc, UC_X86_REG_RIP, &pcAfter);
+      uint64_t pcAfter = 0;
+      uc_reg_read(uc, mode32 ? UC_X86_REG_EIP : UC_X86_REG_RIP, &pcAfter);
       // A fault on the instruction itself (#DE from div) leaves rip there.
       if (pcAfter == entry)
         return Skipped;
       if (pcAfter != kReturnAddr)
         return mismatch("unicorn stopped at 0x" + utohexstr(pcAfter) +
                         " (instruction budget?)");
-      for (unsigned i = 0; i < kNumGPRs; ++i)
-        uc_reg_read(uc, kUcGpr[i], &hw.gpr[i]);
+      for (unsigned i = 0; i < kNumGPRs; ++i) {
+        hw.gpr[i] = in.gpr[i];
+        if (!mode32 || i < 8) {
+          hw.gpr[i] = 0;
+          uc_reg_read(uc, mode32 ? kUcGpr32[i] : kUcGpr[i], &hw.gpr[i]);
+        }
+      }
       uc_reg_read(uc, UC_X86_REG_EFLAGS, &eflags);
       for (unsigned i = 0; i < kNumFlags; ++i)
         hw.flags[i] = (eflags >> kEflagsBit[i]) & 1;
-      for (unsigned i = 0; i < kNumXMMs; ++i)
+      std::memcpy(hw.xmm, in.xmm, sizeof(hw.xmm));
+      for (unsigned i = 0; i < (mode32 ? 8u : kNumXMMs); ++i)
         uc_reg_read(uc, UC_X86_REG_XMM0 + i, hw.xmm[i]);
-      for (unsigned i = 0; i < kNumSegs; ++i)
+      std::copy(std::begin(in.seg), std::end(in.seg), hw.seg);
+      for (unsigned i = 0; !mode32 && i < kNumSegs; ++i)
         uc_reg_read(uc, kUcSeg[i], &hw.seg[i]);
+      if (mode32) {
+        // Logical st(i) is physical register (TOP + i) & 7.
+        uint64_t cw = 0, sw = 0;
+        uc_reg_read(uc, UC_X86_REG_FPCW, &cw);
+        uc_reg_read(uc, UC_X86_REG_FPSW, &sw);
+        unsigned top = (sw >> 11) & 7;
+        for (unsigned i = 0; i < 8; ++i) {
+          uint8_t r[16] = {};
+          uc_reg_read(uc, UC_X86_REG_FP0 + ((top + i) & 7), r);
+          std::memset(hw.xmm[8 + i], 0, 16);
+          std::memcpy(hw.xmm[8 + i], r, 10);
+        }
+        hw.gpr[8] = cw & 0xffff;
+        hw.gpr[9] = (sw >> 8) & 1;
+        hw.gpr[10] = in.gpr[10]; // C1 (rounding direction) is not modelled
+        hw.gpr[11] = (sw >> 10) & 1;
+        hw.gpr[12] = (sw >> 14) & 1;
+      }
       // Unicorn does not execute VEX code; legacy code keeps the upper
       // ymm halves.
       std::memcpy(hw.ymmh, in.ymmh, sizeof(hw.ymmh));
@@ -707,13 +874,16 @@ public:
     if (windows)
       for (const Region &r : regions) {
         hwRegions.emplace_back(r.size);
-        std::memcpy(hwRegions.back().data(),
-                    reinterpret_cast<const void *>(r.addr), r.size);
+        if (r.emulatorOnly)
+          uc_mem_read(uc, r.addr, hwRegions.back().data(), r.size);
+        else
+          std::memcpy(hwRegions.back().data(),
+                      reinterpret_cast<const void *>(r.addr), r.size);
       }
 
     // Lifted run, from the same memory (Unicorn shares it, so reset it).
     resetMemory(scratchInit);
-    std::memcpy(reinterpret_cast<void *>(sp), &ret, 8);
+    placeFrame();
     State out = in;
     bridgeError.clear();
     jmp_buf exit;
@@ -725,7 +895,24 @@ public:
       return Incomplete;
     }
     unresolvedExit = &exit;
+    // A native fault in the lifted code (an access the reference made in
+    // Unicorn-only memory, or a lifting error) is a mismatch, not a crash.
+    if (int sig = sigsetjmp(x86LiftedFault, 1)) {
+      unresolvedExit = nullptr;
+      return mismatch(formatv("trial {0}: the lifted code faulted (signal "
+                              "{1}); the reference did not",
+                              n, sig)
+                          .str());
+    }
+    struct sigaction sa {}, oldSegv{}, oldBus{};
+    sa.sa_handler = onX86LiftedFault;
+    sigaction(SIGSEGV, &sa, &oldSegv);
+    sigaction(SIGBUS, &sa, &oldBus);
+    x86LiftedFaultArmed = 1;
     lifted(&out);
+    x86LiftedFaultArmed = 0;
+    sigaction(SIGSEGV, &oldSegv, nullptr);
+    sigaction(SIGBUS, &oldBus, nullptr);
     unresolvedExit = nullptr;
     if (!bridgeError.empty())
       return mismatch(formatv("trial {0}: {1} (the hardware run passed)", n,
@@ -736,7 +923,15 @@ public:
     // The table is written out here, independently of the lifter's
     // ConventionInfo, so a mistake there shows up as a mismatch.
     llvm::BitVector live(kNumStateValues, true);
-    if (!abi.empty()) {
+    if (abi == "cdecl") {
+      // eax (and edx for 64-bit results is not known here), callee-saved
+      // ebx/esi/edi/ebp, and esp.
+      live.reset();
+      for (Reg r : {Reg::RAX, Reg::RBX, Reg::RBP, Reg::RSP, Reg::RSI, Reg::RDI})
+        live.set(unsigned(r));
+      live.set(8);             // the x87 control word
+      live.set(kXmmIdx0 + 8);  // st0 (float results)
+    } else if (!abi.empty()) {
       live.reset();
       bool win = abi == "win64";
       std::vector<Reg> regs = {Reg::RAX, Reg::RBX, Reg::RBP, Reg::RSP,
@@ -835,6 +1030,9 @@ public:
   const std::string &error() const { return err; }
   /// Run the reference on this CPU instead of in Unicorn.
   bool useHost = false;
+  /// i386 (Unicorn's 32-bit mode): eax..edi in the low halves of the
+  /// state's rax..rdi, 4-byte return addresses, cdecl stack arguments.
+  bool mode32 = false;
 
 private:
   bool fail(const std::string &m) {
@@ -844,6 +1042,20 @@ private:
   Outcome mismatch(const std::string &m) {
     err = m;
     return Mismatch;
+  }
+
+  static uint64_t minHostAddr() {
+    static uint64_t v = [] {
+      uint64_t m = 0x10000;
+      if (FILE *f = fopen("/proc/sys/vm/mmap_min_addr", "r")) {
+        unsigned long long x;
+        if (fscanf(f, "%llu", &x) == 1)
+          m = (x + kPage - 1) & ~(kPage - 1);
+        fclose(f);
+      }
+      return m;
+    }();
+    return v;
   }
 
   bool mapBoth(uint64_t addr, uint64_t size) {
@@ -861,8 +1073,10 @@ private:
   }
 
   uint64_t allocBoth(uint64_t size) {
+    // i386 code addresses only the low 4 GiB.
     void *p = mmap(nullptr, size, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                   MAP_PRIVATE | MAP_ANONYMOUS | (mode32 ? MAP_32BIT : 0), -1,
+                   0);
     if (p == MAP_FAILED) {
       fail("mmap failed");
       return 0;
@@ -877,7 +1091,8 @@ private:
 
   void resetMemory(const std::vector<uint8_t> &scratchInit) {
     for (const Region &r : regions) {
-      std::memcpy(reinterpret_cast<void *>(r.addr), r.initial.data(), r.size);
+      if (!r.emulatorOnly)
+        std::memcpy(reinterpret_cast<void *>(r.addr), r.initial.data(), r.size);
       uc_mem_write(uc, r.addr, r.initial.data(), r.size);
       // Unicorn caches translated code; drop it when code bytes change.
       uc_ctl_remove_cache(uc, r.addr, r.addr + r.size);
@@ -988,6 +1203,11 @@ Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
   if (auto c = parseConvention(!abi.empty() ? abi.getValue()
                                             : promoteStack.getValue()))
     ro.stack.convention = *c;
+  bool sysv32 = image.arch() == BinaryImage::Arch::X86_32 && !image.isPE();
+  if (sysv32) {
+    ro.stack.entryAlign = 16; // System V i386: entry esp = 12 mod 16
+    ro.stack.entryBias = 12;
+  }
   if (failed(resolve ? liftFunctionResolved(*module, image, addr, name, opts,
                                             ro)
                      : liftFunction(*module, image, addr, name, opts)))
@@ -1017,7 +1237,12 @@ Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
     auto conv = kraftwerk::x86::parseConvention(abi);
     if (!conv || *conv == kraftwerk::x86::Convention::None)
       return createStringError("--abi needs sysv or win64");
-    kraftwerk::x86::addAbiPipeline(pm, {*conv});
+    kraftwerk::x86::PromoteStackOptions po{*conv};
+    if (sysv32) {
+      po.entryAlign = 16;
+      po.entryBias = 12;
+    }
+    kraftwerk::x86::addAbiPipeline(pm, po);
   } else if (!promoteStack.empty()) {
     auto conv = kraftwerk::x86::parseConvention(promoteStack);
     if (!conv)

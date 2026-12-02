@@ -28,6 +28,10 @@ constexpr unsigned kFlag0 = kGPRs, kXmm0 = kFlag0 + kFlags,
 const char *const kGprNames[] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp",
                                  "rsi", "rdi", "r8",  "r9",  "r10", "r11",
                                  "r12", "r13", "r14", "r15"};
+// i386 keeps the x87 control word and C0-C3 in r8-r12 (X87.cpp).
+const char *const kGprNames32[] = {"eax", "ecx", "edx", "ebx", "esp", "ebp",
+                                   "esi", "edi", "fpcw", "c0", "c1", "c2",
+                                   "c3", "r13d", "r14d", "r15d"};
 const char *const kFlagNames[] = {"cf", "pf", "af", "zf", "sf", "of"};
 const char *const kSegNames[] = {"fsbase", "gsbase"};
 } // namespace x86l
@@ -52,6 +56,18 @@ const ArchInfo kX86 = {Arch::X86_64,
                        x86l::kFlag0,
                        x86l::kFlags};
 
+const ArchInfo kX86_32 = {Arch::X86_32,
+                          "i386",
+                          x86l::kMem + 1,
+                          x86l::kMem,
+                          /*spIdx=*/4,
+                          /*linkReg=*/std::nullopt,
+                          /*callPushBytes=*/4,
+                          x86l::kGPRs,
+                          x86l::kFlag0,
+                          x86l::kFlags,
+                          /*pointerBytes=*/4};
+
 const ArchInfo kA64 = {Arch::AArch64,
                        "aarch64",
                        a64l::kMem + 1,
@@ -66,7 +82,12 @@ const ArchInfo kA64 = {Arch::AArch64,
 } // namespace
 
 const ArchInfo &common::archInfo(Arch a) {
-  return a == Arch::AArch64 ? kA64 : kX86;
+  switch (a) {
+  case Arch::AArch64: return kA64;
+  case Arch::X86_32: return kX86_32;
+  case Arch::X86_64: break;
+  }
+  return kX86;
 }
 
 StateRole ArchInfo::role(unsigned i) const {
@@ -78,7 +99,7 @@ StateRole ArchInfo::role(unsigned i) const {
     return StateRole::GPR;
   if (i >= flagIdx0 && i < flagIdx0 + numFlags)
     return StateRole::Flag;
-  if (arch == Arch::X86_64)
+  if (isX86())
     return i >= x86l::kSeg0 && i < x86l::kYmmh0 ? StateRole::Special
                                                 : StateRole::Vector;
   return i == a64l::kTpidr ? StateRole::Special : StateRole::Vector;
@@ -87,14 +108,17 @@ StateRole ArchInfo::role(unsigned i) const {
 std::string ArchInfo::valueName(unsigned i) const {
   if (i == memIdx)
     return "mem";
-  if (arch == Arch::X86_64) {
+  if (isX86()) {
     using namespace x86l;
     if (i < kGPRs)
-      return kGprNames[i];
+      return arch == Arch::X86_32 ? kGprNames32[i] : kGprNames[i];
     if (i < kXmm0)
       return kFlagNames[i - kFlag0];
-    if (i < kSeg0)
+    if (i < kSeg0) {
+      if (arch == Arch::X86_32 && i - kXmm0 >= 8) // x87 stack (X87.cpp)
+        return "st" + std::to_string(i - kXmm0 - 8);
       return "xmm" + std::to_string(i - kXmm0);
+    }
     if (i < kYmmh0)
       return kSegNames[i - kSeg0];
     return "ymmh" + std::to_string(i - kYmmh0);
@@ -150,5 +174,7 @@ std::optional<Arch> common::parseArch(StringRef name) {
     return Arch::X86_64;
   if (name == "aarch64" || name == "arm64")
     return Arch::AArch64;
+  if (name == "i386" || name == "x86" || name == "i686")
+    return Arch::X86_32;
   return std::nullopt;
 }

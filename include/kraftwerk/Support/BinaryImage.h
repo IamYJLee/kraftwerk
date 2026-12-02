@@ -23,7 +23,7 @@ namespace kraftwerk {
 /// ELF, PE/COFF and Mach-O through llvm::object.
 class BinaryImage {
 public:
-  enum class Arch { X86_64, AArch64, Unknown };
+  enum class Arch { X86_64, AArch64, Unknown, X86_32 };
 
   struct Segment {
     uint64_t addr = 0;
@@ -39,6 +39,8 @@ public:
                                Arch arch = Arch::X86_64);
 
   Arch arch() const { return archKind; }
+  /// PE/COFF (else ELF or Mach-O).
+  bool isPE() const { return peFormat; }
   const std::vector<Segment> &segments() const { return segs; }
 
   /// Bytes from `addr` to the end of its segment, or empty if unmapped.
@@ -113,6 +115,10 @@ public:
 
 private:
   Arch archKind = Arch::Unknown;
+  bool peFormat = false;
+  /// Writable sections the dynamic linker fills once and protects (RELRO:
+  /// .got, .data.rel.ro); read-only for folding (i386 for now).
+  std::vector<std::pair<uint64_t, uint64_t>> relro;
   std::vector<Segment> segs;
   llvm::StringMap<uint64_t> symbols;
   std::vector<std::pair<uint64_t, std::string>> byAddr;

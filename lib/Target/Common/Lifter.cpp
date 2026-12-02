@@ -328,6 +328,17 @@ LogicalResult FunctionLifter::emitBlock(uint64_t leader, Block *block) {
         dests.push_back(dst);
         operands.push_back(args);
       }
+      if (opts.indirectComplete.count(addr) && !dests.empty() &&
+          dests.size() == known->second.size()) {
+        // Complete: the last target is the default.
+        other->erase();
+        Block *last = dests.pop_back_val();
+        cases.pop_back();
+        operands.pop_back();
+        cf::SwitchOp::create(b, loc, t.target, last, args, cases, dests,
+                             operands);
+        return success();
+      }
       cf::SwitchOp::create(b, loc, t.target, other, ValueRange{}, cases, dests,
                            operands);
       b.setInsertionPointToEnd(other);

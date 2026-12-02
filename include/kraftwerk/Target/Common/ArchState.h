@@ -24,7 +24,10 @@
 
 namespace kraftwerk::common {
 
-enum class Arch { X86_64, AArch64 };
+/// X86_32 (i386) uses the x86-64 layout: 64-bit containers holding the
+/// zero-extended 32-bit registers (eax is the low half of rax, as a 32-bit
+/// write in 64-bit mode leaves it), r8-r15 unused.
+enum class Arch { X86_64, AArch64, X86_32 };
 
 /// What a state value is.
 enum class StateRole { GPR, StackPointer, Flag, Vector, Special, Memory };
@@ -46,6 +49,11 @@ struct ArchInfo {
   unsigned numGPRs;
   /// Flag i of the architecture is state value flagIdx0 + i.
   unsigned flagIdx0, numFlags;
+  /// Bytes of an address (4 on i386: register values and addresses are
+  /// 32-bit values in 64-bit containers).
+  unsigned pointerBytes = 8;
+
+  bool isX86() const { return arch == Arch::X86_64 || arch == Arch::X86_32; }
 
   StateRole role(unsigned i) const;
   std::string valueName(unsigned i) const;
@@ -62,7 +70,8 @@ constexpr llvm::StringLiteral kArchAttr = "kraftwerk.arch";
 /// machine state of that architecture (not a lifted function).
 const ArchInfo *archOf(mlir::func::FuncOp fn);
 
-/// The architecture named `name` ("x86_64"/"x86-64", "aarch64"/"arm64").
+/// The architecture named `name` ("x86_64"/"x86-64", "aarch64"/"arm64",
+/// "i386"/"x86").
 std::optional<Arch> parseArch(llvm::StringRef name);
 
 } // namespace kraftwerk::common

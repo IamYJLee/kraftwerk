@@ -148,8 +148,10 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
   switch (obj->getArch()) {
   case Triple::x86_64: img.archKind = Arch::X86_64; break;
   case Triple::aarch64: img.archKind = Arch::AArch64; break;
+  case Triple::x86: img.archKind = Arch::X86_32; break;
   default: img.archKind = Arch::Unknown; break;
   }
+  img.peFormat = isa<COFFObjectFile>(obj);
 
   // Sections give precise contents and are present in all three formats.
   // Only allocated sections with an address are mapped.
@@ -171,6 +173,11 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
       uint64_t flags = ELFSectionRef(sec).getFlags();
       seg.executable = flags & ELF::SHF_EXECINSTR;
       seg.writable = flags & ELF::SHF_WRITE;
+      // RELRO sections (filled once at load, then protected); not
+      // .got.plt (lazy binding writes it).
+      if (img.archKind == Arch::X86_32 &&
+          (seg.name == ".got" || seg.name == ".data.rel.ro"))
+        img.relro.push_back({seg.addr, seg.addr + seg.bytes.size()});
     }
     if (auto *coff = dyn_cast<COFFObjectFile>(obj)) {
       // PE: map the whole virtual size (zero-filled past the raw data) and
@@ -274,6 +281,67 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
     for (const SectionRef &sec : obj->sections())
       for (const RelocationRef &r : sec.relocations()) {
         uint64_t type = r.getType();
+        if (img.archKind == Arch::X86_32) {
+          // REL: the addend is in the slot. RELATIVE slots already hold
+          // their value at base 0; R_386_32 against a defined symbol adds
+          // its address.
+          if (type == ELF::R_386_32) {
+            auto sym = r.getSymbol();
+            if (sym == obj->symbol_end())
+              continue;
+            Expected<uint64_t> sv = sym->getAddress();
+            Expected<uint32_t> fl = sym->getFlags();
+            if (!sv || !fl || (*fl & SymbolRef::SF_Undefined) || !*sv) {
+              if (!sv)
+                consumeError(sv.takeError());
+              if (!fl)
+                consumeError(fl.takeError());
+            } else {
+              ArrayRef<uint8_t> old = img.bytesAt(r.getOffset());
+              if (old.size() >= 4) {
+                uint32_t v = uint32_t(old[0]) | uint32_t(old[1]) << 8 |
+                             uint32_t(old[2]) << 16 | uint32_t(old[3]) << 24;
+                v += uint32_t(*sv);
+                uint8_t bytes[4] = {uint8_t(v), uint8_t(v >> 8),
+                                    uint8_t(v >> 16), uint8_t(v >> 24)};
+                img.writeBytes(r.getOffset(), bytes);
+              }
+              continue;
+            }
+          }
+          if (type != ELF::R_386_JUMP_SLOT && type != ELF::R_386_GLOB_DAT &&
+              type != ELF::R_386_32)
+            continue;
+          auto sym = r.getSymbol();
+          if (sym == obj->symbol_end())
+            continue;
+          // A slot for a symbol the image defines (exported data or
+          // functions in a shared object): its address.
+          if (type != ELF::R_386_32) {
+            Expected<uint64_t> sv = sym->getAddress();
+            Expected<uint32_t> fl = sym->getFlags();
+            bool defined = sv && fl && !(*fl & SymbolRef::SF_Undefined) && *sv;
+            if (!sv)
+              consumeError(sv.takeError());
+            if (!fl)
+              consumeError(fl.takeError());
+            if (defined) {
+              uint32_t v = uint32_t(*sv);
+              uint8_t bytes[4] = {uint8_t(v), uint8_t(v >> 8), uint8_t(v >> 16),
+                                  uint8_t(v >> 24)};
+              img.writeBytes(r.getOffset(), bytes);
+              continue;
+            }
+          }
+          auto name = sym->getName();
+          if (!name) {
+            consumeError(name.takeError());
+            continue;
+          }
+          if (!name->empty())
+            img.imports[r.getOffset()] = name->str();
+          continue;
+        }
         bool slot = img.archKind == Arch::AArch64
                         ? type == ELF::R_AARCH64_JUMP_SLOT ||
                               type == ELF::R_AARCH64_GLOB_DAT
@@ -377,6 +445,59 @@ bool BinaryImage::addFunctionStart(uint64_t a, StringRef name) {
 unsigned BinaryImage::addEntryStubFunctions() {
   if (archKind == Arch::AArch64)
     return addEntryStubFunctionsA64();
+  if (archKind == Arch::X86_32 && entry && isExecutable(entry)) {
+    // glibc i386 _start pushes __libc_start_main's arguments: the last
+    // push is main, then argc, argv, init, fini (from the top).
+    unsigned added = addFunctionStart(entry, "_start") ? 1 : 0;
+    ZydisDecoder dec;
+    ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
+    std::vector<std::optional<uint64_t>> pushes;
+    uint64_t pc = entry;
+    for (unsigned n = 0; n < 32; ++n) {
+      ArrayRef<uint8_t> b = bytesAt(pc);
+      ZydisDecodedInstruction in;
+      ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+      if (b.empty() ||
+          ZYAN_FAILED(ZydisDecoderDecodeFull(&dec, b.data(), b.size(), &in, ops)))
+        return added;
+      uint64_t next = pc + in.length;
+      if (in.mnemonic == ZYDIS_MNEMONIC_PUSH) {
+        if (ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE)
+          pushes.push_back(uint32_t(ops[0].imm.value.u));
+        else
+          pushes.push_back(std::nullopt);
+      } else if (in.mnemonic == ZYDIS_MNEMONIC_CALL) {
+        std::string target;
+        if (ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+          uint64_t t = uint32_t(next + ops[0].imm.value.u);
+          if (auto sy = symbolAt(t))
+            target = *sy;
+          else if (auto it = thunks.find(t); it != thunks.end())
+            target = it->second;
+        }
+        ArrayRef<uint8_t> after = bytesAt(next);
+        bool hltAfter = !after.empty() && after[0] == 0xF4;
+        StringRef t = StringRef(target).split('@').first;
+        if (t != "__libc_start_main" && !hltAfter)
+          return added;
+        auto arg = [&](size_t fromTop, StringRef name) {
+          if (pushes.size() > fromTop)
+            if (auto v = pushes[pushes.size() - 1 - fromTop];
+                v && *v && isExecutable(*v) && addFunctionStart(*v, name))
+              ++added;
+        };
+        arg(0, "main");
+        arg(3, "__libc_csu_init");
+        arg(4, "__libc_csu_fini");
+        return added;
+      } else if (in.meta.category == ZYDIS_CATEGORY_RET ||
+                 in.meta.category == ZYDIS_CATEGORY_UNCOND_BR) {
+        return added;
+      }
+      pc = next;
+    }
+    return added;
+  }
   if (archKind != Arch::X86_64 || !entry || !isExecutable(entry))
     return 0;
   unsigned added = addFunctionStart(entry, "_start") ? 1 : 0;
@@ -473,13 +594,33 @@ unsigned BinaryImage::addEntryStubFunctions() {
 unsigned BinaryImage::addImportThunks() {
   if (archKind == Arch::AArch64)
     return addImportThunksA64();
-  if (imports.empty() || archKind != Arch::X86_64)
+  if (imports.empty() ||
+      (archKind != Arch::X86_64 && archKind != Arch::X86_32))
     return 0;
-  // The import a thunk at `a` jumps through: [48] FF 25 disp32.
+  // i386 PIC stubs jump through ebx = the GOT (.got.plt).
+  uint64_t got = 0;
+  for (const Segment &sg : segs)
+    if (sg.name == ".got.plt")
+      got = sg.addr;
+  // The import a thunk at `a` jumps through: [48] FF 25 disp32 (x86-64:
+  // rip-relative; i386: absolute), i386 PIC FF A3 disp32 ([ebx + disp]).
   auto thunkAt = [&](uint64_t a) -> std::optional<std::string> {
     if (!isExecutable(a))
       return std::nullopt;
     ArrayRef<uint8_t> b = bytesAt(a);
+    if (archKind == Arch::X86_32) {
+      if (b.size() < 6 || b[0] != 0xFF || (b[1] != 0x25 && b[1] != 0xA3))
+        return std::nullopt;
+      uint32_t d = uint32_t(b[2]) | uint32_t(b[3]) << 8 |
+                   uint32_t(b[4]) << 16 | uint32_t(b[5]) << 24;
+      if (b[1] == 0xA3 && !got)
+        return std::nullopt;
+      uint64_t slot = b[1] == 0x25 ? uint64_t(d) : uint32_t(got + d);
+      auto it = imports.find(slot);
+      if (it == imports.end())
+        return std::nullopt;
+      return it->second;
+    }
     unsigned p = 0;
     if (b.size() >= 1 && b[0] == 0x48)
       p = 1;
@@ -743,8 +884,16 @@ ArrayRef<uint8_t> BinaryImage::readOnlyBytes(uint64_t addr,
   if (mayProtect)
     return {};
   const Segment *s = segmentFor(addr);
-  if (!s || s->writable || addr - s->addr + size > s->bytes.size())
+  if (!s || addr - s->addr + size > s->bytes.size())
     return {};
+  if (s->writable) {
+    bool inRelro = false;
+    for (auto [lo, hi] : relro)
+      if (addr >= lo && addr + size <= hi)
+        inRelro = true;
+    if (!inRelro)
+      return {};
+  }
   // Import slots (8 bytes) are filled by the loader.
   auto it = imports.upper_bound(addr + size - 1);
   if (it != imports.begin() && std::prev(it)->first + 8 > addr)

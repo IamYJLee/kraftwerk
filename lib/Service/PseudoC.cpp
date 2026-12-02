@@ -316,7 +316,9 @@ class Printer {
     }
     return t->isIntegerTy() ? t->getIntegerBitWidth() : 0;
   }
-  static bool IsFP(llvm::Type *t) { return t->isDoubleTy() || t->isFloatTy(); }
+  static bool IsFP(llvm::Type *t) {
+    return t->isDoubleTy() || t->isFloatTy() || t->isX86_FP80Ty();
+  }
   // a vector's lane: its type and width
   static llvm::Type *Lane(llvm::Type *t) { return llvm::cast<llvm::FixedVectorType>(t)->getElementType(); }
   static unsigned LaneWidth(llvm::Type *t) {
@@ -349,6 +351,9 @@ class Printer {
     }
     if (t->isFloatTy()) {
       return "float";
+    }
+    if (t->isX86_FP80Ty()) {
+      return "long double"; // x87 (i386 st0)
     }
     switch (Width(t)) {
       case 1: return "bool";
@@ -1081,6 +1086,20 @@ Expr Printer::Constant(const llvm::APInt &v) {
 // A double / float literal: the shortest decimal that reads back exactly.
 Expr Printer::Float(const llvm::ConstantFP *c) {
   const bool f32 = c->getType()->isFloatTy();
+  if (c->getType()->isX86_FP80Ty()) {
+    // Exactly, with all 64 mantissa bits.
+    const llvm::APFloat &a = c->getValueAPF();
+    if (a.isNaN())
+      return {"__builtin_nanl(\"\")", kPrimary};
+    if (a.isInfinity())
+      return a.isNegative() ? Expr{"-__builtin_infl()", kUnary} : Expr{"__builtin_infl()", kPrimary};
+    llvm::SmallString<40> str;
+    a.toString(str, /*FormatPrecision=*/0, /*FormatMaxPadding=*/0);
+    std::string t = str.str().str();
+    if (t.find_first_of(".eE") == std::string::npos)
+      t += ".0";
+    return {t + "L", t[0] == '-' ? kUnary : kPrimary};
+  }
   if (!f32 && !c->getType()->isDoubleTy()) {
     return Unsupported(c);
   }
@@ -1116,6 +1135,10 @@ Expr Printer::FromBits(llvm::Type *t, const Expr &bits) {
     Need("f32_bits", "static inline float f32_bits(uint32_t x) { float f; __builtin_memcpy(&f, &x, 4); return f; }");
     return {"f32_bits(" + bits.s + ")", kPrimary};
   }
+  if (t->isX86_FP80Ty()) {
+    Need("f80_bits", "static inline long double f80_bits(unsigned __int128 x) { long double d = 0; __builtin_memcpy(&d, &x, 10); return d; }");
+    return {"f80_bits(" + bits.s + ")", kPrimary};
+  }
   return Cast(CType(t), bits);
 }
 
@@ -1127,6 +1150,10 @@ Expr Printer::ToBits(llvm::Type *t, const Expr &v) {
   if (t->isFloatTy()) {
     Need("bits_f32", "static inline uint32_t bits_f32(float f) { uint32_t x; __builtin_memcpy(&x, &f, 4); return x; }");
     return {"bits_f32(" + v.s + ")", kPrimary};
+  }
+  if (t->isX86_FP80Ty()) {
+    Need("bits_f80", "static inline unsigned __int128 bits_f80(long double d) { unsigned __int128 x = 0; __builtin_memcpy(&x, &d, 10); return x; }");
+    return {"bits_f80(" + v.s + ")", kPrimary};
   }
   return v;
 }
@@ -1510,7 +1537,9 @@ Expr Printer::Intrinsic(const llvm::CallBase *c, const llvm::Function *f) {
       break;
   }
   if (IsFP(c->getType())) {  // the libm-like intrinsics: a builtin each
-    const std::string f32 = c->getType()->isFloatTy() ? "f" : "";
+    const std::string f32 = c->getType()->isFloatTy()      ? "f"
+                            : c->getType()->isX86_FP80Ty() ? "l"
+                                                           : "";
     const char *fn = nullptr;
     switch (id) {
       case llvm::Intrinsic::fabs: fn = "fabs"; break;

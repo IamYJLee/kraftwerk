@@ -233,6 +233,14 @@ Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
       return createStringError("--promote-stack needs none or aapcs64");
     x86::addPromoteStackPipeline(pm, {*conv});
   }
+  if (const char *dump = getenv("KRAFTWERK_DIFFTEST_DUMP")) {
+    if (failed(pm.run(*module)))
+      return createStringError("lowering failed: " + diag);
+    std::error_code ec;
+    llvm::raw_fd_ostream os(dump, ec);
+    module->print(os);
+    pm.clear();
+  }
   // Calls run in Unicorn through the call bridge (kraftwerkA64CallState).
   kraftwerk::ConvertMachToLLVMOptions lowerOpts;
   lowerOpts.callBridge = true;

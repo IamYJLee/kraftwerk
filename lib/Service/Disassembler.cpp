@@ -15,6 +15,7 @@ using namespace kraftwerk::service;
 
 Disassembler::Disassembler() {
   ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+  ZydisDecoderInit(&dec32, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
   ZydisFormatterInit(&fmt, ZYDIS_FORMATTER_STYLE_INTEL);
   ZydisFormatterSetProperty(&fmt, ZYDIS_FORMATTER_PROP_FORCE_SIZE, ZYAN_TRUE);
   ZydisFormatterSetProperty(&fmt, ZYDIS_FORMATTER_PROP_HEX_UPPERCASE,
@@ -83,8 +84,10 @@ Insn Disassembler::decode(const BinaryImage &image, uint64_t addr) const {
   llvm::ArrayRef<uint8_t> bytes = image.bytesAt(addr);
   ZydisDecodedInstruction insn;
   ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+  const ZydisDecoder *d =
+      image.arch() == BinaryImage::Arch::X86_32 ? &dec32 : &dec;
   if (bytes.empty() ||
-      ZYAN_FAILED(ZydisDecoderDecodeFull(&dec, bytes.data(), bytes.size(),
+      ZYAN_FAILED(ZydisDecoderDecodeFull(d, bytes.data(), bytes.size(),
                                          &insn, ops))) {
     out.kind = Insn::Kind::Invalid;
     out.length = 1;

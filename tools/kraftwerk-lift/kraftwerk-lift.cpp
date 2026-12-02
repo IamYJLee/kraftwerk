@@ -321,6 +321,8 @@ struct Survey {
 #ifdef KRAFTWERK_HAVE_SIMBA
     if (mbaSimplify) {
       ro.proveCondition = kraftwerk::mba::proveConstantCondition;
+        ro.mbaPass = [] { return kraftwerk::mba::createSimplifyMBAPass({}); };
+        ro.stack.proveStackOffset = kraftwerk::mba::proveStackOffset;
       ro.proveConditionUnder = kraftwerk::mba::proveConditionUnderCode;
     }
 #endif
@@ -551,7 +553,8 @@ int main(int argc, char **argv) {
     }
   }
   bool isA64 = image->arch() == kraftwerk::BinaryImage::Arch::AArch64;
-  if (!isA64 && image->arch() != kraftwerk::BinaryImage::Arch::X86_64) {
+  if (!isA64 && image->arch() != kraftwerk::BinaryImage::Arch::X86_64 &&
+      image->arch() != kraftwerk::BinaryImage::Arch::X86_32) {
     errs() << inputFile << ": unsupported architecture\n";
     return 1;
   }
@@ -565,7 +568,12 @@ int main(int argc, char **argv) {
     if (!c)
       return std::nullopt;
     auto ca = kraftwerk::common::conventionArch(*c);
-    if (ca && (*ca == kraftwerk::common::Arch::AArch64) != isA64)
+    auto imageArch =
+        isA64 ? kraftwerk::common::Arch::AArch64
+        : image->arch() == kraftwerk::BinaryImage::Arch::X86_32
+            ? kraftwerk::common::Arch::X86_32
+            : kraftwerk::common::Arch::X86_64;
+    if (ca && *ca != imageArch)
       return std::nullopt;
     return c;
   };
@@ -634,12 +642,19 @@ int main(int argc, char **argv) {
 #ifdef KRAFTWERK_HAVE_SIMBA
       if (mbaSimplify) {
         ro.proveCondition = kraftwerk::mba::proveConstantCondition;
+        ro.mbaPass = [] { return kraftwerk::mba::createSimplifyMBAPass({}); };
+        ro.stack.proveStackOffset = kraftwerk::mba::proveStackOffset;
         ro.proveConditionUnder = kraftwerk::mba::proveConditionUnderCode;
       }
 #endif
       std::string conv = !abi.empty() ? abi.getValue() : promoteStack.getValue();
       if (auto c = kraftwerk::common::parseConvention(conv))
         ro.stack.convention = *c;
+      if (image->arch() == kraftwerk::BinaryImage::Arch::X86_32 &&
+          !image->isPE()) {
+        ro.stack.entryAlign = 16; // System V i386: entry esp = 12 mod 16
+        ro.stack.entryBias = 12;
+      }
       if (failed(kraftwerk::x86::liftFunctionResolved(*module, *image, addr, name,
                                                   opts, ro, &st)))
         return 1;
@@ -660,10 +675,22 @@ int main(int argc, char **argv) {
     auto conv = parseConv(abi);
     if (!conv || *conv == kraftwerk::x86::Convention::None) {
       errs() << (isA64 ? "--abi needs aapcs64\n"
-                       : "--abi needs sysv or win64\n");
+                 : image->arch() == kraftwerk::BinaryImage::Arch::X86_32
+                     ? "--abi needs cdecl\n"
+                     : "--abi needs sysv or win64\n");
       return 1;
     }
-    kraftwerk::x86::addAbiPipeline(pm, {*conv, stackArgBytes});
+    kraftwerk::x86::PromoteStackOptions po{*conv, stackArgBytes};
+    if (image->arch() == kraftwerk::BinaryImage::Arch::X86_32 &&
+        !image->isPE()) {
+      po.entryAlign = 16;
+      po.entryBias = 12;
+    }
+#ifdef KRAFTWERK_HAVE_SIMBA
+    if (mbaSimplify)
+      po.proveStackOffset = kraftwerk::mba::proveStackOffset;
+#endif
+    kraftwerk::x86::addAbiPipeline(pm, po);
   } else if (optimize || emit == Emit::LLVM || !promoteStack.empty()) {
     pm.addPass(mlir::createCanonicalizerPass());
     pm.addPass(mlir::createCSEPass());

@@ -48,6 +48,10 @@ struct ResolveOptions {
   /// per incoming path (see EdgeProver in Resolve.cpp).
   std::function<int(mlir::Value, llvm::ArrayRef<std::pair<mlir::Value, bool>>)>
       proveConditionUnder;
+  /// MBA simplification before stack promotion in each iteration (an
+  /// encoded stack address `(a ^ b) + 2 * (a & b)` is `a + b`, which the
+  /// promotion then tracks). Set by callers that have it (MBA.h).
+  std::function<std::unique_ptr<mlir::Pass>()> mbaPass;
 };
 
 struct ResolveStats {

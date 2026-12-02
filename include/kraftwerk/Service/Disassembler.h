@@ -67,7 +67,7 @@ public:
                       unsigned maxInstructions = 20000) const;
 
 private:
-  ZydisDecoder dec;
+  ZydisDecoder dec, dec32;
   ZydisFormatter fmt;
 };
 

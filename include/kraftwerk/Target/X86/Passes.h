@@ -27,11 +27,12 @@ namespace kraftwerk::x86 {
 using common::Convention;
 using common::ConventionInfo;
 using common::conventionInfo;
-/// none, sysv or win64 (the conventions of x86-64 code).
+/// none, sysv, win64 or cdecl (the conventions of x86 code).
 inline std::optional<Convention> parseConvention(llvm::StringRef s) {
   auto c = common::parseConvention(s);
-  if (c && common::conventionArch(*c).value_or(common::Arch::X86_64) !=
-               common::Arch::X86_64)
+  auto a = c ? common::conventionArch(*c).value_or(common::Arch::X86_64)
+             : common::Arch::X86_64;
+  if (c && a != common::Arch::X86_64 && a != common::Arch::X86_32)
     return std::nullopt;
   return c;
 }
@@ -48,6 +49,22 @@ struct PromoteStackOptions {
   std::function<void(llvm::StringRef function, llvm::StringRef outcome,
                      unsigned slots)>
       onResult;
+  /// The entry stack pointer modulo `entryAlign` is `entryBias` (System V
+  /// i386: 16 and 12, the call pushed 4 bytes onto an aligned stack);
+  /// 0 = unknown. Lets `and esp, -16` (stack realignment) keep the frame
+  /// at known offsets.
+  unsigned entryAlign = 0;
+  int64_t entryBias = 0;
+  /// Leaves of a stack-derived expression, for proveStackOffset: 0 = not
+  /// a stack address (any value), 1 = entry sp + `off`, 2 = unknown.
+  using LeafKind = std::function<int(mlir::Value leaf, int64_t &off)>;
+  /// Proves that an expression is entry sp + constant for every entry sp
+  /// the ABI allows (aligned: sp = 16 * s + `spBias`), e.g. an encoded
+  /// stack address hidden in MBA; returns the constant. Set by callers
+  /// that have a prover (MBA.h: proveStackOffset); used with a convention.
+  std::function<std::optional<int64_t>(mlir::Value, const LeafKind &,
+                                       int64_t spBias)>
+      proveStackOffset;
 };
 
 /// Promotes the private stack frame of lifted functions to SSA values: see

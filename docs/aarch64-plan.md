@@ -223,6 +223,39 @@ unresolved and the lift ended there (~1500 instead of ~32600 instructions).
 What is left there are dispatchers whose state comes from calls or memory
 (`w19 = w6 + w21 + 0x5fa; blr x9; br table[w19]`): the next step is a
 path-sensitive state analysis (or emulation of the dispatcher), not a fold.
+
+Dispatcher work (session 9), in the order it was found necessary:
+- Stack promotion gave up on the whole function: the frame address is
+  hidden. PromoteStack now (a second analysis, kept when it promotes more;
+  the first is the old one, so compiled code never regresses) tracks stack
+  addresses parked in stack slots (pointer-sized loads take the stores that
+  reach them along the memory tokens), proves MBA-encoded `sp + key` with
+  Z3 under the ABI's stack alignment (`PromoteStackOptions::
+  proveStackOffset`, `mba::proveStackOffset`: `(s ^ K) + ((s << 1) & M)` is
+  `s + K` only because sp is 16-byte aligned), and treats a stack address
+  times / divided by a runtime value or subtracted from one (key - &local,
+  a checksum in a global) as a hash. A parked pointer in a slot outside
+  code can reach escapes; an escaped address far outside any frame (an
+  encoded one) escapes every slot: the old analysis promoted through it and
+  lost a store (test/Lift/aarch64-hidden-stack.test). vdfut768ig: 0 -> 335
+  promoted slots.
+- The resolver runs the MBA pass before promotion with --mba
+  (`ResolveOptions::mbaPass`); SiMBA results are cached process-wide by
+  canonical text (each iteration lifts the same code again: 50 s -> 2 s per
+  iteration). SiMBA's GeneralSimplifier indexed past its linear
+  combinations (vnumber 0, short combinations): returns early now
+  (simba-core).
+- Exact target sets (`ValueSets` in Resolve.cpp): the values of a jump
+  target over constants and read-only tables, block arguments iterated to a
+  fixed point; complete sets drop the switch default in the final lift
+  (only at a fixpoint, where the final lift is the analysed one). Partial
+  sets (unknown leaves left out) are tried when nothing else gives targets.
+- Result on vdfut768ig (--resolve --mba --abi=aapcs64): 23 iterations, 370
+  tables, 71 constant targets, 7 proven opaque predicates, ~7 minutes; no
+  exact sets: the dispatcher state merges, at a block with 47
+  predecessors, values that are call results on some edges (x6, x13 after
+  blr) and entry values. Exact sets need the dispatcher duplicated per
+  incoming case (path sensitivity), the next step.
 The AArch64 difftest maps pages below vm.mmap_min_addr (shared objects
 linked at 0) in Unicorn only.
 

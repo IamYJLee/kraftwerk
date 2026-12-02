@@ -101,9 +101,21 @@ LogicalResult SemBuilder::finish() {
     auto types = MachineState::types(b.getContext());
     auto call = mach::CallOp::create(b, loc, types, pendingCall,
                                      state.flatten());
+    if (callPops)
+      call->setAttr("kraftwerk.pops", b.getI64IntegerAttr(callPops));
     state = MachineState::fromRange(call.getResults());
   }
+  callPops = 0;
   return success();
+}
+
+std::optional<uint64_t> SemBuilder::callTarget() const {
+  if (!pendingCall)
+    return std::nullopt;
+  APInt c;
+  if (matchPattern(pendingCall, m_ConstantInt(&c)))
+    return c.getZExtValue();
+  return std::nullopt;
 }
 
 unsigned SemBuilder::opWidth(unsigned i) const {
@@ -451,7 +463,10 @@ Value SemBuilder::cond(CondCode cc) {
   llvm_unreachable("cc");
 }
 
-Value SemBuilder::nextPc() { return cst(int64_t(nextPcValue()), 64); }
+Value SemBuilder::nextPc() {
+  return mode32 ? cst(int64_t(uint32_t(nextPcValue())), 32)
+                : cst(int64_t(nextPcValue()), 64);
+}
 Value SemBuilder::bytes(unsigned i) { return cst(opWidth(i) / 8, 64); }
 
 //===----------------------------------------------------------------------===//
@@ -593,19 +608,19 @@ Value SemBuilder::pop(unsigned opIdx) {
 }
 void SemBuilder::jump(Value target) {
   term.kind = Terminator::Jump;
-  term.target = target;
+  term.target = widthOf(target) < 64 ? zext(64, target) : target;
 }
 void SemBuilder::branch(Value c, Value target) {
   term.kind = Terminator::Branch;
   term.cond = c;
-  term.target = target;
+  term.target = widthOf(target) < 64 ? zext(64, target) : target;
 }
 void SemBuilder::call(Value target) {
   push(nextPc());
-  pendingCall = target;
+  pendingCall = widthOf(target) < 64 ? zext(64, target) : target;
 }
 void SemBuilder::ret(Value extra) {
-  Value sp = add(next.gpr[unsigned(Reg::RSP)], cst(8, 64));
+  Value sp = add(next.gpr[unsigned(Reg::RSP)], cst(mode32 ? 4 : 8, 64));
   if (extra)
     sp = add(sp, zext(64, extra));
   next.gpr[unsigned(Reg::RSP)] = sp;

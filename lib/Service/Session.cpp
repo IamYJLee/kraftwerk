@@ -25,9 +25,10 @@ Session::open(const std::string &path) {
   if (!img)
     return img.takeError();
   if (img->arch() != BinaryImage::Arch::X86_64 &&
+      img->arch() != BinaryImage::Arch::X86_32 &&
       img->arch() != BinaryImage::Arch::AArch64)
     return llvm::createStringError(
-        "only x86-64 and AArch64 binaries are supported");
+        "only x86-64, i386 and AArch64 binaries are supported");
   std::unique_ptr<Session> s(new Session());
   s->filePath = path;
   if (auto buf = llvm::MemoryBuffer::getFile(path, /*IsText=*/false,
@@ -132,6 +133,24 @@ std::optional<uint64_t> Session::addressOf(const std::string &s) const {
   }
   if (auto a2 = image()->symbolAddress(s))
     return *a2;
+  // Win32 decorations: _name (cdecl), _name@N (stdcall), @name@N
+  // (fastcall).
+  {
+    auto img = image();
+    for (uint64_t f : img->functions())
+      if (auto sym = img->symbolAt(f)) {
+        llvm::StringRef n = *sym;
+        if (!n.consume_front("_") && !n.consume_front("@"))
+          continue;
+        size_t at = n.rfind('@');
+        unsigned bytes;
+        if (at != llvm::StringRef::npos &&
+            !n.drop_front(at + 1).getAsInteger(10, bytes))
+          n = n.take_front(at);
+        if (n == s)
+          return f;
+      }
+  }
   // Bare hex without a prefix.
   if (!llvm::StringRef(s).getAsInteger(16, a))
     return a;

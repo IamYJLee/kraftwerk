@@ -191,21 +191,23 @@ unsigned service::addJNIEntryPoints(BinaryImage &img) {
     if (sg.executable)
       continue;
     const std::vector<uint8_t> &b = sg.bytes;
-    uint64_t start = (sg.addr + 7) & ~7ull;
+    // Pointer-sized fields (4 bytes on i386 and ARM).
+    const unsigned pb = img.arch() == BinaryImage::Arch::X86_32 ? 4 : 8;
+    uint64_t start = (sg.addr + pb - 1) & ~uint64_t(pb - 1);
     auto ptrAt = [&](uint64_t a) {
       uint64_t v = 0;
-      for (unsigned k = 0; k < 8; ++k)
+      for (unsigned k = 0; k < pb; ++k)
         v |= uint64_t(b[a - sg.addr + k]) << (8 * k);
       return v;
     };
-    for (uint64_t a = start; a + 24 <= sg.addr + b.size(); a += 8) {
-      uint64_t fn = ptrAt(a + 16);
+    for (uint64_t a = start; a + 3 * pb <= sg.addr + b.size(); a += pb) {
+      uint64_t fn = ptrAt(a + 2 * pb);
       if (!img.isExecutable(fn))
         continue;
       auto name = cString(img, ptrAt(a));
       if (!name || !isIdentifier(*name))
         continue;
-      auto sig = cString(img, ptrAt(a + 8));
+      auto sig = cString(img, ptrAt(a + pb));
       if (!sig || sig->empty() || sig->front() != '(')
         continue;
       std::string sym = "jni_" + *name;

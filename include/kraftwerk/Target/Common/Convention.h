@@ -33,9 +33,13 @@ enum class Convention {
   /// Arm AAPCS64 (Linux/Android): arguments in x0-x7/v0-v7, the return
   /// address in x30, no red zone.
   AAPCS64,
+  /// i386 cdecl (System V i386 and the Microsoft default): arguments on the
+  /// stack, results in eax/edx, ebx/esi/edi/ebp preserved, the caller pops
+  /// the arguments.
+  Cdecl,
 };
 
-/// "none", "sysv", "win64", "aapcs64".
+/// "none", "sysv", "win64", "aapcs64", "cdecl".
 std::optional<Convention> parseConvention(llvm::StringRef s);
 llvm::StringRef conventionName(Convention c);
 

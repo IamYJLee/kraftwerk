@@ -34,6 +34,20 @@ public:
     mem = &next.mem;
   }
 
+  /// 32-bit mode (i386): return addresses and jump targets are 32 bits,
+  /// widened into the 64-bit containers.
+  bool mode32 = false;
+
+  /// The constant target of the call this instruction makes, if any.
+  std::optional<uint64_t> callTarget() const;
+  /// Bytes the callee pops besides the return address (stdcall `ret N`):
+  /// recorded on the call as `kraftwerk.pops`.
+  unsigned callPops = 0;
+
+  /// x87 instructions (i386; see X87.cpp for the state they use).
+  static bool isX87(ZydisMnemonic m);
+  bool x87();
+
   /// Starts lifting `insn` at `pc`; the initial state is the current one.
   void begin(uint64_t pc, const ZydisDecodedInstruction &insn,
              const ZydisDecodedOperand *ops, mlir::Location loc);

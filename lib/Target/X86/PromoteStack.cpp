@@ -40,6 +40,15 @@
 //    memory that repeats an earlier load across stores to promoted slots
 //    reuses it (the stack protector's second canary load).
 //
+// Obfuscated code hides stack addresses: parked in stack slots (pointer-
+// sized loads of a slot take the value of the stores that reach it, along
+// the memory tokens), encoded as rsp + key in MBA (proven exactly with the
+// optional proveStackOffset hook, under the ABI's stack alignment), and
+// mixed into checksums. Two assumptions beyond the ABI: a stack address
+// multiplied or divided by a value not known at lift time, or subtracted
+// from one (key - &local), is a hash, not an address (addressing adds
+// offsets to an address; no encoding inverts a runtime multiplier).
+//
 // With a convention, the rsp a call returns is also replaced by the call's
 // rsp + 8 (the callee pops its return address and nothing else).
 //
@@ -106,6 +115,119 @@ struct Slot {
   unsigned index = 0;        // among promoted slots
   int64_t end() const { return off + int64_t(size); }
 };
+
+/// i386 runs in 64-bit containers holding zero-extended 32-bit values, and
+/// the lifter wraps every 32-bit address and esp/ebp computation into
+/// zext(trunc32(x)). For containers (registers, block arguments, 32-bit
+/// values widened) and x +/- constant the wrap is the identity as long as
+/// no address computation crosses 4 GiB, which is assumed: removing it
+/// keeps stack addresses plain (rsp + c) and lets the C wrapper pass a host
+/// pointer as esp.
+void unwrapI386Addresses(func::FuncOp fn) {
+  std::function<bool(Value, unsigned)> wide = [&](Value x, unsigned depth) {
+    if (depth > 8)
+      return false;
+    if (isa<BlockArgument>(x))
+      return true;
+    Operation *d = x.getDefiningOp();
+    if (auto e = dyn_cast_or_null<arith::ExtUIOp>(d))
+      return e.getIn().getType().getIntOrFloatBitWidth() <= 32;
+    if (auto an = dyn_cast_or_null<arith::AndIOp>(d)) {
+      APInt c; // realignment: x & -2^k
+      if (matchPattern(an.getRhs(), m_ConstantInt(&c)) && c.isNegative())
+        return wide(an.getLhs(), depth + 1);
+    }
+    if (isa_and_nonnull<arith::AddIOp, arith::SubIOp>(d)) {
+      APInt c;
+      if (matchPattern(d->getOperand(1), m_ConstantInt(&c)))
+        return wide(d->getOperand(0), depth + 1);
+      if (isa<arith::AddIOp>(d) &&
+          matchPattern(d->getOperand(0), m_ConstantInt(&c)))
+        return wide(d->getOperand(1), depth + 1);
+    }
+    return false;
+  };
+  // A 32-bit value built from slice32(wide x), +/- constants and & -2^k,
+  // rebuilt in 64 bits before `at` (null if it is anything else).
+  std::function<Value(Value, Operation *, unsigned)> widen32 =
+      [&](Value v, Operation *at, unsigned depth) -> Value {
+    if (depth > 8 || !v.getType().isInteger(32))
+      return {};
+    Operation *d = v.getDefiningOp();
+    if (auto sl = dyn_cast_or_null<mach::SliceOp>(d)) {
+      if (sl.getOffset() == 0 && sl.getInput().getType().isInteger(64) &&
+          wide(sl.getInput(), 0))
+        return sl.getInput();
+      return {};
+    }
+    if (auto t = dyn_cast_or_null<arith::TruncIOp>(d)) {
+      if (t.getIn().getType().isInteger(64) && wide(t.getIn(), 0))
+        return t.getIn();
+      return {};
+    }
+    if (!isa_and_nonnull<arith::AddIOp, arith::SubIOp, arith::AndIOp>(d))
+      return {};
+    APInt c;
+    if (!matchPattern(d->getOperand(1), m_ConstantInt(&c)))
+      return {};
+    if (isa<arith::AndIOp>(d) &&
+        !(c.isNegative() && (-c.sext(64)).isPowerOf2()))
+      return {};
+    Value x = widen32(d->getOperand(0), at, depth + 1);
+    if (!x)
+      return {};
+    OpBuilder b(at);
+    Value k = arith::ConstantOp::create(
+        b, at->getLoc(), b.getI64Type(),
+        b.getI64IntegerAttr(c.sext(64).getSExtValue()));
+    if (isa<arith::AddIOp>(d))
+      return arith::AddIOp::create(b, at->getLoc(), x, k);
+    if (isa<arith::SubIOp>(d))
+      return arith::SubIOp::create(b, at->getLoc(), x, k);
+    return arith::AndIOp::create(b, at->getLoc(), x, k);
+  };
+  SmallVector<std::pair<Value, Value>> repl;
+  fn.walk([&](Operation *op) {
+    if (auto e = dyn_cast<arith::ExtUIOp>(op)) {
+      if (!e.getType().isInteger(64))
+        return;
+      Value in;
+      if (auto sl = e.getIn().getDefiningOp<mach::SliceOp>();
+          sl && sl.getOffset() == 0 && sl.getType().isInteger(32))
+        in = sl.getInput();
+      else if (auto t = e.getIn().getDefiningOp<arith::TruncIOp>();
+               t && t.getType().isInteger(32))
+        in = t.getIn();
+      if (in && in.getType().isInteger(64) && wide(in, 0))
+        repl.push_back({e.getResult(), in});
+      // zext of a 32-bit stack computation (slices of containers, +/- c,
+      // & -2^k realignment): the same in 64 bits.
+      if (!in)
+        if (Value w = widen32(e.getIn(), op, 0))
+          repl.push_back({e.getResult(), w});
+    } else if (auto a = dyn_cast<arith::AndIOp>(op)) {
+      APInt m;
+      if (a.getType().isInteger(64) &&
+          matchPattern(a.getRhs(), m_ConstantInt(&m)) && m == 0xffffffffull &&
+          wide(a.getLhs(), 0))
+        repl.push_back({a.getResult(), a.getLhs()});
+      // x & 0xfffffff0 (zext of a 32-bit realignment, folded): x & -16.
+      else if (a.getType().isInteger(64) &&
+               matchPattern(a.getRhs(), m_ConstantInt(&m)) &&
+               m.getHiBits(32).isZero() && m.trunc(32).isNegative() &&
+               (-m.trunc(32).sext(64)).isPowerOf2() && wide(a.getLhs(), 0)) {
+        OpBuilder b(op);
+        Value k = arith::ConstantOp::create(
+            b, op->getLoc(), b.getI64Type(),
+            b.getI64IntegerAttr(m.trunc(32).sext(64).getSExtValue()));
+        repl.push_back({a.getResult(), arith::AndIOp::create(
+                                           b, op->getLoc(), a.getLhs(), k)});
+      }
+    }
+  });
+  for (auto [from, to] : repl)
+    from.replaceAllUsesWith(to);
+}
 
 /// Removes block arguments whose incoming values are all one value V or the
 /// argument itself (a register a loop passes along unchanged), replacing
@@ -209,6 +331,8 @@ private:
   int64_t escapeFloor = INT64_MAX;
 
   unsigned runImpl() {
+    if (arch->arch == common::Arch::X86_32)
+      unwrapI386Addresses(fn);
     removeTrivialBlockArgs(fn);
     bool hasCall = false;
     fn.walk([&](mach::CallOp) { hasCall = true; });
@@ -228,7 +352,15 @@ private:
     }
     if (getenv("KRAFTWERK_PROMOTE_DEBUG"))
       reportStackMerges();
-    if (!collectSlots())
+    // Two analyses: the plain one, and one that also tracks stack
+    // addresses parked in stack slots and hidden in MBA (obfuscated code;
+    // in compiled code its extra precision can turn an escape the plain
+    // one handles into a failure). The one that promotes more wins.
+    int plain = attempt(false);
+    int tracking = attempt(true);
+    if (tracking <= plain)
+      attempt(false);
+    if (std::max(plain, tracking) <= 0)
       return 0;
     promoted.clear();
     for (auto &[key, s] : slots)
@@ -236,13 +368,38 @@ private:
         s.index = promoted.size();
         promoted.push_back(&s);
       }
-    if (promoted.empty()) {
-      if (escaped)
-        reason = escaped;
-      return 0;
-    }
     rewrite();
     return promoted.size();
+  }
+
+  bool trackParked = false;
+
+  /// Analyzes with or without the parked/hidden stack address tracking and
+  /// collects the slots: the number of promotable slots, -1 on failure.
+  int attempt(bool track) {
+    trackParked = track;
+    lat.clear();
+    slots.clear();
+    parkedMemo.clear();
+    parked.clear();
+    escapeFloor = INT64_MAX;
+    escaped = nullptr;
+    if (!track)
+      proven.clear(), tried.clear();
+    analyze();
+    if (track)
+      for (unsigned round = 0; round < 6 && proveHiddenOffsets(); ++round) {
+        lat.clear();
+        analyze();
+      }
+    if (!collectSlots())
+      return -1;
+    int n = 0;
+    for (auto &[key, s] : slots)
+      n += s.promote;
+    if (!n && escaped)
+      reason = escaped;
+    return n;
   }
 
   func::FuncOp fn;
@@ -312,8 +469,12 @@ private:
         return;
       OpBuilder b(call->getContext());
       b.setInsertionPointAfter(call);
+      // stdcall callees pop their arguments too (kraftwerk.pops).
+      int64_t pops = 0;
+      if (auto p = call->getAttrOfType<IntegerAttr>("kraftwerk.pops"))
+        pops = p.getInt();
       Value pushed = arith::ConstantIntOp::create(
-          b, call.getLoc(), arch->callPushBytes, 64);
+          b, call.getLoc(), arch->callPushBytes + pops, 64);
       Value after = arith::AddIOp::create(b, call.getLoc(),
                                           call.getArgs()[sp], pushed);
       res.replaceAllUsesWith(after);
@@ -338,6 +499,60 @@ private:
       return std::nullopt;
     };
     bool isI1 = result.getType().isInteger(1);
+    if (auto it = proven.find(result); it != proven.end())
+      return Lat::sp(it->second);
+    // i386: registers and addresses are the low 32 bits in 64-bit
+    // containers, so every 32-bit operation on esp and every address goes
+    // through truncation and zero extension. The stack does not wrap at
+    // 4 GiB: those keep a stack address one.
+    if (arch->arch == common::Arch::X86_32) {
+      Value in;
+      if (auto t = dyn_cast<arith::TruncIOp>(op);
+          t && t.getType().isInteger(32))
+        in = t.getIn();
+      else if (auto e = dyn_cast<arith::ExtUIOp>(op);
+               e && e.getIn().getType().isInteger(32))
+        in = e.getIn();
+      else if (auto sl = dyn_cast<mach::SliceOp>(op);
+               sl && sl.getOffset() == 0 && result.getType().isInteger(32))
+        in = sl.getInput();
+      else if (auto a = dyn_cast<arith::AndIOp>(op))
+        if (auto k = constOf(a.getRhs()); k && *k == 0xffffffff)
+          in = a.getLhs();
+      if (in) {
+        Lat l = get(in);
+        if (l.kind == Lat::SP || l.kind == Lat::Bottom)
+          return l.kind == Lat::Bottom ? Lat{} : l;
+      }
+    }
+    // Stack realignment (and esp, -16) under a known entry alignment.
+    if (auto a = dyn_cast<arith::AndIOp>(op); a && opts.entryAlign) {
+      auto k = constOf(a.getRhs());
+      Lat l = get(a.getLhs());
+      if (k && *k < 0 && uint64_t(-*k) <= opts.entryAlign &&
+          llvm::isPowerOf2_64(uint64_t(-*k))) {
+        if (l.kind == Lat::Bottom)
+          return {};
+        if (l.kind == Lat::SP)
+          return Lat::sp(((opts.entryBias + l.off) & *k) - opts.entryBias);
+      }
+    }
+    // A stack address times (or divided by) a value not known at lift time
+    // is a hash, not an address: no pointer encoding inverts a runtime
+    // multiplier (obfuscators mix the frame address into checksums).
+    if (trackParked && isa<arith::MulIOp, arith::DivUIOp, arith::DivSIOp,
+                           arith::RemUIOp, arith::RemSIOp>(op)) {
+      Value l = op->getOperand(0), r = op->getOperand(1);
+      if (!constOf(l) && !constOf(r) &&
+          (get(l).kind == Lat::NotSP || get(r).kind == Lat::NotSP))
+        return {Lat::NotSP};
+    }
+    // A runtime value minus a stack address (key - &local) is a hash too:
+    // addressing adds offsets to the address, it never negates it.
+    if (auto sub = dyn_cast<arith::SubIOp>(op); sub && trackParked)
+      if (!constOf(sub.getLhs()) && get(sub.getLhs()).kind == Lat::NotSP &&
+          get(sub.getRhs()).kind == Lat::SP)
+        return {Lat::NotSP};
     if (isa<arith::AddIOp, arith::SubIOp>(op)) {
       Lat a = get(op->getOperand(0)), b = get(op->getOperand(1));
       if (a.kind == Lat::Bottom || b.kind == Lat::Bottom)
@@ -350,7 +565,15 @@ private:
         if (auto k = constOf(op->getOperand(0)))
           return Lat::sp(b.off + *k);
     }
-    // Loads read memory; a stored SP value makes the pass give up.
+    // A pointer-sized load from a stack slot: what the stores that reach
+    // it wrote (a stack address parked in the frame, often encoded as
+    // rsp + key and decoded after the reload, stays tracked).
+    if (auto ld = dyn_cast<mach::LoadOp>(op); ld && trackParked)
+      if (result.getType().isInteger(8 * arch->pointerBytes))
+        if (Lat a = get(ld.getAddr()); a.kind == Lat::SP)
+          return slotValue(ld.getMem(), a.off, arch->pointerBytes);
+    // Other loads read memory no tracked stack address was stored to (a
+    // stored one is an escape, see collectSlots).
     if (isa<mach::LoadOp, mach::CallOp, mach::OpaqueOp, mach::SyscallOp>(op))
       return {Lat::NotSP};
     bool tainted = false, pending = false;
@@ -366,10 +589,181 @@ private:
     return {Lat::NotSP};
   }
 
+  /// Values proven to be entry sp + constant (proveStackOffset), and the
+  /// ones tried.
+  DenseMap<Value, int64_t> proven;
+  DenseSet<Value> tried;
+
+  /// Tries the prover on untracked stack-derived values where they leave
+  /// arithmetic (stored, passed, used as an address, merged); true if one
+  /// was proven.
+  bool proveHiddenOffsets() {
+    if (!opts.proveStackOffset || opts.convention == Convention::None ||
+        arch->arch == common::Arch::X86_32) // Win32: 4-byte alignment only
+      return false;
+    int64_t bias = arch->arch == common::Arch::AArch64 ? 0 : -8;
+    auto leafKind = [&](Value leaf, int64_t &off) {
+      Lat l = get(leaf);
+      if (l.kind == Lat::SP) {
+        off = l.off;
+        return 1;
+      }
+      return l.kind == Lat::NotSP ? 0 : 2;
+    };
+    auto arithmetic = [](Operation *u) {
+      return isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::AndIOp,
+                 arith::OrIOp, arith::XOrIOp, arith::ShLIOp, arith::ShRUIOp,
+                 arith::ShRSIOp, arith::ExtUIOp, arith::ExtSIOp,
+                 arith::TruncIOp, arith::SelectOp, arith::CmpIOp>(u);
+    };
+    bool any = false;
+    unsigned budget = 4000;
+    fn.walk([&](Operation *op) {
+      if (!budget)
+        return;
+      for (Value r : op->getResults()) {
+        if (!r.getType().isInteger(64) || get(r).kind != Lat::Top ||
+            !arithmetic(op) || !tried.insert(r).second)
+          continue;
+        bool leaves = llvm::any_of(r.getUsers(), [&](Operation *u) {
+          return !arithmetic(u);
+        });
+        if (!leaves)
+          continue;
+        --budget;
+        if (auto off = opts.proveStackOffset(r, leafKind, bias)) {
+          proven[r] = *off;
+          any = true;
+        }
+      }
+    });
+    return any;
+  }
+
+  /// Slots [off, off + size) some store may have written a stack address
+  /// to (its value is SP, Top or not known yet), from the current lattice.
+  std::vector<std::pair<int64_t, int64_t>> spStores;
+  DenseMap<std::pair<Value, int64_t>, Lat> slotMemo;
+
+  void collectSPStores() {
+    spStores.clear();
+    fn.walk([&](mach::StoreOp st) {
+      Lat v = get(st.getValue());
+      if (v.kind == Lat::NotSP)
+        return;
+      Lat a = get(st.getAddr());
+      if (a.kind != Lat::SP)
+        return; // stored elsewhere: an escape, collectSlots decides
+      spStores.push_back(
+          {a.off, a.off + st.getValue().getType().getIntOrFloatBitWidth() / 8});
+    });
+  }
+
+  /// The lattice value of the `size` bytes at rsp+off in memory state
+  /// `tok`: the meet over the stores that can reach it (walking back past
+  /// disjoint stores, stores through non-stack addresses, calls that cannot
+  /// write the slot, and merges). The entry memory holds no stack address
+  /// of this frame.
+  Lat slotValue(Value tok0, int64_t off, unsigned size) {
+    int64_t lo = off, hi = off + size;
+    bool maySP = false;
+    for (auto &[a, b] : spStores)
+      if (a < hi && lo < b)
+        maySP = true;
+    if (!maySP)
+      return {Lat::NotSP};
+    if (auto it = slotMemo.find({tok0, off}); it != slotMemo.end())
+      return it->second;
+    Lat result;
+    SmallVector<Value> work{tok0};
+    DenseSet<Value> seen;
+    while (!work.empty()) {
+      Value tok = work.pop_back_val();
+      if (!seen.insert(tok).second)
+        continue;
+      if (seen.size() > 20000) {
+        result = {Lat::Top};
+        break;
+      }
+      if (auto arg = dyn_cast<BlockArgument>(tok)) {
+        Block *blk = arg.getOwner();
+        if (blk->isEntryBlock()) {
+          result = meet(result, {Lat::NotSP});
+          continue;
+        }
+        for (auto pit = blk->pred_begin(); pit != blk->pred_end(); ++pit) {
+          auto br = dyn_cast<BranchOpInterface>((*pit)->getTerminator());
+          Value in = br ? br.getSuccessorOperands(pit.getSuccessorIndex())
+                              [arg.getArgNumber()]
+                        : Value();
+          if (!in) {
+            result = {Lat::Top};
+            break;
+          }
+          work.push_back(in);
+        }
+        continue;
+      }
+      Operation *d = tok.getDefiningOp();
+      if (auto st = dyn_cast<mach::StoreOp>(d)) {
+        Lat sa = get(st.getAddr());
+        if (sa.kind == Lat::SP) {
+          int64_t slo = sa.off,
+                  shi = sa.off +
+                        st.getValue().getType().getIntOrFloatBitWidth() / 8;
+          if (hi <= slo || shi <= lo) {
+            work.push_back(st.getMem());
+            continue;
+          }
+          if (slo == lo && shi == hi) {
+            result = meet(result, get(st.getValue()));
+            continue;
+          }
+          result = {Lat::Top}; // partial overlap
+          break;
+        }
+        if (sa.kind == Lat::NotSP) {
+          work.push_back(st.getMem()); // cannot reach the private frame
+          continue;
+        }
+        if (sa.kind == Lat::Bottom)
+          continue; // not known yet: a later round sees it
+        result = {Lat::Top};
+        break;
+      }
+      if (auto call = dyn_cast<mach::CallOp>(d)) {
+        // The callee's frame lies below its rsp; it may write its argument
+        // area. Above that the slot is out of its reach.
+        Lat at = get(call.getArgs()[sp]);
+        if (at.kind == Lat::SP && lo >= at.off + argArea()) {
+          work.push_back(memOperand(call));
+          continue;
+        }
+        if (at.kind == Lat::Bottom)
+          continue;
+        result = meet(result, {Lat::NotSP}); // clobbered or rewritten
+        if (at.kind != Lat::SP)
+          result = {Lat::Top};
+        continue;
+      }
+      result = {Lat::Top}; // syscalls, opaque operations
+      break;
+    }
+    // Not one tracked address (a pointer variable that may point into the
+    // frame or elsewhere): read as before, as memory; the stores of stack
+    // addresses there are escapes then (parkedPointerTracked).
+    if (result.kind == Lat::Top)
+      result = {Lat::NotSP};
+    slotMemo[{tok0, off}] = result;
+    return result;
+  }
+
   void analyze() {
     bool changed = true;
     for (unsigned iter = 0; changed && iter < 1000; ++iter) {
       changed = false;
+      collectSPStores();
+      slotMemo.clear();
       auto update = [&](Value v, Lat l) {
         auto [it, inserted] = lat.try_emplace(v, l);
         if (!inserted && it->second == l)
@@ -523,6 +917,38 @@ private:
     return false;
   }
 
+  /// Whether a stack address stored to the 8-byte slot at rsp+lo stays
+  /// tracked: every load of those bytes reads exactly the slot and gets a
+  /// tracked stack address (slotValue), and no callee's argument area
+  /// covers it.
+  bool parkedPointerTracked(int64_t lo) {
+    if (!parkedMemo.count(lo)) {
+      bool ok = true;
+      fn.walk([&](Operation *op) {
+        if (!ok)
+          return;
+        if (auto ld = dyn_cast<mach::LoadOp>(op)) {
+          Lat a = get(ld.getAddr());
+          int64_t n = ld.getType().getIntOrFloatBitWidth() / 8;
+          int64_t pb = arch->pointerBytes;
+          if (a.kind == Lat::SP && a.off < lo + pb && lo < a.off + n &&
+              (a.off != lo || n != pb || get(ld.getResult()).kind != Lat::SP))
+            ok = false;
+        } else if (auto call = dyn_cast<mach::CallOp>(op)) {
+          Lat at = get(call.getArgs()[sp]);
+          if (at.kind != Lat::SP || lo < at.off + argArea())
+            ok = false;
+        } else if (isa<mach::SyscallOp, mach::OpaqueOp>(op)) {
+          ok = false;
+        }
+      });
+      parkedMemo[lo] = ok;
+    }
+    return parkedMemo[lo];
+  }
+  std::map<int64_t, bool> parkedMemo;
+  std::vector<std::pair<int64_t, int64_t>> parked; // slot, stored offset
+
   /// Collects the slots and checks that the frame does not escape.
   bool collectSlots() {
     bool ok = true;
@@ -537,7 +963,12 @@ private:
     // pointer arithmetic), so slots from c up are left in memory.
     auto escape = [&](Lat l, const char *why) {
       if (l.kind == Lat::SP) {
-        escapeFloor = std::min(escapeFloor, l.off);
+        // Far outside any frame: an encoded address (rsp + key) that can be
+        // decoded to any slot.
+        int64_t off = l.off < -(int64_t(1) << 24) || l.off > (int64_t(1) << 24)
+                          ? INT64_MIN
+                          : l.off;
+        escapeFloor = std::min(escapeFloor, off);
         escaped = why;
       } else if (l.kind != Lat::NotSP) {
         fail(why);
@@ -569,14 +1000,33 @@ private:
             access(st.getAddr(), st.getValue().getType());
             return;
           }
+          if (trackParked && hi - lo == arch->pointerBytes &&
+              parkedPointerTracked(lo)) {
+            // Private unless outside code can reach the slot (checked
+            // against the final escape floor below).
+            parked.push_back({lo, get(st.getValue()).off});
+            access(st.getAddr(), st.getValue().getType());
+            return;
+          }
         }
         static const bool debug = getenv("KRAFTWERK_PROMOTE_DEBUG") != nullptr;
+        if (debug && get(st.getValue()).kind == Lat::Top) {
+          std::string at;
+          llvm::raw_string_ostream os(at);
+          op->getLoc().print(os);
+          llvm::errs() << "promote: untracked stack-derived value stored at "
+                       << at << "\n";
+        }
         if (debug && get(st.getValue()).kind == Lat::SP) {
           std::string at;
           llvm::raw_string_ostream os(at);
           op->getLoc().print(os);
+          Lat d = get(st.getAddr());
           llvm::errs() << "promote: stack address rsp" << get(st.getValue()).off
-                       << " stored at " << at << "\n";
+                       << " stored at " << at << " to "
+                       << (d.kind == Lat::SP ? "rsp" + std::to_string(d.off)
+                                             : std::string("non-stack"))
+                       << "\n";
         }
         escape(get(st.getValue()), "stack address stored to memory");
         access(st.getAddr(), st.getValue().getType());
@@ -593,6 +1043,20 @@ private:
     });
     if (!ok)
       return false;
+    // A parked stack address in a slot that escaped memory covers (a
+    // callee reaches the object holding it) escapes itself.
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (auto [slot, value] : parked)
+        if (slot + int64_t(arch->pointerBytes) > escapeFloor &&
+            value < escapeFloor) {
+          escapeFloor = value < -(int64_t(1) << 24) || value > (int64_t(1) << 24)
+                            ? INT64_MIN
+                            : value;
+          escaped = "stack address stored to memory";
+          changed = true;
+        }
+    }
     markSaveSlots();
     static const bool debug = getenv("KRAFTWERK_PROMOTE_DEBUG") != nullptr;
     // Overlapping accesses form regions. A region whose widest access
@@ -1000,14 +1464,22 @@ struct PromoteStackPass
 
   PromoteStackPass() = default;
   PromoteStackPass(const PromoteStackPass &other)
-      : PassWrapper(other), onResult(other.onResult) {}
+      : PassWrapper(other), onResult(other.onResult),
+        proveStackOffset(other.proveStackOffset),
+        entryAlign(other.entryAlign), entryBias(other.entryBias) {}
   explicit PromoteStackPass(const PromoteStackOptions &o) {
     convention = common::conventionName(o.convention).str();
     stackArgBytes = o.stackArgBytes;
     onResult = o.onResult;
+    proveStackOffset = o.proveStackOffset;
+    entryAlign = o.entryAlign;
+    entryBias = o.entryBias;
   }
 
   std::function<void(StringRef, StringRef, unsigned)> onResult;
+  decltype(PromoteStackOptions::proveStackOffset) proveStackOffset;
+  unsigned entryAlign = 0;
+  int64_t entryBias = 0;
 
   StringRef getArgument() const override { return "x86-promote-stack"; }
   StringRef getDescription() const override {
@@ -1032,7 +1504,8 @@ struct PromoteStackPass
       getOperation().emitError("unknown convention '") << convention << "'";
       return signalPassFailure();
     }
-    PromoteStackOptions o{*conv, stackArgBytes, onResult};
+    PromoteStackOptions o{*conv, stackArgBytes, onResult, entryAlign,
+                          entryBias, proveStackOffset};
     Promoter(getOperation(), o).run();
   }
 };
