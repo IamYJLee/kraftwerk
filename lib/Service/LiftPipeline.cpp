@@ -1,6 +1,7 @@
 //===- LiftPipeline.cpp - Lift a function into all output views -----------===//
 
 #include "kraftwerk/Service/LiftPipeline.h"
+#include "kraftwerk/Support/Copyright.h"
 #include "kraftwerk/Service/Prototypes.h"
 #include "kraftwerk/Service/JNI.h"
 #include "kraftwerk/Service/PseudoC.h"
@@ -322,6 +323,8 @@ TextView printLLVM(llvm::Module &m, uint64_t base) {
   LineMarker marker(map);
   m.print(os, &marker);
   TextView view;
+  view.text = std::string("; ") + kraftwerk::kCopyright + "\n";
+  view.lineAddrs.push_back(0);
   llvm::SmallVector<llvm::StringRef> lines;
   llvm::StringRef(text).split(lines, '\n');
   for (llvm::StringRef l : lines) {

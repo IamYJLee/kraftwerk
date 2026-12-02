@@ -9,6 +9,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "kraftwerk/Dialect/Mach/FlagSemantics.h"
+#include "kraftwerk/Support/Copyright.h"
 #include "kraftwerk/Dialect/Mach/MachOps.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -280,7 +281,9 @@ struct Checker {
 } // namespace
 
 int main(int argc, char **argv) {
-  llvm::cl::ParseCommandLineOptions(argc, argv, "mach flag differential test");
+  kraftwerk::installCopyrightVersion();
+  llvm::cl::ParseCommandLineOptions(
+      argc, argv, kraftwerk::withCopyright("mach flag differential test").c_str());
   Checker checker;
   for (uint32_t k = 0; k <= getMaxEnumValForFlagOp(); ++k)
     for (unsigned w : {8u, 16u, 32u, 64u})

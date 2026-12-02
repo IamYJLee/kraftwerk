@@ -10,6 +10,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "kraftwerk/Service/Analysis.h"
+#include "kraftwerk/Support/Copyright.h"
 #include "kraftwerk/Service/DexSession.h"
 #include "kraftwerk/Service/DexTools.h"
 #include "kraftwerk/Service/JNI.h"
@@ -2842,7 +2843,9 @@ json::Object liftResultJson(const Job &job) {
 
 int main(int argc, char **argv) {
   llvm::InitLLVM init(argc, argv);
-  llvm::cl::ParseCommandLineOptions(argc, argv, "Kraftwerk Studio server\n");
+  kraftwerk::installCopyrightVersion();
+  llvm::cl::ParseCommandLineOptions(
+      argc, argv, kraftwerk::withCopyright("Kraftwerk Studio server\n").c_str());
   initializeLiftPipeline();
   state.agent.endpoint = llmEndpoint;
   state.agent.model = llmModel;
@@ -3034,6 +3037,7 @@ int main(int argc, char **argv) {
   if (host != "127.0.0.1" && host != "localhost" && host != "::1")
     llvm::errs() << "warning: listening on " << host
                  << "; the API can read any file this user can read\n";
+  llvm::outs() << kraftwerk::kCopyright << "\n";
   llvm::outs() << "Kraftwerk Studio on http://" << host << ":" << port
                << (web.empty() ? " (frontend not built)" : "") << "\n";
   llvm::outs().flush();

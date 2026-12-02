@@ -19,13 +19,13 @@ Kraftwerk (formerly Heber) is an MLIR-based x86-64 lifter for obfuscated code. M
    ninja -C build && ninja -C build check-kraftwerk
    ```
    Without `-DKRAFTWERK_SIMBA_DIR` everything builds; `--mba` and the 2 SiMBA tests are then unavailable/unsupported.
-2. The Kraftwerk repo has no remote yet (the user has not given a URL; "public or private" is still open). SiMBA's `core-library` branch is pushed.
+2. The Kraftwerk repo is at https://github.com/pgarba/kraftwerk (private for now, `main`). SiMBA: `core-library` is pushed to the repo's `main` directly (no pull requests).
 
 ## Where things are
 
 | What | Where |
 | --- | --- |
-| Kraftwerk repo | `/home/adam/github/kraftwerk`; no remote. `main` has the native lifter; branch `android-dex` (checked out at the end of session 7) adds the DEX front end on top (`2ab787c`, `24b6f93`). Check `git log` for later commits |
+| Kraftwerk repo | `/home/adam/github/kraftwerk`; remote `origin` = github.com/pgarba/kraftwerk (private). `main` has the native lifter; branch `android-dex` (checked out at the end of session 7) adds the DEX front end on top (`2ab787c`, `24b6f93`). Check `git log` for later commits |
 | Design (condensed) | `docs/design.md` in this repo |
 | Design (full doc with architecture diagram) | https://claude.ai/artifact/HaHNcdfXtfwWDU4ZGqcJif (private Claude Doc; still says Heber) |
 | SiMBA core library | worktree `/home/adam/github/simba-core`, branch `core-library` (commits 31ac437 SiMBACore + tree API, 18ab60c algebraic prover + import, 33f7768 Silence/ScopedSimplifierChoice, fc0528e thread safety), pushed to `github.com/pgarba/SiMBA-`; no pull request opened |
@@ -36,6 +36,8 @@ Kraftwerk (formerly Heber) is an MLIR-based x86-64 lifter for obfuscated code. M
 | Test corpora | LLVM tools in `/home/adam/llvm/23.1.6/install/bin` (ELF, symbols); Windows binaries under `/home/adam/Games` (e.g. `ea-app/drive_c/Program Files/Electronic Arts/EA Desktop/EA Desktop/Qt5Core.dll`); the four protected samples (NDA) in Saturn's `tests/` folder (see "PE corpus") |
 
 ## Rules carried over
+
+- Branding: every tool, the Studio UI and generated output carry "Kraftwerk™ © 2026 Peter Garba" (`include/kraftwerk/Support/Copyright.h`, `web/src/components/Logo.tsx`); the logo is `docs/images/logo.svg` (= `web/public/logo.svg`).
 
 - **NDA:** the VM samples are under NDA. Never put the protector's name or sample names in commits, code, docs or test names in any public repo, Kraftwerk included. Use neutral names such as `sample-low`/`sample-high`. Private samples go in `corpus-private/`, which is gitignored.
 - Commit only when the user asks. End messages with the attribution lines the session provides.

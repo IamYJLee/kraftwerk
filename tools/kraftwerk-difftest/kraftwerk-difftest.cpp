@@ -29,6 +29,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "A64Difftest.h"
+#include "kraftwerk/Support/Copyright.h"
 #include "kraftwerk/Conversion/Passes.h"
 #include "kraftwerk/Dialect/Mach/MachDialect.h"
 #include "kraftwerk/Support/BinaryImage.h"
@@ -2405,7 +2406,9 @@ int runForms(mlir::MLIRContext &ctx) {
 
 int main(int argc, char **argv) {
   InitLLVM init(argc, argv);
-  cl::ParseCommandLineOptions(argc, argv, "Kraftwerk differential tester\n");
+  kraftwerk::installCopyrightVersion();
+  cl::ParseCommandLineOptions(
+      argc, argv, kraftwerk::withCopyright("Kraftwerk differential tester\n").c_str());
   InitializeNativeTarget();
   InitializeNativeTargetAsmPrinter();
 

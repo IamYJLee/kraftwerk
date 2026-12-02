@@ -14,6 +14,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "kraftwerk/Conversion/JIRToC.h"
+#include "kraftwerk/Support/Copyright.h"
 #include "kraftwerk/Dex/Apk.h"
 #include "kraftwerk/Dex/DexDump.h"
 #include "kraftwerk/Dialect/Dex/DexOps.h"
@@ -187,7 +188,9 @@ static int liftProgram(mlir::MLIRContext &ctx, StringRef path) {
 
 int main(int argc, char **argv) {
   InitLLVM init(argc, argv);
-  cl::ParseCommandLineOptions(argc, argv, "Kraftwerk DEX tool\n");
+  kraftwerk::installCopyrightVersion();
+  cl::ParseCommandLineOptions(
+      argc, argv, kraftwerk::withCopyright("Kraftwerk DEX tool\n").c_str());
   mlir::MLIRContext ctx;
   ctx.getOrLoadDialect<DexDialect>();
   int rc = 0;

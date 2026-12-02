@@ -256,6 +256,31 @@ Dispatcher work (session 9), in the order it was found necessary:
   predecessors, values that are call results on some edges (x6, x13 after
   blr) and entry values. Exact sets need the dispatcher duplicated per
   incoming case (path sensitivity), the next step.
+- Later in session 9 (KRAFTWERK_VSA_DEBUG / KRAFTWERK_VSA_TRACE=ADDR /
+  KRAFTWERK_RESOLVE_TARGETS print failures, chains and decisions):
+  - A select is the union of its values whatever its condition: the value
+    sets no longer follow the condition (`cmp x1, #0; cinc w8, w8, eq` on an
+    argument picks one of two table entries). The jumps of the shared
+    dispatch table now get their exact two targets instead of the whole
+    table: vdfut768ig lifts 33,418 instructions (78,118 before: entries
+    meant for other jumps, such as the middle of the jump's own block,
+    entered code at false points) and 163 unresolved jumps (194), in 25 s
+    instead of 51 s without --mba (2 min instead of 5.5 with it).
+  - Stack loads in value sets: a load from entry sp + c takes the values
+    of the stores to that slot along the memory token (merges, back edges
+    of sp, stores to other slots); a call, an overlapping store or the
+    entry state stops it. Stores through pointers not derived from sp are
+    assumed not to hit the slot, so such sets give targets but never a
+    complete set (the jump keeps its fallback). mach.concat is evaluated.
+  - What is left is not a merge that path sensitivity would undo: the
+    traced chains end in a 256-byte table on the stack filled and swapped
+    by an RC4-like loop (`ldrb w16, [x13, x12]; strb w15, [x13, x12]` at
+    0x9AFE0) from which the dispatcher derives its state. Statically that
+    is a key-dependent value; if the key is constant, concrete emulation
+    from the entry (as a source of extra targets, the jump keeping its
+    fallback) is the way to reach the rest. FunctionEmulator is x86-only so
+    far; calls out of the function (some states come from call results)
+    are the open design question.
 The AArch64 difftest maps pages below vm.mmap_min_addr (shared objects
 linked at 0) in Unicorn only.
 

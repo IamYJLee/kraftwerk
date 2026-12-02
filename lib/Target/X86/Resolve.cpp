@@ -383,6 +383,14 @@ public:
   /// results, writable memory) contribute nothing instead of failing, so
   /// the set holds what the computable paths give (not complete).
 
+  /// The stack pointer's state index: loads from entry sp + c then take the
+  /// values stored there (stackSources).
+  void setStackPointer(unsigned idx) { spIdx = int(idx); }
+  /// The set of `v` relied on forwarding a stack load past stores through
+  /// pointers not derived from sp (assumed not to hit the slot): good for
+  /// targets, not for a complete set.
+  bool isApprox(Value v) const { return approxKnown.count(v); }
+
   std::optional<std::vector<APInt>> of(Value v) {
     if (failedOnce.count(v))
       return std::nullopt;
@@ -448,7 +456,24 @@ public:
         return fail(v, why);
       }
       if (auto ld = dyn_cast<mach::LoadOp>(op)) {
+        // A stack slot: the values stored there.
+        bool assumed = false;
+        if (auto srcs = stackSources(ld, assumed)) {
+          stackSrc[x] = *srcs;
+          if (assumed)
+            approxLoads.insert(x);
+          for (Value src : *srcs)
+            push(src, x);
+          continue;
+        }
         push(ld.getAddr(), x); // not the memory token
+        continue;
+      }
+      // A select is the union of its two values whatever the condition
+      // (`cinc w8, w8, eq` on an argument picks one of two table entries).
+      if (auto sel = dyn_cast<arith::SelectOp>(op)) {
+        push(sel.getTrueValue(), x);
+        push(sel.getFalseValue(), x);
         continue;
       }
       for (Value o : op->getOperands())
@@ -479,8 +504,14 @@ public:
       if (!changed)
         break;
     }
+    bool approx = false;
     for (Value x : slice)
+      approx |= approxLoads.count(x) || approxKnown.count(x);
+    for (Value x : slice) {
       known.try_emplace(x, sets[x]);
+      if (approx)
+        approxKnown.insert(x);
+    }
     return sets[v];
   }
 
@@ -488,6 +519,151 @@ private:
   const BinaryImage &image;
   unsigned maxValues;
   bool partial;
+  int spIdx = -1;
+  llvm::DenseMap<Value, SmallVector<Value, 4>> stackSrc;
+  llvm::DenseSet<Value> approxLoads, approxKnown;
+
+  /// Entry sp + offset, through additions of constants and merges that
+  /// agree (back edges that bring the merged value around do not count).
+  std::optional<int64_t> spOffset(Value a) {
+    llvm::DenseSet<Value> visiting;
+    bool cycle = false;
+    return spOffsetRec(a, visiting, cycle);
+  }
+  std::optional<int64_t> spOffsetRec(Value a, llvm::DenseSet<Value> &visiting,
+                                     bool &cycle) {
+    if (spIdx < 0 || visiting.size() > 256)
+      return std::nullopt;
+    if (auto arg = dyn_cast<BlockArgument>(a)) {
+      Block *blk = arg.getOwner();
+      if (blk->isEntryBlock())
+        return arg.getArgNumber() == unsigned(spIdx)
+                   ? std::optional<int64_t>(0)
+                   : std::nullopt;
+      if (!visiting.insert(a).second) {
+        cycle = true; // agrees with whatever the other edges say
+        return std::nullopt;
+      }
+      std::optional<int64_t> off;
+      for (auto it = blk->pred_begin(); it != blk->pred_end(); ++it) {
+        auto br = dyn_cast<BranchOpInterface>((*it)->getTerminator());
+        if (!br)
+          return std::nullopt;
+        Value in = br.getSuccessorOperands(it.getSuccessorIndex())
+                       [arg.getArgNumber()];
+        if (!in)
+          return std::nullopt;
+        bool c = false;
+        auto o = spOffsetRec(in, visiting, c);
+        if (!o) {
+          if (c)
+            continue; // a back edge
+          if (trace) {
+            llvm::errs() << "    sp: incoming not sp-based: ";
+            if (Operation *d = in.getDefiningOp())
+              llvm::errs() << d->getName().getStringRef();
+            else
+              llvm::errs() << "block arg";
+            llvm::errs() << "\n";
+          }
+          return std::nullopt;
+        }
+        if (off && *off != *o) {
+          if (trace)
+            llvm::errs() << "    sp: merge of offsets " << *off << " and " << *o << "\n";
+          return std::nullopt;
+        }
+        off = o;
+      }
+      if (!off)
+        cycle = true; // only back edges here: the outer merge decides
+      return off;
+    }
+    Operation *d = a.getDefiningOp();
+    APInt k;
+    if (auto add = dyn_cast_or_null<arith::AddIOp>(d))
+      if (matchPattern(add.getRhs(), m_ConstantInt(&k))) {
+        auto o = spOffsetRec(add.getLhs(), visiting, cycle);
+        return o ? std::optional<int64_t>(*o + k.getSExtValue()) : std::nullopt;
+      }
+    if (auto sub = dyn_cast_or_null<arith::SubIOp>(d))
+      if (matchPattern(sub.getRhs(), m_ConstantInt(&k))) {
+        auto o = spOffsetRec(sub.getLhs(), visiting, cycle);
+        return o ? std::optional<int64_t>(*o - k.getSExtValue()) : std::nullopt;
+      }
+    return std::nullopt;
+  }
+
+  /// The stores to the stack slot a load reads, along its memory token:
+  /// through merges, past stores to other slots; a call, an overlapping
+  /// store or the entry state ends it (no set). Stores through pointers not
+  /// derived from sp are passed (`assumed`).
+  std::optional<SmallVector<Value, 4>> stackSources(mach::LoadOp ld,
+                                                    bool &assumed) {
+    auto why = [&](const char *r, Operation *at = nullptr) {
+      if (trace) {
+        llvm::errs() << "    stack slot: " << r;
+        if (at)
+          if (auto a = addrOf(at->getLoc()))
+            llvm::errs() << " at 0x" << llvm::utohexstr(*a);
+        if (at)
+          llvm::errs() << " (" << at->getName().getStringRef() << ")";
+        llvm::errs() << "\n";
+      }
+      return std::nullopt;
+    };
+    auto c = spOffset(ld.getAddr());
+    if (!c)
+      return why("address not sp + constant", ld);
+    unsigned w = ld.getType().getIntOrFloatBitWidth() / 8;
+    SmallVector<Value, 4> out;
+    SmallVector<Value> work{ld.getMem()};
+    llvm::DenseSet<Value> seen;
+    while (!work.empty()) {
+      Value m = work.pop_back_val();
+      if (!seen.insert(m).second)
+        continue;
+      if (seen.size() > 4096)
+        return why("too many memory states");
+      if (auto arg = dyn_cast<BlockArgument>(m)) {
+        Block *blk = arg.getOwner();
+        if (blk->isEntryBlock())
+          return why("reaches the entry state");
+        for (auto it = blk->pred_begin(); it != blk->pred_end(); ++it) {
+          auto br = dyn_cast<BranchOpInterface>((*it)->getTerminator());
+          if (!br)
+            return std::nullopt;
+          Value in = br.getSuccessorOperands(it.getSuccessorIndex())
+                         [arg.getArgNumber()];
+          if (!in)
+            return std::nullopt;
+          work.push_back(in);
+        }
+        continue;
+      }
+      auto st = m.getDefiningOp<mach::StoreOp>();
+      if (!st)
+        return why("memory from", m.getDefiningOp()); // a call, ...
+      unsigned sw = st.getValue().getType().getIntOrFloatBitWidth() / 8;
+      if (auto o = spOffset(st.getAddr())) {
+        if (*o == *c && sw == w) {
+          if (!llvm::is_contained(out, st.getValue()))
+            out.push_back(st.getValue());
+          continue;
+        }
+        if (*o + int64_t(sw) <= *c || *c + int64_t(w) <= *o) {
+          work.push_back(st.getMem());
+          continue;
+        }
+        return why("partly overlapping store", st);
+      }
+      assumed = true;
+      work.push_back(st.getMem());
+    }
+    if (out.empty())
+      return std::nullopt;
+    return out;
+  }
   llvm::DenseSet<Value> unknownLeaf; // partial mode: contributes nothing
   llvm::DenseSet<Value> failedOnce;
   llvm::DenseMap<Value, std::vector<APInt>> known;
@@ -542,7 +718,7 @@ public:
                arith::AndIOp, arith::OrIOp, arith::XOrIOp, arith::ShLIOp,
                arith::ShRUIOp, arith::ShRSIOp, arith::ExtUIOp, arith::ExtSIOp,
                arith::TruncIOp, arith::SelectOp, arith::CmpIOp, mach::SliceOp,
-               mach::InsertOp, mach::LoadOp>(op);
+               mach::InsertOp, mach::LoadOp, mach::ConcatOp>(op);
   }
 
   static void add(std::vector<APInt> &out, const APInt &x) {
@@ -585,6 +761,12 @@ public:
       return out.size() <= maxValues;
     }
     if (auto ld = dyn_cast<mach::LoadOp>(op)) {
+      if (auto it = stackSrc.find(x); it != stackSrc.end()) {
+        for (Value src : it->second)
+          for (const APInt &k : get(src))
+            add(out, k);
+        return out.size() <= maxValues;
+      }
       for (const APInt &a : get(ld.getAddr())) {
         ArrayRef<uint8_t> bytes = image.readOnlyBytes(a.getZExtValue(), w / 8);
         if ((bytes.size() != w / 8 || w % 8) && partial)
@@ -623,6 +805,28 @@ public:
           add(out, f(x, y));
       return out.size() <= maxValues;
     };
+    if (auto cat = dyn_cast<mach::ConcatOp>(op)) {
+      // Every combination of the parts (the first in the low bits).
+      std::vector<APInt> acc{APInt(w, 0)};
+      unsigned off = 0;
+      for (Value part : cat.getParts()) {
+        const auto &ps = get(part);
+        if (acc.size() * ps.size() > 16 * maxValues)
+          return false;
+        std::vector<APInt> next;
+        for (const APInt &a : acc)
+          for (const APInt &p : ps) {
+            APInt r = a;
+            r.insertBits(p, off);
+            add(next, r);
+          }
+        acc = std::move(next);
+        off += part.getType().getIntOrFloatBitWidth();
+      }
+      for (const APInt &k : acc)
+        add(out, k);
+      return out.size() <= maxValues;
+    }
     if (auto ins = dyn_cast<mach::InsertOp>(op)) {
       unsigned off = ins.getOffset();
       return binary(ins.getValue(), ins.getDest(),
@@ -699,7 +903,7 @@ public:
         }
         if (!out.empty()) {
           if (complete)
-            *complete = allCode;
+            *complete = allCode && !vs->isApprox(target);
           isTable = set->size() > 1;
           return out;
         }
@@ -1420,6 +1624,10 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
     RangeAnalysis ra(*fn, image);
     ValueSets vs(image);
     ValueSets partialVs(image, 256, /*partial=*/true);
+    if (const common::ArchInfo *ai = common::archOf(*fn)) {
+      vs.setStackPointer(ai->spIdx);
+      partialVs.setStackPointer(ai->spIdx);
+    }
     static const bool usePartial = !getenv("KRAFTWERK_NO_PARTIAL_VSA");
     std::set<uint64_t> completeNow;
     for (Block *blk : live) {
@@ -1474,6 +1682,14 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
         }
       if (targets.empty())
         continue;
+      if (getenv("KRAFTWERK_RESOLVE_TARGETS")) {
+        llvm::errs() << "targets 0x" << llvm::utohexstr(*at)
+                     << (isComplete ? " complete" : isTable ? " table" : "")
+                     << ":";
+        for (uint64_t t : targets)
+          llvm::errs() << " " << llvm::utohexstr(t);
+        llvm::errs() << "\n";
+      }
       if (isComplete) {
         completeNow.insert(*at);
         --leftReachable; // its default goes away in the final lift

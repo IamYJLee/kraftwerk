@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { COPYRIGHT, Logo } from './Logo';
 import { api, type RecentFile } from '../api';
 import { PANES, showPane, resetLayout } from '../App';
 import { cancelAnalysis, clearLiftCache, loadSession, setStatus, startAnalysis } from '../store';
@@ -17,7 +18,7 @@ export function Toolbar() {
 
   return (
     <div className="toolbar">
-      <span className="brand">⚡ Kraftwerk Studio</span>
+      <span className="brand" title={COPYRIGHT}><Logo size={18} />Kraftwerk <span className="brand-sub">Studio</span><sup>™</sup></span>
       <button className="btn" onClick={() => setState({ dialog: { kind: 'open' } })}>Open…</button>
       <select value="" title="Recently opened binaries" disabled={!recent.length}
               onChange={async (e) => {

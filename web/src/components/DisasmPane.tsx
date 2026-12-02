@@ -1,3 +1,4 @@
+import { Splash } from './Logo';
 // Linear disassembly around the cursor: function headers, names,
 // loc_ labels for jump targets, clickable branch targets and references,
 // comments, and a marker for instructions present in the current lift.
@@ -313,7 +314,7 @@ export function DisasmPane() {
     if (e.key === 'ArrowDown' && i + 40 > insns.length) loadMore();
   };
 
-  if (!session) return <div className="pane"><div className="empty">Open a binary to start.</div></div>;
+  if (!session) return <div className="pane"><Splash hint="Open a binary to start." /></div>;
 
   return (
     <div className="pane">

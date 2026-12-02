@@ -1,3 +1,4 @@
+import { COPYRIGHT } from './components/Logo';
 import { useEffect, useRef } from 'react';
 import { DockviewReact, type DockviewApi, type DockviewReadyEvent, type IDockviewPanelProps } from 'dockview';
 import { api, big, hex } from './api';
@@ -175,6 +176,7 @@ export function App() {
         {lift?.running && <span>lifting… {lift.elapsed.toFixed(1)}s</span>}
         <span title="Keys">F5 lift · Space graph · g goto · n rename · ; comment · x xrefs · Esc back</span>
         <a className="addr-link" style={{ fontFamily: 'inherit' }} onClick={resetLayout}>reset layout</a>
+        <span className="copyright">{COPYRIGHT}</span>
       </div>
       <Dialogs />
     </div>

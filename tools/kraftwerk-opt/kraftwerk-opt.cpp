@@ -1,6 +1,7 @@
 //===- kraftwerk-opt.cpp - Kraftwerk pass driver ----------------------------------===//
 
 #include "kraftwerk/Conversion/Passes.h"
+#include "kraftwerk/Support/Copyright.h"
 #include "kraftwerk/Dialect/Dex/DexDialect.h"
 #include "kraftwerk/Dialect/JIR/JIRDialect.h"
 #include "kraftwerk/Dialect/Mach/MachDialect.h"
@@ -32,5 +33,7 @@ int main(int argc, char **argv) {
                   mlir::cf::ControlFlowDialect, mlir::func::FuncDialect,
                   mlir::LLVM::LLVMDialect, mlir::vector::VectorDialect>();
   return mlir::asMainReturnCode(
-      mlir::MlirOptMain(argc, argv, "Kraftwerk optimizer driver\n", registry));
+      mlir::MlirOptMain(argc, argv,
+                        kraftwerk::withCopyright("Kraftwerk optimizer driver"),
+                        registry));
 }

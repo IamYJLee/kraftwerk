@@ -44,6 +44,7 @@
  */
 
 #include <llvm/ADT/APFloat.h>
+#include "kraftwerk/Support/Copyright.h"
 #include <llvm/ADT/BitVector.h>
 #include <llvm/ADT/PostOrderIterator.h>
 #include <functional>
@@ -2987,6 +2988,7 @@ std::string Printer::Print() {
       iv_conflicts.insert(h);  // a goto skips the for's init / step
 
   std::ostringstream out;
+  out << "// " << kraftwerk::kCopyright << "\n";
   out << "// pseudo C (printer: remill-ir2c)\n";
   std::string state_decl;
   if (uses_state) {

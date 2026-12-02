@@ -5,6 +5,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "kraftwerk/Conversion/Passes.h"
+#include "kraftwerk/Support/Copyright.h"
 #include "kraftwerk/Dialect/Mach/MachDialect.h"
 #include "kraftwerk/Emu/LoaderEmulator.h"
 #include "kraftwerk/Support/BinaryImage.h"
@@ -461,7 +462,9 @@ struct Survey {
 int main(int argc, char **argv) {
   InitLLVM init(argc, argv);
   mlir::registerPassManagerCLOptions();
-  cl::ParseCommandLineOptions(argc, argv, "Kraftwerk lifter\n");
+  kraftwerk::installCopyrightVersion();
+  cl::ParseCommandLineOptions(
+      argc, argv, kraftwerk::withCopyright("Kraftwerk lifter\n").c_str());
   auto arch = kraftwerk::common::parseArch(archName);
   if (!arch) {
     errs() << "unknown --arch '" << archName << "'\n";
