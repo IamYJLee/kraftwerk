@@ -45,6 +45,8 @@ public:
   /// ARM: code at `addr` is Thumb (T32); else A32. From the function
   /// symbols (bit 0 / mapping symbols $t) and code pointers seen.
   bool isThumb(uint64_t addr) const;
+  /// ARM: the ELF header says hard-float (EF_ARM_ABI_FLOAT_HARD).
+  bool armHardFloat() const { return hardFloat; }
   void markThumb(uint64_t addr) { thumbStarts.insert(addr); }
   /// ARM: the instruction set a direct branch or call implies for its
   /// target (bl keeps it, blx switches), noted while code is decoded; used
@@ -136,6 +138,7 @@ private:
   Arch archKind = Arch::Unknown;
   bool peFormat = false;
   std::set<uint64_t> thumbStarts;
+  bool hardFloat = false;
   mutable std::map<uint64_t, bool> codeModes;
   std::map<uint64_t, char> mapping;
   /// Writable sections the dynamic linker fills once and protects (RELRO:

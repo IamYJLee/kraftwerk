@@ -18,6 +18,8 @@ std::optional<Convention> common::parseConvention(llvm::StringRef s) {
     return Convention::Cdecl;
   if (s == "aapcs")
     return Convention::AAPCS;
+  if (s == "aapcs-vfp" || s == "aapcshf")
+    return Convention::AAPCSVFP;
   return std::nullopt;
 }
 
@@ -29,6 +31,7 @@ llvm::StringRef common::conventionName(Convention c) {
   case Convention::AAPCS64: return "aapcs64";
   case Convention::Cdecl: return "cdecl";
   case Convention::AAPCS: return "aapcs";
+  case Convention::AAPCSVFP: return "aapcs-vfp";
   }
   return "none";
 }
@@ -40,7 +43,8 @@ std::optional<Arch> common::conventionArch(Convention c) {
   case Convention::Win64: return Arch::X86_64;
   case Convention::AAPCS64: return Arch::AArch64;
   case Convention::Cdecl: return Arch::X86_32;
-  case Convention::AAPCS: return Arch::ARM;
+  case Convention::AAPCS:
+  case Convention::AAPCSVFP: return Arch::ARM;
   }
   return std::nullopt;
 }
@@ -125,7 +129,7 @@ void initArm(ConventionInfo &info, Convention c) {
   constexpr unsigned kSp = 13, kD0 = 29, kTpidr = 61;
   for (unsigned i : {kSp, kTpidr, info.arch->memIdx})
     info.calleeSaved.set(i);
-  if (c != Convention::AAPCS)
+  if (!isArm32(c))
     return;
   for (unsigned r = 4; r <= 11; ++r)
     info.calleeSaved.set(r);
@@ -138,6 +142,18 @@ void initArm(ConventionInfo &info, Convention c) {
   for (unsigned r = 0; r < 2; ++r) {
     info.returned.set(r);
     info.intRets.push_back(r);
+  }
+  if (c == Convention::AAPCSVFP) {
+    // s0-s15 are the halves of d0-d7; homogeneous aggregates return in
+    // d0-d3.
+    for (unsigned d = 0; d < 8; ++d) {
+      info.arguments.set(kD0 + d);
+      info.fpArgs.push_back(kD0 + d);
+    }
+    for (unsigned d = 0; d < 4; ++d) {
+      info.returned.set(kD0 + d);
+      info.fpRets.push_back(kD0 + d);
+    }
   }
 }
 

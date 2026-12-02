@@ -68,7 +68,8 @@ public:
   x86::Convention defaultConvention() const {
     auto img = image();
     if (img && img->arch() == BinaryImage::Arch::ARM)
-      return x86::Convention::AAPCS;
+      return img->armHardFloat() ? x86::Convention::AAPCSVFP
+                                 : x86::Convention::AAPCS;
     return isAArch64() ? x86::Convention::AAPCS64
            : isX86_32() ? x86::Convention::Cdecl
            : pe         ? x86::Convention::Win64
@@ -77,7 +78,7 @@ public:
   const char *defaultAbi() const {
     auto img = image();
     if (img && img->arch() == BinaryImage::Arch::ARM)
-      return "aapcs";
+      return img->armHardFloat() ? "aapcs-vfp" : "aapcs";
     return isAArch64() ? "aapcs64" : isX86_32() ? "cdecl" : pe ? "win64" : "sysv";
   }
   /// The current image; copies of the pointer stay valid when the loader

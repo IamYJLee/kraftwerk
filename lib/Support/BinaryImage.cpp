@@ -154,6 +154,9 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
   default: img.archKind = Arch::Unknown; break;
   }
   img.peFormat = isa<COFFObjectFile>(obj);
+  if (img.archKind == Arch::ARM)
+    if (auto *elf = dyn_cast<ELFObjectFileBase>(obj))
+      img.hardFloat = elf->getPlatformFlags() & ELF::EF_ARM_ABI_FLOAT_HARD;
 
   // Sections give precise contents and are present in all three formats.
   // Only allocated sections with an address are mapped.

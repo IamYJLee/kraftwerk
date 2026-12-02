@@ -170,9 +170,22 @@ registers; exact x87 (f80).
   - Studio: ARM listing (A32/T32, IT blocks, literal references, calls
     into the PLT named); RegisterNatives tables with 4-byte entries and
     Thumb code pointers.
-  - Next: hard-float (AAPCS-VFP, gnueabihf: s0-s15/d0-d7 arguments),
-    records returned through r0, 64-bit results in the function's own C
-    signature, obfuscation work on ARM samples when there are any.
+  - Hard float: `Convention::AAPCSVFP` (`aapcs-vfp`), the default when the
+    ELF header has EF_ARM_ABI_FLOAT_HARD: d0-d7 (s0-s15) arguments with
+    back-filling of single-precision slots, results in s0/d0; variadic
+    functions keep the base standard. Difftested (results in d0-d3
+    compared).
+  - Records: returned through a pointer in r0 when over 4 bytes, in r0
+    otherwise; records up to 4 bytes passed in one register.
+  - 64-bit results on 32-bit targets (r0:r1, eax:edx): from the function's
+    own prototype, a callee returning 64 bits, the two halves of one value,
+    or multi-word arithmetic (the high word from the carry of the low
+    word's add/sub or from the high half of the low word's product); the
+    C signature then returns i64 and the high word's inputs are
+    parameters.
+  - Fixed on the way: ARM's special state value for the C wrapper is
+    tpidruro (the x86 fs/gs indices hid d9/d10 from signatures).
+  - Next: obfuscation work on ARM samples when there are any.
 
 ## Material
 

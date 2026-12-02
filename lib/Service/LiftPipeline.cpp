@@ -425,6 +425,8 @@ void addressesToLines(ModuleOp module, uint64_t base) {
 struct CSignature {
   std::vector<unsigned> params; // state indices, in parameter order
   bool returnsRax = false;
+  /// 32-bit targets: a 64-bit result in r0:r1 (eax:edx).
+  bool returnsPair = false;
   unsigned returnsFP = 0; // float/double in xmm0 (when not rax)
   /// Inputs the wrapper provides itself instead of taking them as
   /// parameters: a stack of its own (rsp), the segment bases from external
@@ -481,6 +483,8 @@ std::vector<std::pair<unsigned, const char *>>
 specialValues(const common::ArchInfo &a) {
   if (a.arch == common::Arch::AArch64)
     return {{68, "__kraftwerk_tpidr_el0"}};
+  if (a.arch == common::Arch::ARM)
+    return {{61, "__kraftwerk_tpidruro"}};
   return {{38, "__kraftwerk_fsbase"}, {39, "__kraftwerk_gsbase"}};
 }
 
@@ -552,10 +556,10 @@ struct ProtoParam {
   std::string name;
   CType type;
 };
-/// ARMv7 (AAPCS): whether a C type from the (LP64) header database is 64
-/// bits wide there: double, long long and the explicit 64-bit typedefs.
-/// long, size_t and pointers are 32-bit.
-bool armWide(const CType &t) {
+/// 32-bit targets (ARMv7, i386): whether a C type from the (LP64) header
+/// database is 64 bits wide there: double, long long and the explicit
+/// 64-bit typedefs. long, size_t and pointers are 32-bit.
+bool wideOn32(const CType &t) {
   if (t.pointer)
     return false;
   if (t.cls == CType::FP)
@@ -571,16 +575,41 @@ bool armWide(const CType &t) {
 std::vector<ProtoParam> protoParams(const Prototype &p, x86::Convention conv) {
   bool win = conv == x86::Convention::Win64;
   bool a64 = conv == x86::Convention::AAPCS64;
-  bool arm32 = conv == x86::Convention::AAPCS;
+  bool arm32 = common::isArm32(conv);
   std::vector<unsigned> intRegs, fpRegs;
   argRegs(conv, intRegs, fpRegs);
   if (arm32) {
-    // Soft-float AAPCS: every argument in r0-r3 (64-bit values in an
-    // even/odd pair), then the stack.
+    // AAPCS: integer arguments in r0-r3 (64-bit values in an even/odd
+    // pair), then the stack. The VFP variant (not for variadic functions)
+    // passes floats and doubles in s0-s15 / d0-d7, back-filling.
+    bool vfp = conv == x86::Convention::AAPCSVFP && !p.variadic;
     std::vector<ProtoParam> out;
     unsigned ints = 0;
+    unsigned sUsed = 0; // bit i: s_i taken
+    // Records over 4 bytes come back through a pointer passed in r0.
+    if (p.hiddenReturn || (p.ret.cls == CType::Record && p.ret.size > 4)) {
+      out.push_back({intRegs[0], "__return", CType{"void *", CType::Int, 4, true}});
+      ints = 1;
+    }
     for (auto &[name, t] : p.params) {
-      unsigned words = armWide(t) ? 2 : 1;
+      if (vfp && t.cls == CType::FP && !t.pointer &&
+          (t.size == 4 || t.size == 8)) {
+        unsigned reg = ~0u;
+        unsigned need = t.size / 4;
+        for (unsigned i = 0; i + need <= 16; i += need) {
+          unsigned m = ((1u << need) - 1) << i;
+          if (!(sUsed & m)) {
+            sUsed |= m;
+            reg = fpRegs[i / 2]; // the d register holding s_i
+            break;
+          }
+        }
+        if (reg == ~0u)
+          sUsed = 0xffff; // no back-filling once on the stack
+        out.push_back({reg, name, t});
+        continue;
+      }
+      unsigned words = wideOn32(t) ? 2 : 1;
       if (words == 2 && (ints & 1))
         ++ints;
       unsigned reg = ~0u;
@@ -837,6 +866,100 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
     }
   });
 
+  // 1-64. 32-bit targets: is the result 64 bits in r0:r1 (eax:edx)? On
+  // every return r1 is the high half of the value whose low half is r0, or
+  // both are the result of a callee that returns 64 bits.
+  if (sig.returnsRax && arch->pointerBytes == 4 && ci.intRets.size() > 1) {
+    const unsigned kHi = ci.intRets[1];
+    auto peelExt = [](Value v) {
+      while (auto e = v.getDefiningOp<arith::ExtUIOp>())
+        v = e.getIn();
+      return v;
+    };
+    // The 64-bit value v is the low half of (trunc / slice 0 / & 2^32-1).
+    auto lowOf = [&](Value v) -> Value {
+      v = peelExt(v);
+      if (auto t = v.getDefiningOp<arith::TruncIOp>())
+        return t.getIn().getType().getIntOrFloatBitWidth() == 64 ? t.getIn() : Value();
+      if (auto sl = v.getDefiningOp<mach::SliceOp>())
+        return sl.getOffset() == 0 &&
+                       sl.getInput().getType().getIntOrFloatBitWidth() == 64
+                   ? sl.getInput()
+                   : Value();
+      if (auto a = v.getDefiningOp<arith::AndIOp>()) {
+        APInt k;
+        if (matchPattern(a.getRhs(), m_ConstantInt(&k)) && k == 0xffffffffull)
+          return a.getLhs();
+      }
+      return Value();
+    };
+    auto highOf = [&](Value v) -> Value {
+      v = peelExt(v);
+      if (auto t = v.getDefiningOp<arith::TruncIOp>())
+        v = t.getIn();
+      else if (auto sl = v.getDefiningOp<mach::SliceOp>())
+        return sl.getOffset() == 32 &&
+                       sl.getInput().getType().getIntOrFloatBitWidth() == 64
+                   ? sl.getInput()
+                   : Value();
+      if (auto sh = v.getDefiningOp<arith::ShRUIOp>()) {
+        APInt k;
+        if (matchPattern(sh.getRhs(), m_ConstantInt(&k)) && k == 32)
+          return sh.getLhs();
+      }
+      return Value();
+    };
+    bool all = true, any = false;
+    fn.walk([&](func::ReturnOp ret) {
+      if (ret.getNumOperands() != kNumStateValues)
+        return;
+      any = true;
+      Value lo = ret.getOperand(kRet), hi = ret.getOperand(kHi);
+      if (auto call = lo.getDefiningOp<mach::CallOp>();
+          call && hi.getDefiningOp<mach::CallOp>() == call &&
+          cast<OpResult>(lo).getResultNumber() == kRet &&
+          cast<OpResult>(hi).getResultNumber() == kHi) {
+        auto cs = calleeSummary(call.getTarget(), nullptr);
+        if (!cs || !cs->returnsPair)
+          all = false;
+        return;
+      }
+      Value x = lowOf(lo), y = highOf(hi);
+      if (x && x == y)
+        return;
+      // Multi-word arithmetic: r1 is computed from the carry (or borrow) of
+      // the operation that produces r0, or from the high half of the value
+      // whose low half is r0 (umull, adds/adc, subs/sbc).
+      Operation *loDef = peelExt(lo).getDefiningOp();
+      bool found = false;
+      llvm::SmallVector<std::pair<Value, unsigned>> work{{hi, 0}};
+      llvm::DenseSet<Value> seenV;
+      while (!work.empty() && !found) {
+        auto [v, depth] = work.pop_back_val();
+        if (depth > 10 || !seenV.insert(v).second || seenV.size() > 96)
+          continue;
+        if (x && highOf(v) == x) {
+          found = true;
+          break;
+        }
+        Operation *d = v.getDefiningOp();
+        if (!d)
+          continue;
+        if (auto fl = dyn_cast<mach::FlagOpOp>(d);
+            fl && loDef && loDef->getNumOperands() == fl->getNumOperands() &&
+            llvm::equal(loDef->getOperands(), fl->getOperands())) {
+          found = true;
+          break;
+        }
+        for (Value o : d->getOperands())
+          work.push_back({o, depth + 1});
+      }
+      if (!found)
+        all = false;
+    });
+    sig.returnsPair = any && all;
+  }
+
   // 1a. i386: a function that returns no float leaves the x87 stack as it
   // found it (the logical stack rotates back, X87.cpp), so st0 at a return
   // that differs from st0 at entry is a float result, whatever eax holds.
@@ -1072,7 +1195,9 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
         push(ret.getOperand(kMemIdx));
         if (sig.returnsRax)
           pushReturnedRax(ret.getOperand(kRet));
-        else if (sig.returnsFP)
+        if (sig.returnsRax && sig.returnsPair)
+          push(ret.getOperand(ci.intRets[1])); // the high word (r1, edx)
+        if (!sig.returnsRax && sig.returnsFP)
           push(ret.getOperand(kFpRet));
       } else {
         for (Value v : ret.getOperands())
@@ -1290,6 +1415,7 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       sig.fpCount = ps.fpArgs;
       sig.stackArgs = ps.stackArgs;
       sig.returnsRax = ps.returnsRax;
+      sig.returnsPair = ps.returnsPair;
       sig.returnsFP = ps.returnsFP;
       sig.complete = true;
       sig.reason.clear();
@@ -1390,7 +1516,8 @@ bool addCWrapper(llvm::Module &m, const std::string &name,
   llvm::Type *declaredRet = sig.returnsRax ? cType(sig.retType) : nullptr;
   llvm::Type *ret = declaredRet ? declaredRet
                     : sig.returnsRax
-                        ? llvm::Type::getIntNTy(ctx, 8 * arch.pointerBytes)
+                        ? llvm::Type::getIntNTy(
+                              ctx, sig.returnsPair ? 64 : 8 * arch.pointerBytes)
                     : sig.returnsFP == 80 ? llvm::Type::getX86_FP80Ty(ctx)
                     : sig.returnsFP == 64 ? llvm::Type::getDoubleTy(ctx)
                     : sig.returnsFP == 32 ? llvm::Type::getFloatTy(ctx)
@@ -1487,14 +1614,22 @@ bool addCWrapper(llvm::Module &m, const std::string &name,
   ConventionInfo wci = common::conventionInfo(
       arch.arch == common::Arch::AArch64  ? x86::Convention::AAPCS64
       : arch.arch == common::Arch::X86_32 ? x86::Convention::Cdecl
-      : arch.arch == common::Arch::ARM    ? x86::Convention::AAPCS
-                                          : x86::Convention::SysV);
+      : arch.arch == common::Arch::ARM
+          ? (sig.returnsFP ? x86::Convention::AAPCSVFP : x86::Convention::AAPCS)
+          : x86::Convention::SysV);
   if (sig.returnsRax) {
     unsigned r0 = wci.intRets[0];
     llvm::Value *rax = call->getType()->isStructTy()
                            ? b.CreateExtractValue(call, {r0},
                                                   arch.valueName(r0))
                            : static_cast<llvm::Value *>(call);
+    if (sig.returnsPair && call->getType()->isStructTy() &&
+        wci.intRets.size() > 1) {
+      // r0:r1 (eax:edx): low and high words of the 64-bit result.
+      unsigned r1 = wci.intRets[1];
+      llvm::Value *hi = b.CreateExtractValue(call, {r1}, arch.valueName(r1));
+      rax = b.CreateOr(b.CreateAnd(rax, 0xffffffffull), b.CreateShl(hi, 32));
+    }
     if (ret->isPointerTy())
       rax = b.CreateIntToPtr(rax, ret);
     else if (ret != rax->getType())
@@ -1523,7 +1658,9 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
                                 llvm::StringRef overloadName = "") {
   using x86::Convention;
   bool win = conv == Convention::Win64;
-  bool arm32 = conv == Convention::AAPCS;
+  bool arm32 = common::isArm32(conv);
+  bool armVfp = conv == Convention::AAPCSVFP && !proto.variadic;
+  unsigned sUsed = 0; // AAPCS-VFP: bit i set when s_i is taken
   llvm::LLVMContext &ctx = c->getContext();
   llvm::Module &m = *c->getModule();
   llvm::Type *i64 = llvm::Type::getInt64Ty(ctx), *i128 = llvm::Type::getInt128Ty(ctx);
@@ -1544,9 +1681,9 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
     if (t.pointer)
       return ptr;
     if (arm32) { // ILP32: only the explicitly 64-bit types are 8 bytes
-      if (t.cls == CType::Record)
-        return nullptr;
-      if (t.cls == CType::Int && t.size == 8 && !armWide(t))
+      if (t.cls == CType::Record) // up to 4 bytes in one register
+        return t.size && t.size <= 4 ? llvm::Type::getInt32Ty(ctx) : nullptr;
+      if (t.cls == CType::Int && t.size == 8 && !wideOn32(t))
         return llvm::Type::getInt32Ty(ctx);
     }
     switch (t.cls) {
@@ -1572,9 +1709,15 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
 
   std::vector<CType> params;
   bool hidden = proto.hiddenReturn;
-  if (arm32 && (hidden || proto.ret.cls == CType::Record))
-    return nullptr; // records returned through r0 (not modelled yet)
-  if (!hidden && proto.ret.cls == CType::Record &&
+  // AAPCS: records over 4 bytes are returned through a pointer the caller
+  // passes in r0 (r0 is not meaningful afterwards); smaller ones in r0.
+  bool armHidden = arm32 && (hidden || (proto.ret.cls == CType::Record &&
+                                         proto.ret.size > 4));
+  if (armHidden) {
+    hidden = false;
+    params.push_back(CType{"void *", CType::Int, 4, true});
+  }
+  if (!arm32 && !hidden && proto.ret.cls == CType::Record &&
       (win ? !(proto.ret.size == 1 || proto.ret.size == 2 ||
                proto.ret.size == 4 || proto.ret.size == 8)
            : proto.ret.size > 8)) {
@@ -1627,7 +1770,30 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
       return nullptr;
     bool fp = ty->isFloatingPointTy();
     llvm::Value *v;
-    if (arm32) {
+    if (armVfp && fp) {
+      // s0-s15 / d0-d7 with back-filling; s(2k+1) is the high half of dk.
+      unsigned need = ty->isDoubleTy() ? 2 : 1, at = ~0u;
+      for (unsigned i = 0; i + need <= 16; i += need) {
+        unsigned m = ((1u << need) - 1) << i;
+        if (!(sUsed & m)) {
+          sUsed |= m;
+          at = i;
+          break;
+        }
+      }
+      if (at == ~0u) {
+        sUsed = 0xffff;
+        v = fromStack(ty);
+      } else {
+        llvm::Value *d = state(fpRegs[at / 2]);
+        if (need == 2)
+          v = b.CreateBitCast(d, ty);
+        else
+          v = b.CreateBitCast(
+              b.CreateTrunc(b.CreateLShr(d, (at & 1) ? 32 : 0), b.getInt32Ty()),
+              ty);
+      }
+    } else if (arm32) {
       // r0-r3, 64-bit values in an even/odd pair (low word first).
       bool wide = ty->isDoubleTy() || ty->isIntegerTy(64);
       if (wide && (ints & 1))
@@ -1668,7 +1834,9 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
       args.push_back(state(intRegs[j]));
   }
 
-  llvm::Type *retTy = hidden ? ptr : passType(proto.ret);
+  llvm::Type *retTy = armHidden ? llvm::Type::getVoidTy(ctx)
+                     : hidden  ? ptr
+                               : passType(proto.ret);
   if (!retTy)
     return nullptr;
   auto *fty = llvm::FunctionType::get(retTy, types, proto.variadic);
@@ -1698,7 +1866,12 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
   // The result in the state: rax for integers and pointers, xmm0 for
   // floating point; other caller-saved registers become poison.
   llvm::Value *rax = nullptr, *xmm0 = nullptr, *r1 = nullptr;
-  if (arm32 && !retTy->isVoidTy()) {
+  llvm::Value *d0 = nullptr;
+  if (armVfp && retTy->isFloatingPointTy()) {
+    // s0 / d0.
+    unsigned bits = retTy->getPrimitiveSizeInBits();
+    d0 = b.CreateZExt(b.CreateBitCast(nc, b.getIntNTy(bits)), i64);
+  } else if (arm32 && !retTy->isVoidTy()) {
     // Soft-float: r0 (and r1 for 64-bit results), 32-bit values zero-
     // extended in their containers.
     unsigned bits = retTy->isPointerTy() ? 32 : retTy->getPrimitiveSizeInBits();
@@ -1725,6 +1898,8 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
       r = rax;
     else if (r1 && i == ci.intRets[1])
       r = r1;
+    else if (d0 && i == ci.fpRets[0])
+      r = d0;
     else if (i == kFpRet && xmm0)
       r = xmm0;
     else if (ci.calleeSaved.test(i) || i == kSp || i == kMemIdx)
@@ -2395,8 +2570,9 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
       }
     }
     bool returns = !s || s->returnsRax;
+    bool pair = s && s->returnsRax && s->returnsPair && ci.intRets.size() > 1;
     unsigned fpRet = s && !s->returnsRax ? s->returnsFP : 0;
-    llvm::Type *retTy = returns ? b.getIntNTy(8 * archI.pointerBytes)
+    llvm::Type *retTy = returns ? b.getIntNTy(pair ? 64 : 8 * archI.pointerBytes)
                         : fpRet == 80 ? llvm::Type::getX86_FP80Ty(ctx)
                         : fpRet == 64 ? llvm::Type::getDoubleTy(ctx)
                         : fpRet == 32 ? llvm::Type::getFloatTy(ctx)
@@ -2412,22 +2588,27 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
       nc = b.CreateCall(fty, fp, args, retTy->isVoidTy() ? "" : "ret");
     }
     nc->setDebugLoc(c->getDebugLoc());
-    llvm::Value *xmm0 = nullptr;
+    llvm::Value *xmm0 = nullptr; // the FP result bits (xmm0, d0)
     if (fpRet)
-      xmm0 = b.CreateZExt(b.CreateBitCast(nc, b.getIntNTy(fpRet)),
-                          llvm::Type::getInt128Ty(ctx));
+      xmm0 = b.CreateBitCast(nc, b.getIntNTy(fpRet));
     std::vector<llvm::ExtractValueInst *> uses;
     for (llvm::User *u : c->users())
       uses.push_back(llvm::cast<llvm::ExtractValueInst>(u));
     for (llvm::ExtractValueInst *ev : uses) {
       unsigned i = ev->getIndices()[0];
       llvm::Value *r;
-      if (i == kRet && returns)
+      if (i == kRet && returns && pair)
+        r = b.CreateAnd(nc, 0xffffffffull);
+      else if (pair && i == ci.intRets[1])
+        r = b.CreateLShr(nc, 32);
+      else if (i == kRet && returns)
         r = nc->getType() == ev->getType()
                 ? static_cast<llvm::Value *>(nc)
                 : b.CreateZExt(nc, ev->getType()); // i386: eax in rax
       else if (i == kFpRet && xmm0)
-        r = xmm0;
+        r = ev->getType()->getIntegerBitWidth() > fpRet
+                ? b.CreateZExt(xmm0, ev->getType())
+                : xmm0;
       else if (ci.calleeSaved.test(i) || i == kSp || i == kMemIdx)
         r = state(i);
       else
@@ -2817,7 +2998,9 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
       res.diagnostics.push_back({0, "note", err});
     else {
       std::string proto =
-          (csig->returnsRax ? (csig->arch->pointerBytes == 4 ? "i32 " : "i64 ")
+          (csig->returnsRax ? (csig->arch->pointerBytes == 4 && !csig->returnsPair
+                                   ? "i32 "
+                                   : "i64 ")
            : csig->returnsFP == 80 ? "long double "
            : csig->returnsFP == 64 ? "double "
            : csig->returnsFP == 32 ? "float "
@@ -3028,6 +3211,7 @@ CallSummary service::summarizeFunction(const BinaryImage &image, uint64_t addr,
   out.fpArgs = sig->fpCount;
   out.stackArgs = sig->stackArgs;
   out.returnsRax = sig->returnsRax;
+  out.returnsPair = sig->returnsPair;
   out.returnsFP = sig->returnsFP;
   out.complete = sig->complete;
   if (!sig->complete)
@@ -3064,12 +3248,31 @@ CallSummary service::summaryFromPrototype(const Prototype &p,
   CallSummary s;
   s.complete = true;
   s.source = "import: " + p.source;
-  if (conv == x86::Convention::AAPCS) {
-    // Soft-float AAPCS: register words in r0-r3, 64-bit values in an
-    // even/odd pair; results in r0 (r0:r1).
-    unsigned ints = 0;
+  if (common::isArm32(conv)) {
+    // AAPCS: register words in r0-r3, 64-bit values in an even/odd pair;
+    // results in r0 (r0:r1). AAPCS-VFP: floats in s0-s15 (d0-d7).
+    bool vfp = conv == x86::Convention::AAPCSVFP && !p.variadic;
+    unsigned ints = 0, sUsed = 0;
+    bool hidden = p.hiddenReturn ||
+                  (p.ret.cls == CType::Record && p.ret.size > 4);
+    if (hidden)
+      ints = 1; // the result address in r0
     for (auto &[n, t] : p.params) {
-      unsigned words = armWide(t) ? 2 : t.cls == CType::Record
+      if (vfp && t.cls == CType::FP && !t.pointer &&
+          (t.size == 4 || t.size == 8)) {
+        unsigned need = t.size / 4;
+        bool placed = false;
+        for (unsigned i = 0; i + need <= 16 && !placed; i += need)
+          if (!(sUsed & (((1u << need) - 1) << i))) {
+            sUsed |= ((1u << need) - 1) << i;
+            s.fpArgs = std::max(s.fpArgs, i / 2 + 1);
+            placed = true;
+          }
+        if (!placed)
+          s.stackArgs += need;
+        continue;
+      }
+      unsigned words = wideOn32(t) ? 2 : t.cls == CType::Record
                                             ? std::max(1u, (t.size + 3) / 4)
                                             : 1;
       if (words == 2 && (ints & 1))
@@ -3082,7 +3285,11 @@ CallSummary service::summaryFromPrototype(const Prototype &p,
       }
     }
     s.intArgs = p.variadic ? 4 : ints;
-    s.returnsRax = p.ret.cls != CType::Void || p.hiddenReturn;
+    bool fpRet = vfp && p.ret.cls == CType::FP && !p.ret.pointer;
+    s.returnsRax = !fpRet && !hidden && p.ret.cls != CType::Void;
+    s.returnsPair = s.returnsRax && wideOn32(p.ret);
+    if (fpRet)
+      s.returnsFP = p.ret.size * 8;
     return s;
   }
   unsigned maxInt = win ? 4 : a64 ? 8 : 6, maxFp = win ? 4 : 8;
@@ -3151,6 +3358,8 @@ CallSummary service::summaryFromPrototype(const Prototype &p,
   }
   s.returnsRax = hidden || p.ret.cls == CType::Int ||
                  (p.ret.cls == CType::Record && p.ret.size <= 16);
+  if (conv == x86::Convention::Cdecl) // long long in edx:eax
+    s.returnsPair = s.returnsRax && !hidden && wideOn32(p.ret);
   if (!hidden && p.ret.cls == CType::FP && (p.ret.size == 4 || p.ret.size == 8))
     s.returnsFP = p.ret.size * 8;
   return s;

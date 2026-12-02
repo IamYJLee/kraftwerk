@@ -9,6 +9,9 @@ long tablecall(obj *self) { return (*self)->get(self, 7); }
 int g;
 int checked(int x) { if (x > 5) abort(); return g + x; }
 #ifdef __arm__
+typedef struct { long quot, rem; } ldiv_t;
+ldiv_t ldiv(long, long);
+long useldiv(long a, long b) { ldiv_t r = ldiv(a, b); return r.quot + r.rem; }
 int divs(int a, int b) { return a / b + a % b; }
 long long l64(long long a, long long b) { return a / b; }
 #endif

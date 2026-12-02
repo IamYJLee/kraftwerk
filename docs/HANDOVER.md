@@ -403,12 +403,14 @@ Plan and status: `docs/dex-design.md`. Committed on branch `android-dex` (no rem
   their arity; FP helpers live in SemCore.
 - Studio: stored lifts (renames update them), `p` creates a function,
   demangled names, background lift jobs with a Jobs pane, ARM listing.
-- 76/76 lit tests in `build-arm`, 75 + 1 unsupported in `build`.
+- 76/76 lit tests in `build-arm`, 75 + 1 unsupported in `build`
+  (`test/Lift/arm.test` covers soft float, hard float, NEON, forms and
+  the ABI typing).
 
 ## Next steps
 
-**ARMv7** follow-ups: hard-float AAPCS-VFP, records returned through r0,
-64-bit results in a function's own C signature (`docs/x86-armv7-plan.md`).
+**ARMv7** is complete for compiled code (soft and hard float, see
+`docs/x86-armv7-plan.md`); obfuscation work on ARM waits for samples.
 
 0. **Android/DEX front end**: D1-D4 and the follow-ups done, including the project database (session 7, above; status
    table and known gaps in `docs/dex-design.md`). Open: a real protected APK as corpus (none on this machine); look at

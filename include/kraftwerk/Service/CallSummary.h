@@ -27,6 +27,8 @@ struct CallSummary {
   unsigned fpArgs = 0;    // xmm0.. (prefix)
   unsigned stackArgs = 0; // 8-byte stack argument slots read
   bool returnsRax = false;
+  /// 32-bit targets: the result is 64 bits in r0:r1 (eax:edx).
+  bool returnsPair = false;
   unsigned returnsFP = 0; // float (32) or double (64) in xmm0, if not rax
   bool complete = false;  // trustworthy: lifted without gaps, convention kept
   std::string source;     // "lifted", "import", or why it is unknown

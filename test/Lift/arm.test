@@ -63,5 +63,28 @@
 # RUN: kraftwerk-server %t.abi.so --tool=lift --tool-args='{"addr":"divs","view":"c"}' | FileCheck %s --check-prefix=AEABI
 # AEABI: uint32_t ret = __aeabi_idiv(r0, r1);
 # RUN: kraftwerk-server %t.abi.so --tool=lift --tool-args='{"addr":"l64","view":"c"}' | FileCheck %s --check-prefix=LDIV
-# LDIV: C signature: i32 l64(r0, r1, r2, r3)
+# LDIV: C signature: i64 l64(r0, r1, r2, r3)
 # LDIV: __aeabi_ldivmod(((uint64_t)r1 << 32) | (uint64_t)r0, ((uint64_t)r3 << 32) | (uint64_t)r2)
+
+# 64-bit results in r0:r1 (umull, adds/adc): the C signature returns i64.
+# RUN: kraftwerk-server %t.thumb --tool=lift --tool-args='{"addr":"add64","view":"c"}' | FileCheck %s --check-prefix=ADD64
+# ADD64: C signature: i64 add64(r0, r1, r2, r3)
+# ADD64: return (((uint64_t)r3 + (uint64_t)r1 + (uint64_t)(t1 < r0)) << 32) | (uint64_t)t1;
+
+# Records returned through a pointer in r0 (ldiv_t is 8 bytes on ARM).
+# RUN: kraftwerk-server %t.abi.so --tool=lift --tool-args='{"addr":"useldiv","view":"c"}' | FileCheck %s --check-prefix=REC
+# REC: ldiv(t{{[0-9]+}}, r0, r1);
+
+# Hard float (AAPCS-VFP, chosen from the ELF header's EF_ARM_ABI_FLOAT_HARD):
+# exact against Unicorn with the VFP result registers compared, and typed C
+# with floats back-filled into s registers.
+# RUN: clang --target=armv7a-linux-gnueabihf -mthumb -mcpu=cortex-a15 -mfpu=neon-vfpv4 -mfloat-abi=hard -O2 -nostdlib -static -fuse-ld=lld -Wl,-e,0 -Wl,--image-base=0x10000 -fno-asynchronous-unwind-tables %S/../Inputs/arm/hf.c -o %t.hf
+# RUN: kraftwerk-difftest %t.hf --abi=aapcs-vfp --resolve --trials=50 --func=scale:small,nan --func=mix:nan --func=sumd:ptr,small,nan --func=caller:nan | FileCheck %s --check-prefix=HF
+# HF: PASS scale
+# HF: PASS mix
+# HF: PASS sumd
+# HF: PASS caller
+# RUN: kraftwerk-server %t.hf --tool=lift --tool-args='{"addr":"scale","view":"c"}' | FileCheck %s --check-prefix=HFC
+# HFC: C signature: double scale(r0, d0, d1, d2)
+# RUN: kraftwerk-server %t.hf --tool=lift --tool-args='{"addr":"mix","view":"c"}' | FileCheck %s --check-prefix=HFM
+# HFM: C signature: float mix(d0, d1)

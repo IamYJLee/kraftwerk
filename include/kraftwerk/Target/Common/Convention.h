@@ -41,9 +41,18 @@ enum class Convention {
   /// r0-r3 (floats too), results in r0/r1, r4-r11 and d8-d15 preserved,
   /// the return address in lr.
   AAPCS,
+  /// Arm AAPCS with the VFP variant (hard-float, gnueabihf): like AAPCS,
+  /// but floating-point arguments in s0-s15/d0-d7 and results in s0/d0
+  /// (variadic functions use the base standard).
+  AAPCSVFP,
 };
 
-/// "none", "sysv", "win64", "aapcs64", "cdecl", "aapcs".
+/// Either 32-bit Arm convention.
+inline bool isArm32(Convention c) {
+  return c == Convention::AAPCS || c == Convention::AAPCSVFP;
+}
+
+/// "none", "sysv", "win64", "aapcs64", "cdecl", "aapcs", "aapcs-vfp".
 std::optional<Convention> parseConvention(llvm::StringRef s);
 llvm::StringRef conventionName(Convention c);
 

@@ -159,8 +159,8 @@ Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
   pm.addNestedPass<mlir::func::FuncOp>(x86::createFoldImageLoadsPass(image));
   if (!o.abi.empty()) {
     auto conv = common::parseConvention(o.abi);
-    if (!conv || *conv != common::Convention::AAPCS)
-      return createStringError("--abi needs aapcs for ARM code");
+    if (!conv || !common::isArm32(*conv))
+      return createStringError("--abi needs aapcs or aapcs-vfp for ARM code");
     x86::PromoteStackOptions po{*conv};
     po.entryAlign = 8; // AAPCS: 8-byte aligned at public interfaces
     x86::addAbiPipeline(pm, po);
@@ -435,6 +435,9 @@ public:
         liveR.set(r);
       for (unsigned d = 8; d < 16; ++d)
         liveD.set(d);
+      if (opts.abi == "aapcs-vfp") // results in s0/d0 (aggregates d0-d3)
+        for (unsigned d = 0; d < 4; ++d)
+          liveD.set(d);
     }
     for (unsigned i = 0; i < kNumGPRs; ++i)
       if (liveR[i] && uint32_t(out.r[i]) != uint32_t(hw.r[i]))
