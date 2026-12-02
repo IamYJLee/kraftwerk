@@ -224,6 +224,7 @@ private:
 
   /// A dispatch: the switch decides on a value loaded from memory (the
   /// handler table), possibly extended.
+public:
   static bool isDispatch(Value flag) {
     for (unsigned i = 0; i < 4 && flag; ++i) {
       Operation *d = flag.getDefiningOp();
@@ -242,6 +243,7 @@ private:
     return false;
   }
 
+private:
   void noteDispatch(Operation *sw, const APInt &target, Frame &frame) {
     if (!lastFetch)
       return;
@@ -593,8 +595,18 @@ LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
     out.erase();
     return failure();
   };
-  if (!res)
+  if (!res) {
+    bool dispatches = false;
+    fn.walk([&](cf::SwitchOp sw) {
+      dispatches |= Evaluator::isDispatch(sw.getFlag());
+    });
+    if (!stats.interpreters && dispatches)
+      return giveUp("this function is the interpreter itself (" + ev.failure +
+                    "): it dispatches on bytecode it is given, so there is "
+                    "no fixed program to recover; devirtualize a function "
+                    "that calls it with constant bytecode (see its xrefs)");
     return giveUp(ev.failure);
+  }
   if (!stats.interpreters)
     return giveUp("no interpreter run (no dispatch over fetched bytecode)");
   SmallVector<Value> rets;

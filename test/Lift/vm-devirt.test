@@ -43,3 +43,8 @@
 # RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_keyed","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=KEYED
 # KEYED: ; not devirtualized: a branch on input data
 # KEYED: vm_run_keyed(
+
+# The interpreter itself has no fixed program (its bytecode is an argument):
+# the note says so and points at its callers.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_run","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=INTERP
+# INTERP: ; not devirtualized: this function is the interpreter itself

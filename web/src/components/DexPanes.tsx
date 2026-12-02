@@ -96,6 +96,14 @@ export async function loadDexSession(name: string) {
   const classes = await dexApi.classes();
   const methods = classes.reduce((n, c) => n + c.methods.length, 0);
   setDex({ classes, status: `${name}: ${classes.length} classes, ${methods} methods` });
+  // Deep links: ?sym=LCls;->m(...)R opens a method, dexview= picks the tab
+  // (java, smali, jir, jni, llvm, llvm-opt, dex), deobf=1|0.
+  const q = new URLSearchParams(location.search);
+  if (q.has('deobf')) setDex({ deobf: q.get('deobf') === '1' });
+  const tab = q.get('dexview');
+  if (tab) setDex({ tab: tab as Tab });
+  const sym = q.get('sym');
+  if (sym) openMethod(sym);
 }
 
 /** Where the user is in the DEX view (agent context). */
