@@ -117,7 +117,7 @@ private:
   Arch archKind = Arch::Unknown;
   bool peFormat = false;
   /// Writable sections the dynamic linker fills once and protects (RELRO:
-  /// .got, .data.rel.ro); read-only for folding (i386 for now).
+  /// .got, .data.rel.ro); read-only for folding.
   std::vector<std::pair<uint64_t, uint64_t>> relro;
   std::vector<Segment> segs;
   llvm::StringMap<uint64_t> symbols;

@@ -175,8 +175,7 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
       seg.writable = flags & ELF::SHF_WRITE;
       // RELRO sections (filled once at load, then protected); not
       // .got.plt (lazy binding writes it).
-      if (img.archKind == Arch::X86_32 &&
-          (seg.name == ".got" || seg.name == ".data.rel.ro"))
+      if (seg.name == ".got" || seg.name == ".data.rel.ro")
         img.relro.push_back({seg.addr, seg.addr + seg.bytes.size()});
     }
     if (auto *coff = dyn_cast<COFFObjectFile>(obj)) {

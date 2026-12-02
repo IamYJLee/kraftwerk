@@ -63,7 +63,7 @@ registers; exact x87 (f80).
 - PIC: `call $+5; pop` is a push, `call __x86.get_pc_thunk.REG` (by its
   bytes) is REG = return address; GOT slots of symbols the image defines
   hold their address (GLOB_DAT/JUMP_SLOT), and .got/.data.rel.ro (RELRO)
-  fold as read-only (i386 only for now; x86-64 would change its output).
+  fold as read-only.
 - Stack realignment: `PromoteStackOptions::entryAlign/entryBias` (System V
   i386 ELF: 16 and 12) keep `and esp, -16` at known offsets; the i386
   address unwrapping rebuilds 32-bit esp computations (+/- c, & -2^k) in
@@ -86,7 +86,12 @@ registers; exact x87 (f80).
   slot) print as `(*env)->GetStringUTFChars(env, ...)` with the jni.h
   prototype (`lib/Service/JNITable.inc`, generated from the NDK jni.h by
   `utils/gen-jni-table.py`).
-- Next: RELRO for x86-64 (behind the baseline check), then ARMv7.
+- RELRO (.got, .data.rel.ro) folds as read-only on every ELF target now
+  (checked against the x86-64 baseline: FileCheck gains a jump table in
+  .data.rel.ro and loses 109 memory operations after promotion; .got slots
+  of imports stay excluded).
+- Next: GOT slots of defined symbols on x86-64/AArch64 (i386 has them),
+  then ARMv7.
 
 ## Material
 
