@@ -215,10 +215,10 @@ expressions with bit-index variables (x0[31], from its shift handling):
 `getZ3ExprFromString` now throws z3::exception (callers abstain) instead of
 report_fatal_error/exit (simba-core `ShuttingYard.cpp`, uncommitted there).
 
-After A7, on libCoreADI-style flattening: a table index spilled to the
+After A7, on protected-library-style flattening: a table index spilled to the
 stack becomes constant only after stack promotion, so the read-only table
 load (FoldImageLoads) runs again after it in the resolver's simplification;
-before, a `br` to the next instruction (0xa3c04 in `vdfut768ig`) stayed
+before, a `br` to the next instruction (0xa3c04 in `the protected function`) stayed
 unresolved and the lift ended there (~1500 instead of ~32600 instructions).
 What is left there are dispatchers whose state comes from calls or memory
 (`w19 = w6 + w21 + 0x5fa; blr x9; br table[w19]`): the next step is a
@@ -237,7 +237,7 @@ Dispatcher work (session 9), in the order it was found necessary:
   a checksum in a global) as a hash. A parked pointer in a slot outside
   code can reach escapes; an escaped address far outside any frame (an
   encoded one) escapes every slot: the old analysis promoted through it and
-  lost a store (test/Lift/aarch64-hidden-stack.test). vdfut768ig: 0 -> 335
+  lost a store (test/Lift/aarch64-hidden-stack.test). the protected function: 0 -> 335
   promoted slots.
 - The resolver runs the MBA pass before promotion with --mba
   (`ResolveOptions::mbaPass`); SiMBA results are cached process-wide by
@@ -250,7 +250,7 @@ Dispatcher work (session 9), in the order it was found necessary:
   fixed point; complete sets drop the switch default in the final lift
   (only at a fixpoint, where the final lift is the analysed one). Partial
   sets (unknown leaves left out) are tried when nothing else gives targets.
-- Result on vdfut768ig (--resolve --mba --abi=aapcs64): 23 iterations, 370
+- Result on the protected function (--resolve --mba --abi=aapcs64): 23 iterations, 370
   tables, 71 constant targets, 7 proven opaque predicates, ~7 minutes; no
   exact sets: the dispatcher state merges, at a block with 47
   predecessors, values that are call results on some edges (x6, x13 after
@@ -262,7 +262,7 @@ Dispatcher work (session 9), in the order it was found necessary:
     sets no longer follow the condition (`cmp x1, #0; cinc w8, w8, eq` on an
     argument picks one of two table entries). The jumps of the shared
     dispatch table now get their exact two targets instead of the whole
-    table: vdfut768ig lifts 33,418 instructions (78,118 before: entries
+    table: the protected function lifts 33,418 instructions (78,118 before: entries
     meant for other jumps, such as the middle of the jump's own block,
     entered code at false points) and 163 unresolved jumps (194), in 25 s
     instead of 51 s without --mba (2 min instead of 5.5 with it).

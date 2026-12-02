@@ -12,13 +12,19 @@ configure_file(PrototypeData.c.in ${CMAKE_CURRENT_BINARY_DIR}/PrototypeData.c @O
 set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/PrototypeData.c PROPERTIES
   OBJECT_DEPENDS "${KRAFTWERK_PROTOS_DIR}/win64.json.gz;${KRAFTWERK_PROTOS_DIR}/linux64.json.gz")
 find_package(ZLIB REQUIRED)
+# Without Unicorn, lib/Emu/NoUnicorn.cpp provides emulateFunction.
+set(KRAFTWERK_FUNCTION_EMULATOR)
+set(LLVM_OPTIONAL_SOURCES FunctionEmulator.cpp)
+if(KRAFTWERK_HAVE_UNICORN)
+  set(KRAFTWERK_FUNCTION_EMULATOR FunctionEmulator.cpp)
+endif()
 
 add_mlir_library(KraftwerkService
   Analysis.cpp
   DexSession.cpp
   DexTools.cpp
   Disassembler.cpp
-  FunctionEmulator.cpp
+  ${KRAFTWERK_FUNCTION_EMULATOR}
   LiftPipeline.cpp
   LLVMMBA.cpp
   Patcher.cpp
@@ -49,4 +55,8 @@ add_mlir_library(KraftwerkService
   ZLIB::ZLIB
   )
 # Tool handlers report argument errors with exceptions.
-target_compile_options(obj.KraftwerkService PRIVATE -fexceptions)
+if(MSVC)
+  target_compile_options(obj.KraftwerkService PRIVATE /EHsc)
+else()
+  target_compile_options(obj.KraftwerkService PRIVATE -fexceptions)
+endif()

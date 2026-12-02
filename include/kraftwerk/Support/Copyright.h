@@ -22,10 +22,18 @@ inline std::string withCopyright(const char *overview) {
          kCopyright + "\n";
 }
 
-/// --version prints the notice.
+#ifndef KRAFTWERK_VERSION
+#define KRAFTWERK_VERSION "dev"
+#endif
+
+/// The release version (CMake project version).
+inline constexpr const char *kVersion = KRAFTWERK_VERSION;
+
+/// --version prints the version and the notice.
 inline void installCopyrightVersion() {
-  llvm::cl::SetVersionPrinter(
-      [](llvm::raw_ostream &os) { os << kCopyright << "\n"; });
+  llvm::cl::SetVersionPrinter([](llvm::raw_ostream &os) {
+    os << "Kraftwerk " << kVersion << "\n" << kCopyright << "\n";
+  });
 }
 
 } // namespace kraftwerk

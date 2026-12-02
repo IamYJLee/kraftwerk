@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20.0)
-project(kraftwerk LANGUAGES CXX C)
+project(kraftwerk VERSION 0.1.0 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 17 CACHE STRING "C++ standard to conform to")
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -29,6 +29,11 @@ include_directories(${KRAFTWERK_SOURCE_DIR}/include)
 include_directories(${KRAFTWERK_BINARY_DIR}/include)
 link_directories(${LLVM_BUILD_LIBRARY_DIR})
 add_definitions(${LLVM_DEFINITIONS})
+add_compile_definitions(KRAFTWERK_VERSION="${PROJECT_VERSION}")
+# Installed Linux binaries find bundled shared libraries in ../lib.
+if(UNIX AND NOT APPLE)
+  set(CMAKE_INSTALL_RPATH "\$ORIGIN/../lib")
+endif()
 
 include(cmake/Dependencies.cmake)
 
@@ -45,3 +50,11 @@ add_subdirectory(include)
 add_subdirectory(lib)
 add_subdirectory(tools)
 add_subdirectory(test)
+
+# Release layout (cmake --install): bin/ with the user-facing tools,
+# share/kraftwerk/web with the Studio frontend (build it first: npm run build
+# in web/). The server finds the frontend there relative to its executable.
+install(TARGETS kraftwerk-server kraftwerk-lift kraftwerk-dex
+        RUNTIME DESTINATION bin COMPONENT kraftwerk)
+install(DIRECTORY ${KRAFTWERK_SOURCE_DIR}/web/dist/
+        DESTINATION share/kraftwerk/web COMPONENT kraftwerk OPTIONAL)

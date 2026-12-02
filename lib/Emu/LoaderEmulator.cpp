@@ -247,16 +247,3 @@ Expected<LoaderRun> kraftwerk::emulateLoader(const BinaryImage &image,
   e.collect();
   return std::move(e.run);
 }
-
-void kraftwerk::applyLoaderRun(BinaryImage &image, const LoaderRun &run) {
-  for (const auto &[addr, bytes] : run.memory)
-    image.writeBytes(addr, bytes);
-  for (const auto &[slot, name] : run.resolvedSlots)
-    image.addImport(slot, name);
-  image.addImportThunks(); // thunks through the slots just resolved
-  for (const auto &[addr, size] : run.writable)
-    image.markWritable(addr, size);
-  // What the loader changed is known now; later protection changes by the
-  // program itself are not modelled.
-  image.setProtectionsMayChange(false);
-}

@@ -5,3 +5,8 @@ compile_commands.json
 *.mlir.tmp
 # private VM samples never go in this repo
 corpus-private/
+
+# scripts/build.sh / build.ps1: LLVM, SiMBA++ and vcpkg checkouts, packages
+deps/
+kraftwerk-*.tar.gz
+kraftwerk-*.zip

@@ -20,9 +20,40 @@ if(NOT zydis_FOUND)
   add_library(Zydis::Zydis ALIAS Zydis)
 endif()
 
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(UNICORN REQUIRED IMPORTED_TARGET unicorn)
-pkg_check_modules(SQLITE3 REQUIRED IMPORTED_TARGET sqlite3)
+# Unicorn and SQLite: pkg-config where there is one (Linux); otherwise
+# (Windows with vcpkg) a plain header and library search. Either way the
+# targets are PkgConfig::UNICORN and PkgConfig::SQLITE3.
+find_package(PkgConfig QUIET)
+if(PKG_CONFIG_FOUND)
+  pkg_check_modules(UNICORN QUIET IMPORTED_TARGET unicorn)
+  pkg_check_modules(SQLITE3 QUIET IMPORTED_TARGET sqlite3)
+endif()
+function(kraftwerk_find_lib target header)
+  if(TARGET PkgConfig::${target})
+    return()
+  endif()
+  find_path(${target}_INCLUDE ${header})
+  find_library(${target}_LIBRARY NAMES ${ARGN})
+  if(NOT ${target}_INCLUDE OR NOT ${target}_LIBRARY)
+    message(FATAL_ERROR "${target}: ${header} / ${ARGN} not found (pkg-config or CMAKE_PREFIX_PATH)")
+  endif()
+  add_library(PkgConfig::${target} INTERFACE IMPORTED GLOBAL)
+  set_target_properties(PkgConfig::${target} PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES ${${target}_INCLUDE}
+    INTERFACE_LINK_LIBRARIES ${${target}_LIBRARY})
+  message(STATUS "${target}: ${${target}_LIBRARY}")
+endfunction()
+# Unicorn (GPL-2.0-only) runs the emulation features: Studio's and the
+# agent's emulate tool, PE loader emulation, the difftest harnesses. Release
+# builds turn it off; the emulation entry points then report that.
+option(KRAFTWERK_WITH_UNICORN "Build the emulation features (needs Unicorn, GPL-2.0-only)" ON)
+set(KRAFTWERK_HAVE_UNICORN OFF)
+if(KRAFTWERK_WITH_UNICORN)
+  kraftwerk_find_lib(UNICORN unicorn/unicorn.h unicorn)
+  set(KRAFTWERK_HAVE_UNICORN ON)
+  add_compile_definitions(KRAFTWERK_HAVE_UNICORN)
+endif()
+kraftwerk_find_lib(SQLITE3 sqlite3.h sqlite3)
 
 # SiMBA (MBA simplifier) as a library: the SiMBACore target of a SiMBA
 # checkout with the core-library branch, built as its own CMake project
@@ -34,7 +65,8 @@ if(KRAFTWERK_SIMBA_DIR)
   find_package(Z3 REQUIRED CONFIG)
   include(ExternalProject)
   set(SIMBA_BUILD ${CMAKE_BINARY_DIR}/simba)
-  set(SIMBA_LIB ${SIMBA_BUILD}/libSiMBACore.a)
+  set(SIMBA_LIB
+      ${SIMBA_BUILD}/${CMAKE_STATIC_LIBRARY_PREFIX}SiMBACore${CMAKE_STATIC_LIBRARY_SUFFIX})
   ExternalProject_Add(simba_core
     SOURCE_DIR ${KRAFTWERK_SIMBA_DIR}
     BINARY_DIR ${SIMBA_BUILD}

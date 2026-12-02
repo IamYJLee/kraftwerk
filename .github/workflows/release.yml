@@ -1,0 +1,118 @@
+# Release builds for Linux and Windows (x64), through the same scripts as a
+# local build (scripts/build.sh, scripts/build.ps1).
+#
+# - Run manually (Actions > release > Run workflow) to build and upload the
+#   packages as workflow artifacts only.
+# - Push a tag vX.Y.Z to also publish them as a GitHub pre-release.
+#
+# LLVM/MLIR is built from source once per OS and cached (the first run takes
+# a few hours; later runs restore it in minutes). Bump LLVM_CACHE to rebuild.
+# Release builds leave out Unicorn (GPL-2.0-only): no emulation features.
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  LLVM_CACHE: llvm-23.1.6-v1
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-22.04
+          - name: windows-x64
+            os: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Version
+        shell: bash
+        run: |
+          if [[ $GITHUB_REF == refs/tags/v* ]]; then v=${GITHUB_REF_NAME#v}; else v=dev-${GITHUB_SHA::8}; fi
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+
+      - name: Restore LLVM/MLIR
+        id: llvm-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: deps/llvm-install
+          key: ${{ env.LLVM_CACHE }}-${{ matrix.name }}
+
+      # ---------------------------------------------------------------- Linux
+      - name: Dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update
+          sudo apt-get install -y ninja-build clang-15 lld-15 libz3-dev libsqlite3-dev zlib1g-dev pkg-config
+          sudo ln -sf /usr/bin/ld.lld-15 /usr/local/bin/ld.lld
+
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
+        env:
+          CC: clang-15
+          CXX: clang++-15
+        run: scripts/build.sh --package --version "$VERSION"
+
+      # -------------------------------------------------------------- Windows
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: scripts\build.ps1 -Package -Version $env:VERSION
+
+      # Saved even if the Kraftwerk build failed, so the LLVM build is kept.
+      - name: Save LLVM/MLIR
+        if: always() && steps.llvm-cache.outputs.cache-hit != 'true' && hashFiles('deps/llvm-install/lib/cmake/mlir/MLIRConfig.cmake') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: deps/llvm-install
+          key: ${{ env.LLVM_CACHE }}-${{ matrix.name }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kraftwerk-${{ env.VERSION }}-${{ matrix.name }}
+          path: |
+            kraftwerk-*.tar.gz
+            kraftwerk-*.zip
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" * \
+            --repo "$GITHUB_REPOSITORY" \
+            --prerelease \
+            --title "Kraftwerk ${GITHUB_REF_NAME#v}" \
+            --notes-file "$GITHUB_WORKSPACE/packaging/release-notes.md"

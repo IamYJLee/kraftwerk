@@ -5,6 +5,7 @@ config.kraftwerk_obj_root = "@KRAFTWERK_BINARY_DIR@"
 config.llvm_shlib_ext = "@SHLIBEXT@"
 config.kraftwerk_have_simba = "@KRAFTWERK_HAVE_SIMBA@" == "ON"
 config.kraftwerk_have_arm = "@KRAFTWERK_HAVE_ARM@" == "ON"
+config.kraftwerk_have_unicorn = "@KRAFTWERK_HAVE_UNICORN@" == "ON"
 
 import lit.llvm
 lit.llvm.initialize(lit_config, config)

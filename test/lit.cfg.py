@@ -46,6 +46,13 @@ if android_jars:
 config.substitutions.append(("%jvm-difftest", os.path.join(os.path.dirname(__file__), "..", "utils", "kraftwerk-jvm-difftest")))
 llvm_config.with_system_environment(["ANDROID_HOME", "ANDROID_SDK_ROOT"])
 
+# Most tests check lifts against Unicorn (kraftwerk-difftest,
+# kraftwerk-flagcheck); a build without it (-DKRAFTWERK_WITH_UNICORN=OFF, the
+# release configuration) does not run the suite.
+if not getattr(config, "kraftwerk_have_unicorn", True):
+    lit_config.note("built without Unicorn: the regression tests need it")
+    config.unsupported = True
+
 if getattr(config, "kraftwerk_have_simba", False):
     config.available_features.add("simba")
 # ARMv7 front end (an LLVM with the ARM target).

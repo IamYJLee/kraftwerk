@@ -3031,10 +3031,20 @@ int main(int argc, char **argv) {
 
   std::string web = webDir;
   if (web.empty()) {
-    // Next to the source tree when run from the build directory.
-    llvm::SmallString<256> guess(KRAFTWERK_WEB_DIST);
-    if (llvm::sys::fs::is_directory(guess))
-      web = guess.str().str();
+    // An installed release: share/kraftwerk/web next to bin/, or web/ next
+    // to the executable; then the source tree when run from a build.
+    std::string exe = llvm::sys::fs::getMainExecutable(
+        argv[0], reinterpret_cast<void *>(&addRoutes));
+    llvm::StringRef bin = llvm::sys::path::parent_path(exe);
+    llvm::SmallString<256> share(bin), local(bin);
+    llvm::sys::path::append(share, "..", "share", "kraftwerk", "web");
+    llvm::sys::path::append(local, "web");
+    for (std::string g : {std::string(share), std::string(local),
+                          std::string(KRAFTWERK_WEB_DIST)})
+      if (llvm::sys::fs::exists(g + "/index.html")) {
+        web = g;
+        break;
+      }
   }
   if (!web.empty() && llvm::sys::fs::is_directory(web)) {
     svr.set_mount_point("/", web);

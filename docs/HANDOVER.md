@@ -1,10 +1,10 @@
-# Kraftwerk handover (2026-12-02, session 9)
+# Kraftwerk handover (2026-12-02, session 10)
 
 Start here in a new session, then read `docs/design.md`.
 
 ## Status in one paragraph
 
-Kraftwerk (formerly Heber) is an MLIR-based x86-64 lifter for obfuscated code. Milestone 1 is done: compiled x86-64 functions (487 mnemonics with their own semantics, incl. SSE up to 4.2, AVX/AVX2, FMA, F16C, BMI1/2 and scalar/packed FP, plus 194 VEX mnemonics lifted through their legacy SSE semantics) lift to the `mach` dialect, export to LLVM IR and match Unicorn or, for VEX code, the host CPU on random state; 99.99% of the functions in the locally built LLVM tools and 99.95% in unprotected Windows binaries lift without gaps, and all four protected samples lift without gaps. Cleanup passes make the output readable: stack promotion, calling-convention pruning (`--abi=sysv|win64`), read-only image constants and lane vectorization (`clz32` matches Saturn exactly after LLVM -O2; `guarded` is 228 instructions against Saturn's 282). Milestone 2 is well under way: `--resolve` iterates lift and simplify to resolve jump tables (bounded, unbounded, two-level), constant computed jumps, merges of constant targets and constant conditional branches, always exactly (unresolved edges stay `mach.jump_indirect`). Milestone 3 has started: SiMBA (the user's own project) is linked as a library; `--mba` simplifies linear MBAs exactly and nonlinear ones at 64 bits through a 16-bit candidate plus an exact proof. For PE files, `--emulate-loader` runs the loader stub in Unicorn with a minimal Windows environment and lifts from the state it hands over; the difftest runs Windows functions in that environment, with callees bridged to Unicorn. 30 lit tests pass (2 need SiMBA, 1 needs a host with AVX2 and FMA).
+Kraftwerk (formerly Heber) is an MLIR-based x86-64 lifter for obfuscated code. Milestone 1 is done: compiled x86-64 functions (487 mnemonics with their own semantics, incl. SSE up to 4.2, AVX/AVX2, FMA, F16C, BMI1/2 and scalar/packed FP, plus 194 VEX mnemonics lifted through their legacy SSE semantics) lift to the `mach` dialect, export to LLVM IR and match Unicorn or, for VEX code, the host CPU on random state; 99.99% of the functions in the locally built LLVM tools and 99.95% in unprotected Windows binaries lift without gaps, and all four protected samples lift without gaps. Cleanup passes make the output readable: stack promotion, calling-convention pruning (`--abi=sysv|win64`), read-only image constants and lane vectorization (`clz32` matches Saturn exactly after LLVM -O2; `guarded` is 228 instructions against Saturn's 282). Milestone 2 is well under way: `--resolve` iterates lift and simplify to resolve jump tables (bounded, unbounded, two-level), constant computed jumps, merges of constant targets and constant conditional branches, always exactly (unresolved edges stay `mach.jump_indirect`). Milestone 3 has started: SiMBA (the user's own project) is linked as a library; `--mba` simplifies linear MBAs exactly and nonlinear ones at 64 bits through a 16-bit candidate plus an exact proof. For PE files, `--emulate-loader` runs the loader stub in Unicorn with a minimal Windows environment and lifts from the state it hands over; the difftest runs Windows functions in that environment, with callees bridged to Unicorn. Since then: front ends for AArch64, i386, ARMv7 and Android DEX (sessions 7-9), Kraftwerk Studio, and a first cut of VM devirtualization as a `vm` dialect (session 10, docs/vm-dialect.md). 78 lit tests pass in `build` and `build-arm` (SiMBA tests need `-DKRAFTWERK_SIMBA_DIR`, one needs a host with AVX2 and FMA, the DEX tests need the Android SDK tools).
 
 ## Starting a new session
 
@@ -25,7 +25,7 @@ Kraftwerk (formerly Heber) is an MLIR-based x86-64 lifter for obfuscated code. M
 
 | What | Where |
 | --- | --- |
-| Kraftwerk repo | `/home/adam/github/kraftwerk`; remote `origin` = github.com/pgarba/kraftwerk (private). `main` has the native lifter; branch `android-dex` (checked out at the end of session 7) adds the DEX front end on top (`2ab787c`, `24b6f93`). Check `git log` for later commits |
+| Kraftwerk repo | `/home/adam/github/kraftwerk`; remote `origin` = github.com/pgarba/kraftwerk (private). everything is on `main` (the `android-dex` branch is merged and gone). Check `git log` for later commits |
 | Design (condensed) | `docs/design.md` in this repo |
 | Design (full doc with architecture diagram) | https://claude.ai/artifact/HaHNcdfXtfwWDU4ZGqcJif (private Claude Doc; still says Heber) |
 | SiMBA core library | worktree `/home/adam/github/simba-core`, branch `core-library` (commits 31ac437 SiMBACore + tree API, 18ab60c algebraic prover + import, 33f7768 Silence/ScopedSimplifierChoice, fc0528e thread safety), pushed to `github.com/pgarba/SiMBA-`; no pull request opened |
@@ -33,6 +33,7 @@ Kraftwerk (formerly Heber) is an MLIR-based x86-64 lifter for obfuscated code. M
 | Predecessor: Saturn (remill + LLVM 21 + SiMBA) | `/home/adam/saturn_21_1/saturn`, branch `fix-cfg-recovery-pointer-memory` |
 | Saturn's LLVM build | `/home/adam/saturn_21_1/saturn/build_llvm` (21.1.8, **built without MLIR**) |
 | Kraftwerk's LLVM+MLIR 23.1.6 | `/home/adam/llvm/23.1.6/{src,build,install}` (see Toolchain) |
+| Blog (the user's) | `/home/adam/github/website_reversing_software_blog`; the 9-part Kraftwerk series is in `js/posts.js`, screenshots in `images/`, `node tools/build.mjs` regenerates `feed.xml` and the `p/<slug>/` share pages. NDA rules apply there too (protected binaries appear only with names hidden) |
 | Test corpora | LLVM tools in `/home/adam/llvm/23.1.6/install/bin` (ELF, symbols); Windows binaries under `/home/adam/Games` (e.g. `ea-app/drive_c/Program Files/Electronic Arts/EA Desktop/EA Desktop/Qt5Core.dll`); the four protected samples (NDA) in Saturn's `tests/` folder (see "PE corpus") |
 
 ## Rules carried over
@@ -44,6 +45,9 @@ Kraftwerk (formerly Heber) is an MLIR-based x86-64 lifter for obfuscated code. M
 - The protected program prints its own name in a usage line; never write that name anywhere either.
 - Deobfuscating the protected samples' obfuscated function (the context-sensitive cloning item from session 3) was stopped and not resumed; talk to the user before picking that line of work up again.
 - The shell is zsh: use `${=VAR}` to word-split.
+- Kill processes by PID or by port (`ss -ltnpH "sport = :PORT"`), never with `pkill -f PATTERN` (it matches your own shell) or by program name (the user's own browser runs on this machine).
+- Downloads from the internet (CDN files, browser bundles) are blocked by the auto-mode classifier; do not retry them, ask the user.
+- Studio screenshots: headless Firefox (`firefox --headless --no-remote --profile DIR --window-size=1600,900 --screenshot OUT URL`), a fresh profile dir per shot, deep links (`?fn=&view=&graph=1&show=&abi=&resolve=&mba=&devirt=`; DEX: `?sym=&dexview=&deobf=`) and `&hold=MS` (the page loads `/api/hold`, which keeps the load event open while the lift runs). For protected binaries, copy the file under a neutral name and rename its functions via `/api/annotate` first.
 - SiMBA line endings are mixed: the top-level legacy sources (LLVMParser.cpp, README.md, ...) are CRLF, newer files (MBA/, SimplifierRouter.cpp, CMakeLists.txt) LF. Keep each file's convention (edit byte-wise).
 - Saturn and SiMBA working trees hold a colleague's uncommitted work. Never commit or revert it; stage only your own hunks.
 
@@ -200,7 +204,7 @@ These numbers are the bar Kraftwerk's milestones 2–4 have to beat (see docs/de
   - Image segments, stack and scratch are mapped at the same addresses in the host and in Unicorn, because lifted code touches real addresses.
 - `kraftwerk-flagcheck`: the flag differential test.
 
-### Tests (`test/`, 30 lit tests)
+### Tests (`test/`; 30 lit tests at milestone 1, 78 in session 10)
 
 - Dialect roundtrip, invalid IR, canonicalization (incl. flag conditions, concat/bitcast folds), flag folding, expansion, LLVM export (incl. vectors), token order, `mach-vectorize` (`Conversion/MachToLLVM/vectorize.mlir`).
 - Lifting from hex: cmov, sub-registers, loop + indirect jump, error messages, fs/gs, rep loops, noreturn calls, environment queries / `int 0x29` / MXCSR (`Lift/environment.test`).
@@ -414,6 +418,7 @@ Plan and status: `docs/dex-design.md`. Committed on branch `android-dex` (no rem
 - `vm` dialect (`include/kraftwerk/Dialect/VM`): `vm.enter`, `vm.insn`, `vm.exit` records; `vm-strip` before export.
 - `lib/VM/Devirtualize.cpp`: partial evaluation of a lifted function through the interpreter it calls with constant bytecode (symbolic inputs, exact stack bytes, read-only folds, callees evaluated inline, constant-decided control flow); refuses with a reason otherwise. Wired as `LiftRequest::devirtualize`, `"devirtualize"` in the lift tool and `/api/lift`, the Studio "devirt" checkbox (`?devirt=1`), `kraftwerk-difftest --devirtualize`.
 - `test/Lift/vm.test` (interpreters lift exactly) and `test/Lift/vm-devirt.test` (vm_mix becomes `(rdi * 3 + rsi) ^ 0x55`, trace checked, difftest PASS; vm_keyed refused). Design and next steps: docs/vm-dialect.md.
+- Releases: `scripts/build.sh` (Linux) and `scripts/build.ps1` (Windows) build everything (frontend, LLVM/MLIR 23.1.6 into `deps/` once, SiMBA++, the tools) and `--package`/`-Package` the release archive; `.github/workflows/release.yml` runs them on Ubuntu 22.04 and Windows 2022 (LLVM cached), and a `v*` tag publishes a GitHub pre-release. Release builds use `-DKRAFTWERK_WITH_UNICORN=OFF`: Unicorn is GPL-2.0-only, so emulation reports "not available" (`lib/Emu/NoUnicorn.cpp`) and the lit suite is unsupported in such builds. SiMBA++ is linked statically; the user owns it and licenses it to Kraftwerk. The server finds the frontend in `../share/kraftwerk/web` next to its executable; `--version` prints the CMake project version.
 - Studio deep links (`?fn=&view=&graph=1&show=&abi=&resolve=&mba=&devirt=`), `?hold=MS` / `/api/hold` for headless screenshots; difftest `0xADDR` argument kind.
 
 ## Next steps
@@ -423,18 +428,24 @@ Plan and status: `docs/dex-design.md`. Committed on branch `android-dex` (no rem
 
 0. **Android/DEX front end**: D1-D4 and the follow-ups done, including the project database (session 7, above; status
    table and known gaps in `docs/dex-design.md`). Open: a real protected APK as corpus (none on this machine); look at
-   the DEX UI in a browser and try the DEX agent with a model; merge `android-dex` into `main` when the user says so;
-   D5 (APK rewriting) only if wanted.
+   the DEX UI in a browser (done in session 10: the blog's Obf.classify screenshots) and try the DEX agent with a model
+   (a llama-server now runs on 127.0.0.1:8080); D5 (APK rewriting) only if wanted.
+
+00. **VM devirtualization** (session 10, first cut; docs/vm-dialect.md "Status"): `vm_mix` devirtualizes exactly. Next,
+   in order: writable globals as stated assumptions (makes `vm_keyed`, the run-once-decrypted bytecode, work); handler
+   summaries evaluated once and reused (long programs); branches on user data inside the program (fork the trace into
+   `vm` regions instead of refusing); the protected AArch64 dispatcher (docs/aarch64-plan.md), which needs an AArch64
+   FunctionEmulator to supply the table the function builds on its stack.
 
 1. **Instruction gaps left**: x87 on x86-64 (57 functions, mostly one MinGW DLL, one in d3d12SDKLayers): i386 has an x87 model now (session 9), but it borrows r8-r12/xmm8-15, which x86-64 uses; x86-64 would need ~13 more state values in every function. AES-NI and the SSE4.2 string compares are lifted as `mach.opaque "x86.KIND"` (`intrin` in the semantics DSL) that MachToLLVM lowers to the exact LLVM intrinsics (`llvm.x86.aesni.*`, `llvm.x86.sse42.pcmp[ie]stri*`), difftested (a rare pcmpestrm mismatch against Unicorn is a QEMU emulation edge case: the host CPU agrees with the lift over 12000 trials). EVEX: unmasked forms on xmm/ymm 0-15 are lifted like VEX (the k0 operand is dropped; masking, broadcast, rounding, zmm and xmm16+ are refused); vpmullq has a semantic and is difftested on the host (AVX-512DQ). EADesktop.exe and d3d12SDKLayers now lift without gaps except one x87 function in the latter. The protected samples have no gaps left.
 2. **Resolution leftovers on ordinary code**: (session 9: the "MSVC-style tables" were tail calls through runtime-filled handler tables, now calls) the remaining unresolved jumps in Qt5Core (`kraftwerk-lift --survey --resolve --survey-promote=win64 --survey-unresolved Qt5Core.dll`); jump tables in functions with unknown callee effects when no convention is given.
 3. **MBA (milestone 3)**: the SiMBA simplifiers still take strings internally (only the prover is tree-native); an `mba` dialect if slices need to live in the IR. (MBA over SSE lanes and opaque predicates are done; `KRAFTWERK_MBA_DEBUG=1` shows what is left: on the samples only compiler idioms.) Session 9: `simba::simplify` abstracts shifts right, division and remainder as opaque variables itself (simba-core working tree; Kraftwerk still passes right shifts as inputs, which is equivalent).
 4. **Signatures and types** (see docs/webui.md, "Prototypes from the platform headers"): 447 Qt5Core functions (was 498 before the vtable-slot unions of session 9) still look like they take all argument registers, internal functions whose code reaches indirect calls; devirtualizing vtable calls (object types from constructors, vtables from RTTI) would be the sound way. Virtual calls on `this` in methods of classes with an exported vftable are typed (slot prototype); other vtable calls need object types. Struct types: stack objects passed to known struct pointers and pointer parameters of a function's own prototype get field names; globals passed as struct pointers become named objects; C++ class layouts are in no header (they would have to come from analysis).
-5. **Housekeeping**: a remote for Kraftwerk; a SiMBA pull request for `core-library` when the user wants it; update the private design doc (still named Heber).
+5. **Housekeeping**: update the private design doc (still named Heber). Done: the remote (github.com/pgarba/kraftwerk, private); SiMBA `core-library` goes to the repo's `main` directly, no pull requests. `papers/` (a PDF the user put there) is untracked: ask before committing it.
 
 ## Open questions to settle with the user
 
 - Translate the Sail models automatically into TableGen specs, or use them only as a reference?
 - ~~Reuse SiMBA or reimplement?~~ Settled: SiMBA is the user's project; it is reused as a library (`SiMBACore`), with the MLIR-specific slicing in Kraftwerk.
-- Public or private repo?
+- ~~Public or private repo?~~ Private for now; the blog calls it "opening soon". Ask the user when to open it.
 - Is equality saturation fast enough on 300+-node trees?
