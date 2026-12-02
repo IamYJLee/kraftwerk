@@ -36,9 +36,9 @@ jobs:
           - name: windows-x64
             os: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 20
 
@@ -50,7 +50,7 @@ jobs:
 
       - name: Restore LLVM/MLIR
         id: llvm-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: deps/llvm-install
           key: ${{ env.LLVM_CACHE }}-${{ matrix.name }}
@@ -75,17 +75,19 @@ jobs:
       - name: Build (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          VCPKG_ROOT: C:\vcpkg   # the runner's vcpkg (classic mode), not VS's bundled one
         run: scripts\build.ps1 -Package -Version $env:VERSION
 
       # Saved even if the Kraftwerk build failed, so the LLVM build is kept.
       - name: Save LLVM/MLIR
         if: always() && steps.llvm-cache.outputs.cache-hit != 'true' && hashFiles('deps/llvm-install/lib/cmake/mlir/MLIRConfig.cmake') != ''
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: deps/llvm-install
           key: ${{ env.LLVM_CACHE }}-${{ matrix.name }}
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: kraftwerk-${{ env.VERSION }}-${{ matrix.name }}
           path: |
@@ -98,9 +100,9 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true

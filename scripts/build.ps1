@@ -36,6 +36,15 @@ function Step($m) { Write-Host "`n==> $m" -ForegroundColor Cyan }
 function Run { & $args[0] $args[1..($args.Count - 1)]; if ($LASTEXITCODE) { throw "failed ($LASTEXITCODE): $args" } }
 function Fwd($p) { $p -replace '\\', '/' }
 
+# vcpkg: chosen before the Visual Studio environment is loaded, since that
+# points VCPKG_ROOT at VS's bundled vcpkg, which only has manifest mode (no
+# `vcpkg install <ports>`). Order: $env:VCPKG_ROOT, $env:VCPKG_INSTALLATION_ROOT
+# (GitHub runners: C:\vcpkg), else a clone in deps\vcpkg.
+$Vcpkg = ""
+foreach ($c in $env:VCPKG_ROOT, $env:VCPKG_INSTALLATION_ROOT) {
+  if ($c -and ($c -notmatch '\\VC\\vcpkg\\?$') -and (Test-Path "$c\vcpkg.exe")) { $Vcpkg = $c; break }
+}
+
 # Visual Studio environment (cl/link/lib, the Windows SDK, VS's cmake/ninja).
 if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
   $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -55,8 +64,6 @@ Run npm run build
 Pop-Location
 
 Step "Dependencies (vcpkg)"
-$Vcpkg = $env:VCPKG_ROOT
-if (-not $Vcpkg -and $env:VCPKG_INSTALLATION_ROOT) { $Vcpkg = $env:VCPKG_INSTALLATION_ROOT }
 if (-not $Vcpkg) {
   $Vcpkg = "$Root\deps\vcpkg"
   if (-not (Test-Path "$Vcpkg\vcpkg.exe")) {
@@ -64,6 +71,7 @@ if (-not $Vcpkg) {
     Run "$Vcpkg\bootstrap-vcpkg.bat" -disableMetrics
   }
 }
+$env:VCPKG_ROOT = $Vcpkg   # vcpkg.exe takes its root from here; drop VS's value
 $Ports = @("z3", "sqlite3", "zlib")
 if ($Unicorn) { $Ports += "unicorn" }
 Run "$Vcpkg\vcpkg.exe" install --triplet x64-windows @Ports
@@ -78,7 +86,7 @@ if (-not (Test-Path "$Llvm\lib\cmake\mlir\MLIRConfig.cmake")) {
     -DLLVM_ENABLE_ASSERTIONS=ON -DLLVM_ENABLE_RTTI=ON `
     -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF `
     -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_DOCS=OFF `
-    -DMLIR_INCLUDE_TESTS=OFF -DLLVM_INSTALL_UTILS=ON
+    -DMLIR_INCLUDE_TESTS=OFF -DLLVM_INSTALL_UTILS=ON -DLLVM_PARALLEL_LINK_JOBS=2
   Run cmake --build "$Root\deps\llvm-build"
   Run cmake --install "$Root\deps\llvm-build"
   Remove-Item -Recurse -Force "$Root\deps\llvm-build"
