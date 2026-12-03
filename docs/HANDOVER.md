@@ -487,12 +487,20 @@ Plan and status: `docs/dex-design.md`. Committed on branch `android-dex` (no rem
   raw files at the fix commit; data models LP64/LLP64/ILP32/AAPCS; #if
   variants as candidate layouts; `test/Service/source-layout.test` checks
   against clang's DWARF on x86-64, i386, AArch64; fuzzed).
-  `KRAFTWERK_OFFLINE=1` (set by lit) stops all fetching. Stage 3
-  (inference from access patterns) is next. Then:
-  source-feature location for stripped binaries
-  without strings (call-graph refinement), more guard shapes (struct
-  fields need offsets), fetching the full fixed file when the signature is
-  cut off in the hunk header.
+  `KRAFTWERK_OFFLINE=1` (set by lit) stops all fetching. Stage 3 done:
+  without DWARF and source, every assignment of distinct loads through the
+  parameter (`fieldLoads`) to the guard's fields (at most 64, unsigned and
+  signed) is tried; verdicts "likely patched" / "likely vulnerable"; a
+  bare flag (`if (c->closed)`) is not checked then (may be a bitfield).
+  Guard shapes done: arithmetic sides (`GuardExpr`: constant + sum of
+  k * operand, computed at the side's C type, so unsigned wrap is
+  modelled; `mba::GuardSide`), bitfields (DWARF data_bit_offset or
+  computed; a leaf part at a bit offset; extui seen through), bare values
+  (`!= 0`), `sizeof(p->member)` and `sizeof(type)`. Tests:
+  CVE-2099-0005/6/7. Next: source-feature location for stripped binaries
+  without strings (call-graph refinement), the removed guard as evidence
+  for "vulnerable" (also for inferred layouts), C++ members, fetching the
+  full fixed file when the signature is cut off in the hunk header.
 - Found on the way: data xrefs now include absolute immediates and
   base-less memory operands on x86 (non-PIE code) and adrp+add/ldr/str
   pairs on AArch64 (`Session::buildXrefs`); the function list is closed

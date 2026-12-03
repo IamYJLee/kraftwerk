@@ -32,8 +32,11 @@ struct PathStep {
 /// the last one the field itself; its size and signedness.
 struct FieldLayout {
   std::vector<uint64_t> offsets;
-  unsigned bytes = 0;
+  unsigned bytes = 0;      // the field's type size (a bitfield: its declared type)
   bool isSigned = false;
+  unsigned bitOffset = 0;  // a bitfield: its first bit within offsets.back()
+  unsigned bits = 0;       // a bitfield: its width; 0: a whole field
+  uint64_t totalBytes = 0; // sizeof the member (arrays: all elements)
   std::string type;   // the field's type name
   std::string source; // "DWARF", "DWARF (debug file PATH)"
   std::string assumed; // the #if choices a computed layout assumes ("" for DWARF)

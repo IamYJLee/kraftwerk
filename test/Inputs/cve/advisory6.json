@@ -1,0 +1,13 @@
+{
+  "id": "CVE-2099-0006",
+  "summary": "minilib: minilib_send uses a closed connection",
+  "affected": [
+    {
+      "package": { "name": "minilib", "ecosystem": "GIT" },
+      "ranges": [ { "type": "SEMVER", "events": [ { "introduced": "0" }, { "fixed": "1.4.2" } ] } ]
+    }
+  ],
+  "references": [
+    { "type": "FIX", "url": "https://github.com/example/minilib/commit/0000000000000000000000000000000000000006" }
+  ]
+}

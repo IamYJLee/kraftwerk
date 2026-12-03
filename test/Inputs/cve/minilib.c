@@ -84,12 +84,68 @@ __attribute__((noinline)) int minilib_ctx_put(struct minilib_ctx *ctx, unsigned 
   return 0;
 }
 
+// CVE-2099-0005 (advisory5.json, fix5.patch): arithmetic in the guard; the
+// vulnerable version checks only n against the capacity, not what is
+// already used.
+__attribute__((noinline)) int minilib_write(struct minilib_buf *b, const unsigned char *src,
+                                            unsigned n) {
+#ifdef MINILIB_FIXED
+  if (b->len + n > b->cap)
+    return -1;
+#else
+  if (n > b->cap)
+    return -1;
+#endif
+  for (unsigned i = 0; i < n; ++i)
+    b->data[b->len + i] = src[i];
+  b->len += n;
+  return 0;
+}
+
+// CVE-2099-0006 (advisory6.json, fix6.patch): a bitfield flag.
+struct minilib_conn {
+  unsigned state : 2;
+  unsigned closed : 1;
+  unsigned refs : 5;
+  int fd;
+};
+int minilib_sent;
+__attribute__((noinline)) int minilib_send(struct minilib_conn *c, int x) {
+#ifdef MINILIB_FIXED
+  if (c->closed)
+    return -1;
+#endif
+  minilib_sent += x + c->fd;
+  return 0;
+}
+
+// CVE-2099-0007 (advisory7.json, fix7.patch): sizeof of a member array.
+struct minilib_name {
+  unsigned len;
+  char name[16];
+};
+__attribute__((noinline)) int minilib_set_name(struct minilib_name *nm, const char *s, size_t n) {
+#ifdef MINILIB_FIXED
+  if (n >= sizeof(nm->name))
+    return -1;
+#endif
+  for (size_t i = 0; i < n; ++i)
+    nm->name[i] = s[i];
+  nm->name[n] = 0;
+  nm->len = (unsigned)n;
+  return 0;
+}
+
 // The entry point of the test builds (-e minilib_selftest): a program that
 // uses the library, so a stripped build still has a call graph.
 unsigned char minilib_out[300];
 int minilib_selftest(const unsigned char *rec, size_t n) {
   static struct minilib_buf buf = {minilib_out, sizeof minilib_out, 0};
   static struct minilib_ctx ctx = {0, &buf};
+  static struct minilib_conn conn;
+  static struct minilib_name nm;
   return minilib_parse_record(rec, n, minilib_out) + minilib_parse_header(rec, n) +
-         minilib_push(&buf, rec[0]) + (int)minilib_version()[0] + minilib_ctx_put(&ctx, rec[1]);
+         minilib_push(&buf, rec[0]) + (int)minilib_version()[0] + minilib_ctx_put(&ctx, rec[1]) +
+         minilib_write(&buf, rec, (unsigned)n) + minilib_send(&conn, rec[2]) +
+         minilib_set_name(&nm, (const char *)rec, n);
 }

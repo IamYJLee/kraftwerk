@@ -8,7 +8,7 @@ import { api, big } from '../api';
 import { navigate, openFunction, setCveResult, useStore } from '../store';
 
 const verdictColor = (v: string) =>
-  v.startsWith('patched') ? 'var(--ok)'
+  /^(likely )?patched/.test(v) ? 'var(--ok)'
   : v.includes('vulnerable') ? 'var(--danger)'
   : 'var(--warn)';
 

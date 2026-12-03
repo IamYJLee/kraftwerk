@@ -1,0 +1,11 @@
+Subject: [PATCH] fix for CVE-2099-0006
+
+diff --git a/src/f6.c b/src/f6.c
+--- a/src/f6.c
++++ b/src/f6.c
+@@ -10,6 +10,7 @@ int minilib_send(struct minilib_conn *c, int x)
+ {
++  if (c->closed)
++    return -1;
+   minilib_sent += x + c->fd;
+   return 0;

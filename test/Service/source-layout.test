@@ -53,7 +53,16 @@
 # RUN: kraftwerk-server %t/a64 --tool=source_field --tool-args='{"source_dir":"%S/../Inputs/cve/layout","file":"hard.h","param_type":"struct hard *","path":"h->c"}' | FileCheck %s --check-prefix=CHAR
 # CHAR: h->c at +0x0: char, 1 bytes, unsigned
 
-# Bitfields are laid out (the members after them are right) but not used
-# as guard operands.
-# RUN: kraftwerk-server %t/x64 --tool=source_field --tool-args='{"source_dir":"%S/../Inputs/cve/layout","file":"hard.h","param_type":"struct hard *","path":"h->big"}' 2>&1 | FileCheck %s --check-prefix=BITFIELD
-# BITFIELD: error: no layout: 'big' is a bitfield
+# Bitfields (SysV: a field does not straddle a unit of its type; DWARF has
+# a at bit 0x80, b at 0x83, big at 0xa0) and an array's total size.
+# RUN: kraftwerk-server %t/x64 --tool=source_field --tool-args='{"source_dir":"%S/../Inputs/cve/layout","file":"hard.h","param_type":"struct hard *","path":"h->b"}' | FileCheck %s --check-prefix=BITB
+# BITB: h->b at +0x10: unsigned:7 bitfield at bit 3, unsigned
+# RUN: kraftwerk-server %t/x64 --tool=source_field --tool-args='{"source_dir":"%S/../Inputs/cve/layout","file":"hard.h","param_type":"struct hard *","path":"h->big"}' | FileCheck %s --check-prefix=BITBIG
+# BITBIG: h->big at +0x14: unsigned:30 bitfield at bit 0, unsigned
+# RUN: llvm-dwarfdump --debug-info %t/x64 | FileCheck %s --check-prefix=DWARFBITS
+# DWARFBITS: DW_AT_name ("b")
+# DWARFBITS: DW_AT_data_bit_offset (0x83)
+# DWARFBITS: DW_AT_name ("big")
+# DWARFBITS: DW_AT_data_bit_offset (0xa0)
+# RUN: kraftwerk-server %t/x64 --tool=source_field --tool-args='{"source_dir":"%S/../Inputs/cve/layout","file":"hard.h","param_type":"struct hard *","path":"h->name"}' | FileCheck %s --check-prefix=ARRAY
+# ARRAY: h->name at +0x40: char, 31 bytes in all

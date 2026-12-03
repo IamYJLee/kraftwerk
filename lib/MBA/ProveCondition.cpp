@@ -1135,22 +1135,35 @@ kraftwerk::mba::PathValue kraftwerk::mba::conditionUnderRelation(
   auto es = encodeRoots(z, c, {cond}, vars);
   if (!es)
     return PathValue::Unknown;
-  auto operand = [&](int idx) -> z3::expr {
-    if (idx < 0) {
-      llvm::SmallString<64> bs;
-      rel.constant.zextOrTrunc(rel.width).toStringUnsigned(bs, 10);
-      return z.bv_val(bs.c_str(), rel.width);
-    }
-    const GuardInput &g = inputs[idx];
-    z3::expr v = g.cWidth >= g.varWidth ? in[idx] : in[idx].extract(g.cWidth - 1, 0);
-    unsigned w = std::min(g.cWidth, g.varWidth);
-    if (w < rel.width)
-      v = g.isSigned ? z3::sext(v, rel.width - w) : z3::zext(v, rel.width - w);
-    else if (w > rel.width)
-      v = v.extract(rel.width - 1, 0);
+  auto fit = [&](z3::expr v, unsigned from, unsigned to, bool sgn) {
+    if (from < to)
+      return sgn ? z3::sext(v, to - from) : z3::zext(v, to - from);
+    if (from > to)
+      return v.extract(to - 1, 0);
     return v;
   };
-  z3::expr a = operand(rel.lhs), b = operand(rel.rhs);
+  auto side = [&](const GuardSide &sd) -> std::optional<z3::expr> {
+    unsigned w = sd.width;
+    if (!w || w > 128)
+      return std::nullopt;
+    z3::expr acc = z.bv_val(int64_t(sd.constant), w);
+    for (const GuardTerm &t : sd.terms) {
+      if (t.input < 0 || unsigned(t.input) >= inputs.size())
+        return std::nullopt;
+      const GuardInput &g = inputs[t.input];
+      unsigned cw = std::min(g.cWidth, g.varWidth);
+      z3::expr v = cw == g.varWidth ? in[t.input] : in[t.input].extract(cw - 1, 0);
+      v = fit(v, cw, w, g.isSigned);
+      if (t.coeff != 1)
+        v = v * z.bv_val(int64_t(t.coeff), w);
+      acc = acc + v;
+    }
+    return fit(acc, w, rel.width, sd.isSigned);
+  };
+  auto sa = side(rel.lhs), sb = side(rel.rhs);
+  if (!sa || !sb)
+    return PathValue::Unknown;
+  z3::expr a = *sa, b = *sb;
   z3::expr p = a == b;
   switch (rel.kind) {
   case InputPredicate::UGT: p = z3::ugt(a, b); break;

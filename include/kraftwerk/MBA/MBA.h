@@ -86,13 +86,24 @@ struct GuardInput {
   unsigned varWidth = 64, cWidth = 64;
   bool isSigned = false;
 };
-/// lhs OP rhs at `width` bits; lhs / rhs are input indices, or -1 for the
-/// constant `constant`.
+/// One side of a guard: constant + sum of coeff * input, computed at the
+/// side's C type (`width`, `isSigned`: the sum wraps there, as in C), then
+/// converted to the comparison's width.
+struct GuardTerm {
+  int input = -1;
+  int64_t coeff = 1;
+};
+struct GuardSide {
+  std::vector<GuardTerm> terms;
+  int64_t constant = 0;
+  unsigned width = 32;
+  bool isSigned = true;
+};
+/// lhs OP rhs at `width` bits.
 struct GuardRelation {
   InputPredicate::Kind kind = InputPredicate::EQ;
   unsigned width = 64;
-  int lhs = 0, rhs = -1;
-  llvm::APInt constant;
+  GuardSide lhs, rhs;
 };
 
 /// Part of a cone leaf that is (low bits of) an input: leaf bits

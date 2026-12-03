@@ -76,7 +76,7 @@
 # RUN: kraftwerk-server %t/a64-vuln --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory.json","patch_file":"%S/../Inputs/cve/fix.patch"}' | FileCheck %s --check-prefix=SVULN
 # SVULN: (references 1 of the hunk's strings): likely vulnerable
 # SVULN: (calls sub_{{[0-9a-f]+}}, which uses the hunk's strings): likely vulnerable
-# SVULN: verdict: vulnerable
+# SVULN: verdict: likely vulnerable
 # RUN: kraftwerk-server %t/fixed-stripped --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory.json","patch_file":"%S/../Inputs/cve/fix.patch"}' | FileCheck %s --check-prefix=SFIXED
 # RUN: kraftwerk-server %t/a64-fixed --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory.json","patch_file":"%S/../Inputs/cve/fix.patch"}' | FileCheck %s --check-prefix=SFIXED
 # SFIXED: (references 2 of the hunk's strings): patched
@@ -122,11 +122,53 @@
 # WIDE: guard `b->len >= b->cap`: a branch exits early for every such value, proven at 0x
 # WIDE: verdict: patched
 
-# Without debug info and without the source, the field guard is not checked
-# (and says why: here the tests run offline, KRAFTWERK_OFFLINE).
+# Guard shapes: arithmetic (C's 32-bit wrap of unsigned + unsigned), a
+# bitfield flag (`if (c->closed)`: != 0, bit 2 of the first byte), sizeof of
+# a member array (16).
+# RUN: kraftwerk-server %t/g-vuln --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory5.json","patch_file":"%S/../Inputs/cve/fix5.patch"}' | FileCheck %s --check-prefix=ARITH-VULN
+# ARITH-VULN: fix adds guard: b->len + n > b->cap -> exit
+# ARITH-VULN: fix missing: guard `b->len + n > b->cap`
+# ARITH-VULN: verdict: vulnerable
+# RUN: kraftwerk-server %t/ga-fixed --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory5.json","patch_file":"%S/../Inputs/cve/fix5.patch"}' | FileCheck %s --check-prefix=ARITH-FIXED
+# ARITH-FIXED: n = parameter 3 (x2, unsigned)
+# ARITH-FIXED: verdict: patched
+# RUN: kraftwerk-server %t/ga-fixed --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory6.json","patch_file":"%S/../Inputs/cve/fix6.patch"}' | FileCheck %s --check-prefix=FLAG-FIXED
+# FLAG-FIXED: c->closed at +0x0 from parameter 1 (x0; unsigned int:1 bitfield at bit 2, DWARF)
+# FLAG-FIXED: verdict: patched
+# RUN: kraftwerk-server %t/g-vuln --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory7.json","patch_file":"%S/../Inputs/cve/fix7.patch"}' | FileCheck %s --check-prefix=SIZEOF-VULN
+# SIZEOF-VULN: sizeof(nm->name) = 16 (DWARF)
+# SIZEOF-VULN: verdict: vulnerable
+# RUN: kraftwerk-server %t/g-fixed --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory7.json","patch_file":"%S/../Inputs/cve/fix7.patch"}' | FileCheck %s --check-prefix=SIZEOF-FIXED
+# SIZEOF-FIXED: verdict: patched
+
+# Without debug info and without the source (the tests run offline,
+# KRAFTWERK_OFFLINE), the layout is inferred from the function's loads:
+# every assignment of distinct loads through the parameter to the fields,
+# unsigned and signed. Proven under one: likely patched; under none: likely
+# vulnerable.
 # RUN: llvm-strip --strip-debug -o %t/nodebug-fixed %t/g-fixed
+# RUN: llvm-strip --strip-debug -o %t/nodebug-vuln %t/g-vuln
 # RUN: kraftwerk-server %t/nodebug-fixed --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory3.json","patch_file":"%S/../Inputs/cve/fix3.patch"}' | FileCheck %s --check-prefix=NODEBUG
-# NODEBUG: fix adds guard: b->len >= b->cap -> exit (not checked: b->len: no debug info (no DWARF in the binary or a local debug file); from the source: cannot read src/buf.c from the source)
+# NODEBUG: b->len: layout inferred from the function's loads through rdi (b->len: no debug info (no DWARF in the binary or a local debug file); from the source: cannot read src/buf.c from the source)
+# NODEBUG: proven at 0x{{[0-9a-f]+}} under an inferred layout (b->len at +0xc (uint32), b->cap at +0x8 (uint32))
+# NODEBUG: verdict: likely patched
+# RUN: kraftwerk-server %t/nodebug-vuln --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory3.json","patch_file":"%S/../Inputs/cve/fix3.patch"}' | FileCheck %s --check-prefix=NODEBUG-VULN
+# NODEBUG-VULN: fix missing: guard `b->len >= b->cap`: no branch exits for those values under any of the {{[0-9]+}} layouts the function's loads allow
+# NODEBUG-VULN: verdict: likely vulnerable
+# Nested (two loads) and arithmetic guards, AArch64 too.
+# RUN: llvm-strip --strip-debug -o %t/nodebug-a64-fixed %t/ga-fixed
+# RUN: kraftwerk-server %t/nodebug-a64-fixed --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory4.json","patch_file":"%S/../Inputs/cve/fix4.patch"}' | FileCheck %s --check-prefix=NODEBUG-NESTED
+# NODEBUG-NESTED: under an inferred layout (ctx->out->len at +0x8 -> +0xc (uint32), ctx->out->cap at +0x8 -> +0x8 (uint32))
+# RUN: kraftwerk-server %t/nodebug-a64-fixed --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory5.json","patch_file":"%S/../Inputs/cve/fix5.patch"}' | FileCheck %s --check-prefix=NODEBUG-ARITH
+# NODEBUG-ARITH: under an inferred layout (b->len at +0xc (uint32), b->cap at +0x8 (uint32))
+# NODEBUG-ARITH: verdict: likely patched
+# A flag may be a bitfield, which whole loads do not show: not checked.
+# RUN: kraftwerk-server %t/nodebug-fixed --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory6.json","patch_file":"%S/../Inputs/cve/fix6.patch"}' | FileCheck %s --check-prefix=NODEBUG-FLAG
+# NODEBUG-FLAG: not checked: guard `c->closed`: no layout, and a flag may be a bitfield the loads do not show
+# With the source, the bitfield's bit comes from its header.
+# RUN: kraftwerk-server %t/nodebug-fixed --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory6.json","patch_file":"%S/../Inputs/cve/fix6.patch","source_dir":"%S/../Inputs/cve/src"}' | FileCheck %s --check-prefix=SRC-FLAG
+# SRC-FLAG: c->closed at +0x0 from parameter 1 (rdi; unsigned:1 bitfield at bit 2, computed from include/minilib/conn.h, LP64)
+# SRC-FLAG: verdict: patched
 
 # With the source (source_dir: the project at the fix commit, here
 # test/Inputs/cve/src) the layout is computed from its headers

@@ -90,7 +90,9 @@ Fingerprints fingerprints(const PatchHunk &hunk);
 /// An operand of a guard: a constant, a parameter, or a field reached from
 /// a pointer parameter (`b->len`, `b->hdr.len`, `b->hdr->len`).
 struct GuardOperand {
-  enum Kind { Const, Param, Field } kind = Const;
+  /// SizeofField: sizeof(param->path); SizeofType: sizeof(a basic type),
+  /// `paramType` holding the type.
+  enum Kind { Const, Param, Field, SizeofField, SizeofType } kind = Const;
   int param = -1;              // Param, Field: 0-based parameter index
   std::string paramType;       // the parameter's C type
   std::vector<PathStep> path;  // Field: the steps after the parameter
@@ -98,12 +100,26 @@ struct GuardOperand {
   std::string text;            // as written
 };
 
+/// One side of a guard: constant + sum of coeff * operand
+/// (`b->len + n`, `off + 4`, `2 * count`, `sizeof(b->name) - 1`).
+struct GuardExpr {
+  std::vector<std::pair<GuardOperand, int64_t>> terms;
+  int64_t constant = 0;
+  std::string text;
+  bool isConst() const {
+    for (const auto &t : terms)
+      if (t.first.kind != GuardOperand::Const)
+        return false;
+    return true;
+  }
+};
+
 /// A check the fix adds that exits early: `if (len > 260) return ...;`,
-/// `if (!p) goto err;`, `if (b->len >= b->cap) return -1;`.
+/// `if (!p) goto err;`, `if (b->len + n > b->cap) return -1;`.
 struct FixGuard {
   std::string text; // "b->len >= b->cap"
   std::string op;   // ">", ">=", "<", "<=", "==", "!="
-  GuardOperand lhs, rhs;
+  GuardExpr lhs, rhs;
 };
 
 std::vector<FixGuard> fixGuards(const PatchHunk &hunk);

@@ -210,11 +210,19 @@ std::optional<FieldLayout> service::fieldLayout(StringRef binaryPath, StringRef 
             (type.getShortName() ? std::string(type.getShortName()) : std::string("the struct"));
       return std::nullopt;
     }
-    if (member.find(dwarf::DW_AT_bit_size) || member.find(dwarf::DW_AT_data_bit_offset)) {
-      why = "'" + st.name + "' is a bitfield";
-      return std::nullopt;
-    }
-    if (auto loc = member.find(dwarf::DW_AT_data_member_location)) {
+    if (auto bs = member.find(dwarf::DW_AT_bit_size)) {
+      // A bitfield (only as the last step): its bit position from the
+      // record's start (DW_AT_data_bit_offset, DWARF 4+).
+      auto dbo = member.find(dwarf::DW_AT_data_bit_offset);
+      if (si + 1 != steps.size() || !dbo) {
+        why = "'" + st.name + "' is a bitfield in a form not handled";
+        return std::nullopt;
+      }
+      uint64_t pos = dbo->getAsUnsignedConstant().value_or(0);
+      out.bits = unsigned(bs->getAsUnsignedConstant().value_or(0));
+      out.bitOffset = unsigned(pos % 8);
+      off += pos / 8;
+    } else if (auto loc = member.find(dwarf::DW_AT_data_member_location)) {
       if (auto k = loc->getAsUnsignedConstant())
         off += *k;
       else {
@@ -223,6 +231,31 @@ std::optional<FieldLayout> service::fieldLayout(StringRef binaryPath, StringRef 
       }
     }
     type = strip(member.getAttributeValueAsReferencedDie(dwarf::DW_AT_type));
+    if (si + 1 == steps.size()) {
+      // sizeof the member: the type's size, arrays element size times count
+      std::function<uint64_t(DWARFDie)> sizeOf = [&](DWARFDie t) -> uint64_t {
+        t = strip(t);
+        if (!t)
+          return 0;
+        if (auto sz = t.find(dwarf::DW_AT_byte_size))
+          return sz->getAsUnsignedConstant().value_or(0);
+        if (t.getTag() == dwarf::DW_TAG_pointer_type)
+          return src->getBytesInAddress();
+        if (t.getTag() == dwarf::DW_TAG_array_type) {
+          uint64_t n = 1;
+          for (DWARFDie sub : t.children())
+            if (sub.getTag() == dwarf::DW_TAG_subrange_type) {
+              if (auto c = sub.find(dwarf::DW_AT_count))
+                n *= c->getAsUnsignedConstant().value_or(0);
+              else if (auto ub = sub.find(dwarf::DW_AT_upper_bound))
+                n *= ub->getAsUnsignedConstant().value_or(0) + 1;
+            }
+          return n * sizeOf(t.getAttributeValueAsReferencedDie(dwarf::DW_AT_type));
+        }
+        return 0;
+      };
+      out.totalBytes = sizeOf(type);
+    }
   }
   out.offsets.push_back(off);
   // The field's size and signedness.
@@ -243,6 +276,10 @@ std::optional<FieldLayout> service::fieldLayout(StringRef binaryPath, StringRef 
     out.isSigned = enc == dwarf::DW_ATE_signed || enc == dwarf::DW_ATE_signed_char ||
                    base.getTag() == dwarf::DW_TAG_enumeration_type;
     out.type = base.getShortName() ? base.getShortName() : "";
+  } else if (out.totalBytes) {
+    // An array or struct member: only its size is usable (sizeof).
+    out.type = base.getShortName() ? base.getShortName() : "aggregate";
+    return out;
   } else {
     why = "the field is not a number or a pointer";
     return std::nullopt;

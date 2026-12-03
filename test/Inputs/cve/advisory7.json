@@ -1,0 +1,13 @@
+{
+  "id": "CVE-2099-0007",
+  "summary": "minilib: minilib_set_name overflows the name buffer",
+  "affected": [
+    {
+      "package": { "name": "minilib", "ecosystem": "GIT" },
+      "ranges": [ { "type": "SEMVER", "events": [ { "introduced": "0" }, { "fixed": "1.4.2" } ] } ]
+    }
+  ],
+  "references": [
+    { "type": "FIX", "url": "https://github.com/example/minilib/commit/0000000000000000000000000000000000000007" }
+  ]
+}

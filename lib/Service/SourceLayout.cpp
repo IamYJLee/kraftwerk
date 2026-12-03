@@ -372,7 +372,9 @@ struct TypeInfo {
 struct Member {
   std::string name;
   uint64_t offset = 0;
-  unsigned bitSize = 0; // bitfield
+  unsigned bitSize = 0;  // bitfield
+  unsigned bitStart = 0; // bitfield: first bit within the byte at offset
+  uint64_t bytes = 0;    // sizeof the member (arrays: all elements)
   TypeInfo type;
 };
 
@@ -668,6 +670,7 @@ RecordLayout Layouter::layoutOne(StringRef text, bool isUnion, bool packed, unsi
     if (packed)
       align = 1;
     maxAlign = std::max(maxAlign, align);
+    mem.bytes = size;
     if (isUnion) {
       mem.offset = 0;
       bit = std::max<uint64_t>(bit, uint64_t(size) * 8);
@@ -845,6 +848,7 @@ RecordLayout Layouter::layoutOne(StringRef text, bool isUnion, bool packed, unsi
           bit = alignTo(bit, unit);
         mem.bitSize = unsigned(*n);
         mem.offset = bit / 8;
+        mem.bitStart = unsigned(bit % 8);
         if (!packed)
           maxAlign = std::max(maxAlign, align);
         bit += uint64_t(*n);
@@ -970,6 +974,8 @@ std::vector<FieldLayout> service::sourceFieldLayouts(const SourceProvider &files
     std::string prefix;      // inside an inline nested record: its member name
     TypeInfo type;           // the type reached so far
     std::string assumed, file;
+    unsigned bitSize = 0, bitStart = 0;
+    uint64_t bytes = 0;
   };
   std::vector<Cand> cands;
   {
@@ -1031,11 +1037,14 @@ std::vector<FieldLayout> service::sourceFieldLayouts(const SourceProvider &files
                                  st.name + "'";
           continue;
         }
-        if (found->bitSize) {
+        if (found->bitSize && si + 1 != steps.size()) {
           why = "'" + st.name + "' is a bitfield";
           continue;
         }
         Cand n = c;
+        n.bitSize = found->bitSize;
+        n.bitStart = found->bitStart;
+        n.bytes = found->bytes;
         n.type = found->type;
         if (found->type.record == "<nested>") {
           // flattened children carry offsets from the outer start
@@ -1057,14 +1066,18 @@ std::vector<FieldLayout> service::sourceFieldLayouts(const SourceProvider &files
   }
   std::vector<FieldLayout> out;
   for (Cand &c : cands) {
-    if (!c.type.ok || c.type.size == 0 || c.type.size > 8 || !c.type.record.empty()) {
+    bool scalar = c.type.ok && c.type.size && c.type.size <= 8 && c.type.record.empty() && c.bytes <= 8;
+    if (!scalar && !c.bytes) {
       why = "the field is not a number or a pointer";
       continue;
     }
     FieldLayout f;
     f.offsets = c.offsets;
     f.offsets.push_back(c.off);
-    f.bytes = c.type.size;
+    f.bytes = scalar ? c.type.size : 0; // 0: an aggregate (only sizeof is usable)
+    f.bits = c.bitSize;
+    f.bitOffset = c.bitStart;
+    f.totalBytes = c.bytes;
     f.isSigned = c.type.isSigned;
     f.type = c.type.name.empty() ? (c.type.pointer ? "pointer" : "?") : c.type.name;
     f.source = "computed from " + (c.file.empty() ? startFile.str() : c.file) + ", " + model.name;

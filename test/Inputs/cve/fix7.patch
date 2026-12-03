@@ -1,0 +1,11 @@
+Subject: [PATCH] fix for CVE-2099-0007
+
+diff --git a/src/f7.c b/src/f7.c
+--- a/src/f7.c
++++ b/src/f7.c
+@@ -10,6 +10,7 @@ int minilib_set_name(struct minilib_name *nm, const char *s, size_t n)
+ {
++  if (n >= sizeof(nm->name))
++    return -1;
+   for (size_t i = 0; i < n; ++i)
+   return 0;

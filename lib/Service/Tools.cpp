@@ -998,8 +998,14 @@ std::vector<Tool> makeTools() {
                    std::string chain;
                    for (size_t k = 0; k < f.offsets.size(); ++k)
                      chain += (k ? " -> +" : "+") + ("0x" + llvm::utohexstr(f.offsets[k], true));
-                   out += path + " at " + chain + ": " + f.type + ", " + std::to_string(f.bytes) +
-                          " bytes, " + (f.isSigned ? "signed" : "unsigned") + " (" + f.source + ")\n";
+                   std::string what = f.bits ? f.type + ":" + std::to_string(f.bits) + " bitfield at bit " +
+                                                   std::to_string(f.bitOffset)
+                                     : f.bytes ? f.type + ", " + std::to_string(f.bytes) + " bytes"
+                                               : f.type + ", " + std::to_string(f.totalBytes) + " bytes in all";
+                   if (f.bytes && f.totalBytes > f.bytes)
+                     what += " (" + std::to_string(f.totalBytes) + " bytes in all)";
+                   out += path + " at " + chain + ": " + what + ", " + (f.isSigned ? "signed" : "unsigned") +
+                          " (" + f.source + ")\n";
                  }
                  return out;
                }});
@@ -1031,13 +1037,11 @@ std::vector<Tool> makeTools() {
                    for (const auto &l : h.added)
                      os << "  + " << l << "\n";
                    for (const FixGuard &g : fixGuards(h)) {
-                     auto what = [](const GuardOperand &o) {
-                       return o.kind == GuardOperand::Const ? o.text
-                              : o.text + " (parameter " + std::to_string(o.param + 1) + ", " + o.paramType + ")";
-                     };
-                     os << "  guard: " << g.text << " -> exit; " << what(g.lhs);
-                     if (g.rhs.kind != GuardOperand::Const)
-                       os << ", " << what(g.rhs);
+                     os << "  guard: " << g.text << " -> exit";
+                     for (const GuardExpr *e : {&g.lhs, &g.rhs})
+                       for (const auto &[o, k] : e->terms)
+                         if (o.kind == GuardOperand::Param || o.kind == GuardOperand::Field)
+                           os << "; " << o.text << " (parameter " << o.param + 1 << ", " << o.paramType << ")";
                      os << "\n";
                    }
                    if (f.empty() && fixGuards(h).empty())

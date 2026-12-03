@@ -49,6 +49,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <deque>
 #include <map>
 #include <optional>
 #include <tuple>
@@ -678,10 +679,13 @@ std::vector<FixGuard> service::fixGuards(const PatchHunk &h) {
               break;
             }
         }
-        if (opAt == StringRef::npos)
-          continue;
-        lhsT = c.take_front(opAt).trim().str();
-        rhsT = c.drop_front(opAt + op.size()).trim().str();
+        if (opAt == StringRef::npos) {
+          // A bare value: `if (c->closed)` means c->closed != 0.
+          lhsT = c.str(), rhsT = "0", op = "!=";
+        } else {
+          lhsT = c.take_front(opAt).trim().str();
+          rhsT = c.drop_front(opAt + op.size()).trim().str();
+        }
       }
       auto operand = [&](StringRef t) -> std::optional<GuardOperand> {
         t = t.trim();
@@ -749,15 +753,87 @@ std::vector<FixGuard> service::fixGuards(const PatchHunk &h) {
         }
         return o;
       };
-      auto l = operand(lhsT), r = operand(rhsT);
-      if (!l || !r || (l->kind == GuardOperand::Const && r->kind == GuardOperand::Const))
+      // A side: terms split at top-level + and - ("->" is not a minus).
+      auto side = [&](StringRef t) -> std::optional<GuardExpr> {
+        GuardExpr e;
+        e.text = t.trim().str();
+        std::vector<std::pair<StringRef, int>> parts; // term text, sign
+        {
+          t = t.trim();
+          int dp = 0, sign = 1;
+          size_t from = 0;
+          if (t.starts_with("-") && !t.starts_with("->")) {
+            sign = -1;
+            from = 1;
+          }
+          for (size_t i = from; i < t.size(); ++i) {
+            dp += t[i] == '(' || t[i] == '[' ? 1 : t[i] == ')' || t[i] == ']' ? -1 : 0;
+            if (dp)
+              continue;
+            bool minus = t[i] == '-' && !(i + 1 < t.size() && (t[i + 1] == '>' || t[i + 1] == '-'));
+            if ((t[i] == '+' && !(i + 1 < t.size() && t[i + 1] == '+')) || minus) {
+              if (i == from)
+                return std::nullopt;
+              parts.push_back({t.slice(from, i).trim(), sign});
+              sign = t[i] == '-' ? -1 : 1;
+              from = i + 1;
+            }
+          }
+          parts.push_back({t.drop_front(from).trim(), sign});
+        }
+        for (auto [pt, sign] : parts) {
+          int64_t coeff = sign;
+          // k * x, x * k
+          if (size_t star = pt.find('*'); star != StringRef::npos && star > 0 && star + 1 < pt.size()) {
+            StringRef a = pt.take_front(star).trim(), b = pt.drop_front(star + 1).trim();
+            uint64_t k;
+            static const Regex kNum("^(0[xX][0-9a-fA-F]+|[0-9]+)[uUlL]*$");
+            SmallVector<StringRef> m;
+            if (kNum.match(a, &m) && !m[1].getAsInteger(0, k))
+              coeff *= int64_t(k), pt = b;
+            else if (kNum.match(b, &m) && !m[1].getAsInteger(0, k))
+              coeff *= int64_t(k), pt = a;
+          }
+          // sizeof(param->field), sizeof(type)
+          if (pt.starts_with("sizeof")) {
+            StringRef inner = pt.drop_front(6).trim();
+            if (inner.starts_with("(") && inner.ends_with(")"))
+              inner = inner.drop_front().drop_back().trim();
+            auto f = operand(inner);
+            GuardOperand o;
+            o.text = pt.str();
+            if (f && f->kind == GuardOperand::Field) {
+              o = *f;
+              o.kind = GuardOperand::SizeofField;
+              o.text = pt.str();
+            } else if (!inner.contains("->") && !inner.contains('.')) {
+              o.kind = GuardOperand::SizeofType;
+              o.paramType = inner.str();
+            } else {
+              return std::nullopt;
+            }
+            e.terms.push_back({o, coeff});
+            continue;
+          }
+          auto o = operand(pt);
+          if (!o)
+            return std::nullopt;
+          if (o->kind == GuardOperand::Const)
+            e.constant += coeff * int64_t(o->value);
+          else
+            e.terms.push_back({*o, coeff});
+        }
+        return e;
+      };
+      auto l = side(lhsT), r = side(rhsT);
+      if (!l || !r || (l->isConst() && r->isConst()))
         continue;
       FixGuard g;
       g.text = c.str();
       g.op = op;
       g.lhs = *l;
       g.rhs = *r;
-      if (g.lhs.kind == GuardOperand::Const) { // constant to the right
+      if (g.lhs.isConst()) { // constants to the right
         std::swap(g.lhs, g.rhs);
         g.op = op == ">" ? "<" : op == "<" ? ">" : op == ">=" ? "<=" : op == "<=" ? ">=" : op;
       }
@@ -1044,30 +1120,57 @@ struct ResolvedOperand {
   std::string reg;                // Param, Field: the parameter's register
   std::vector<uint64_t> offsets;  // Field: the load chain from the register
   std::string assumed;            // Field: the #if choices of its layout
-  unsigned loadBits = 0;          // Field: the field's width
+  unsigned loadBits = 0;          // Field: the field's width in bits
+  unsigned bitOffset = 0;         // Field: a bitfield's first bit in its bytes
+  unsigned inferDepth = 0;        // Field without a layout: loads to infer it from
+  std::string text;               // Field: as written ("b->len")
   std::string desc;               // "b->len at +0xc (unsigned int, DWARF)"
 };
 
-/// C's usual arithmetic conversions for a comparison: the width and
-/// signedness both sides are converted to.
-std::pair<unsigned, bool> commonType(const ResolvedOperand &a, const ResolvedOperand &b) {
-  auto promote = [](const ResolvedOperand &o) {
-    if (o.isConst) // an integer constant: int, else long / unsigned long
-      return o.value <= 0x7fffffffull ? std::make_pair(32u, true)
-             : o.value <= 0x7fffffffffffffffull ? std::make_pair(64u, true)
-                                                : std::make_pair(64u, false);
-    if (o.cWidth < 32)
-      return std::make_pair(32u, true);
-    return std::make_pair(o.cWidth, o.isSigned);
+/// One side of a guard, resolved: constant + sum of coeff * operand.
+struct ResolvedExpr {
+  std::vector<std::pair<ResolvedOperand, int64_t>> terms;
+  int64_t constant = 0;
+};
+
+/// C's usual arithmetic conversions: the type two operands meet in (after
+/// integer promotion: anything narrower than int becomes int).
+std::pair<unsigned, bool> usualConversion(std::pair<unsigned, bool> a, std::pair<unsigned, bool> b) {
+  auto promote = [](std::pair<unsigned, bool> t) {
+    return t.first < 32 ? std::make_pair(32u, true) : t;
   };
-  auto [wa, sa] = promote(a);
-  auto [wb, sb] = promote(b);
-  if (sa == sb)
-    return {std::max(wa, wb), sa};
-  unsigned wu = sa ? wb : wa, ws = sa ? wa : wb;
-  if (wu >= ws)
-    return {wu, false};
-  return {ws, true};
+  a = promote(a), b = promote(b);
+  if (a.second == b.second)
+    return {std::max(a.first, b.first), a.second};
+  auto u = a.second ? b : a, sg = a.second ? a : b;
+  if (u.first >= sg.first)
+    return {u.first, false};
+  return {sg.first, true};
+}
+
+std::pair<unsigned, bool> typeOfConstant(int64_t v) {
+  return v >= INT32_MIN && v <= INT32_MAX ? std::make_pair(32u, true) : std::make_pair(64u, true);
+}
+
+std::pair<unsigned, bool> typeOfOperand(const ResolvedOperand &o) {
+  if (o.isConst)
+    return o.value <= 0x7fffffffull ? std::make_pair(32u, true)
+           : o.value <= 0x7fffffffffffffffull ? std::make_pair(64u, true)
+                                              : std::make_pair(64u, false);
+  return {o.cWidth, o.isSigned};
+}
+
+/// The C type of a side: its terms and constant under the usual conversions.
+std::pair<unsigned, bool> typeOfExpr(const ResolvedExpr &e) {
+  std::pair<unsigned, bool> t = e.terms.empty() ? typeOfConstant(e.constant) : std::make_pair(32u, true);
+  bool first = true;
+  for (const auto &[o, k] : e.terms) {
+    t = first ? usualConversion(typeOfOperand(o), {32, true}) : usualConversion(t, typeOfOperand(o));
+    first = false;
+  }
+  if (!e.terms.empty() && e.constant)
+    t = usualConversion(t, typeOfConstant(e.constant));
+  return t;
 }
 
 /// Where the fix's guard is in a lifted function: a conditional branch
@@ -1081,8 +1184,65 @@ struct GuardResult {
   std::optional<uint64_t> at;       // the branch's instruction
 };
 
-GuardResult findGuard(mlir::Operation *module, const FixGuard &g, const ResolvedOperand &lo,
-                      const ResolvedOperand &ro) {
+/// The loads a function makes through its parameter register `reg`: each
+/// as its load chain (offsets from the register, then from each loaded
+/// pointer) and width in bits, with `depth` loads in the chain. Candidates
+/// for a field whose layout is unknown.
+std::vector<std::pair<std::vector<uint64_t>, unsigned>> fieldLoads(mlir::Operation *module, StringRef reg,
+                                                                   unsigned depth) {
+  std::vector<std::pair<std::vector<uint64_t>, unsigned>> out;
+  mlir::func::FuncOp fn;
+  module->walk([&](mlir::func::FuncOp f) {
+    if (!fn && !f.getBody().empty())
+      fn = f;
+  });
+  const common::ArchInfo *arch = fn ? common::archOf(fn) : nullptr;
+  if (!arch)
+    return out;
+  mlir::Block &entry = fn.getBody().front();
+  mlir::Value base;
+  for (unsigned i = 0; i < entry.getNumArguments(); ++i)
+    if (arch->valueName(i) == reg && mlir::isa<mlir::IntegerType>(entry.getArgument(i).getType()))
+      base = entry.getArgument(i);
+  if (!base)
+    return out;
+  std::function<std::optional<std::vector<uint64_t>>(mlir::Value, unsigned)> chainOf;
+  chainOf = [&](mlir::Value addr, unsigned lvl) -> std::optional<std::vector<uint64_t>> {
+    if (lvl > 4)
+      return std::nullopt;
+    mlir::Value b = addr;
+    uint64_t off = 0;
+    if (auto add = addr.getDefiningOp<mlir::arith::AddIOp>()) {
+      llvm::APInt k;
+      if (matchPattern(add.getRhs(), mlir::m_ConstantInt(&k)))
+        b = add.getLhs(), off = k.getZExtValue();
+      else if (matchPattern(add.getLhs(), mlir::m_ConstantInt(&k)))
+        b = add.getRhs(), off = k.getZExtValue();
+    }
+    if (off > 0x10000)
+      return std::nullopt;
+    if (b == base)
+      return std::vector<uint64_t>{off};
+    if (auto ld = b.getDefiningOp<mach::LoadOp>())
+      if (auto c = chainOf(ld.getAddr(), lvl + 1)) {
+        c->push_back(off);
+        return c;
+      }
+    return std::nullopt;
+  };
+  std::set<std::pair<std::vector<uint64_t>, unsigned>> seen;
+  fn.walk([&](mach::LoadOp ld) {
+    unsigned w = mlir::isa<mlir::IntegerType>(ld.getType()) ? ld.getType().getIntOrFloatBitWidth() : 0;
+    if (!w || w > 64)
+      return;
+    if (auto c = chainOf(ld.getAddr(), 0); c && c->size() == depth && seen.insert({*c, w}).second)
+      out.push_back({*c, w});
+  });
+  return out;
+}
+
+GuardResult findGuard(mlir::Operation *module, const FixGuard &g, const ResolvedExpr &le,
+                      const ResolvedExpr &re) {
   GuardResult res;
   mlir::func::FuncOp fn;
   module->walk([&](mlir::func::FuncOp f) {
@@ -1108,14 +1268,21 @@ GuardResult findGuard(mlir::Operation *module, const FixGuard &g, const Resolved
     bool field = false;
     std::vector<uint64_t> offsets;
     unsigned bits = 0;
+    unsigned bitOffset = 0;          // a bitfield's first bit
   };
   std::vector<Matcher> matchers;
+  bool failed = false;
+  // One input per distinct operand (the same field twice is one input).
   auto addInput = [&](const ResolvedOperand &o) -> int {
-    if (o.isConst)
-      return -1;
     mlir::Value base = argOf(o.reg);
-    if (!base)
-      return -2;
+    if (!base) {
+      failed = true;
+      return -1;
+    }
+    for (size_t k = 0; k < matchers.size(); ++k)
+      if (matchers[k].base == base && matchers[k].offsets == o.offsets &&
+          matchers[k].bitOffset == o.bitOffset && (o.offsets.empty() || matchers[k].bits == o.loadBits))
+        return int(k);
     Matcher m;
     m.base = base;
     unsigned bw = base.getType().getIntOrFloatBitWidth();
@@ -1128,6 +1295,7 @@ GuardResult findGuard(mlir::Operation *module, const FixGuard &g, const Resolved
       m.field = true;
       m.offsets = o.offsets;
       m.bits = o.loadBits;
+      m.bitOffset = o.bitOffset;
       gi.varWidth = gi.cWidth = o.loadBits;
     }
     gi.isSigned = o.isSigned;
@@ -1135,8 +1303,22 @@ GuardResult findGuard(mlir::Operation *module, const FixGuard &g, const Resolved
     matchers.push_back(m);
     return int(inputs.size()) - 1;
   };
-  int li = addInput(lo), ri = addInput(ro);
-  if (li == -2 || ri == -2 || inputs.empty())
+  auto buildSide = [&](const ResolvedExpr &e) {
+    mba::GuardSide sd;
+    sd.constant = e.constant;
+    for (const auto &[o, k] : e.terms) {
+      if (o.isConst) {
+        sd.constant += int64_t(o.value) * k;
+        continue;
+      }
+      sd.terms.push_back({addInput(o), k});
+    }
+    auto [w, sg] = typeOfExpr(e);
+    sd.width = w, sd.isSigned = sg;
+    return sd;
+  };
+  mba::GuardSide lside = buildSide(le), rside = buildSide(re);
+  if (failed || inputs.empty())
     return res;
   // Set below, once the classifier exists: every operand is seen read.
   // `a` = (the pointer of a field's last level) + k: k, else nullopt. The
@@ -1174,6 +1356,10 @@ GuardResult findGuard(mlir::Operation *module, const FixGuard &g, const Resolved
     unsigned w = mlir::isa<mlir::IntegerType>(l.getType()) ? l.getType().getIntOrFloatBitWidth() : 0;
     if (!w)
       return parts;
+    // A zero extension keeps the parts at their bits (a byte load widened
+    // before a bitfield test).
+    if (auto ext = l.getDefiningOp<mlir::arith::ExtUIOp>())
+      return classify(ext.getIn());
     // A slice of a wide value (one load of adjacent fields, split): the
     // parts of the value inside the slice's window.
     if (auto sl = l.getDefiningOp<mach::SliceOp>()) {
@@ -1219,9 +1405,9 @@ GuardResult findGuard(mlir::Operation *module, const FixGuard &g, const Resolved
       split(ld.getAddr(), b, k0);
       int last = int(m.offsets.size()) - 1;
       uint64_t fieldOff = m.offsets[last];
-      if (fieldOff < k0 || (fieldOff - k0) * 8 + m.bits > w || !pointerIs(b, m, last))
+      if (fieldOff < k0 || (fieldOff - k0) * 8 + m.bitOffset + m.bits > w || !pointerIs(b, m, last))
         continue;
-      parts.push_back({int(k), unsigned((fieldOff - k0) * 8), m.bits});
+      parts.push_back({int(k), unsigned((fieldOff - k0) * 8 + m.bitOffset), m.bits});
     }
     return parts;
   };
@@ -1244,12 +1430,11 @@ GuardResult findGuard(mlir::Operation *module, const FixGuard &g, const Resolved
     });
     res.paramUsed = llvm::any_of(seen, [](bool b) { return b; });
   }
-  auto [cw, csigned] = commonType(lo, ro);
+  auto [cw, csigned] = usualConversion({lside.width, lside.isSigned}, {rside.width, rside.isSigned});
   mba::GuardRelation rel;
   rel.width = cw;
-  rel.lhs = li;
-  rel.rhs = ri;
-  rel.constant = llvm::APInt(cw, lo.isConst ? lo.value : ro.value);
+  rel.lhs = lside;
+  rel.rhs = rside;
   StringRef op = g.op;
   using K = mba::InputPredicate;
   rel.kind = op == ">"    ? (csigned ? K::SGT : K::UGT)
@@ -1543,7 +1728,7 @@ std::string service::matchCve(Session &s, const CveAdvisory &adv,
 
   // 2. Each changed function: where it is, what its lifted code contains.
   json::Array jHunks;
-  unsigned patched = 0, vulnerable = 0, examined = 0;
+  unsigned patched = 0, vulnerable = 0, sure = 0, examined = 0;
   std::set<std::pair<std::string, uint64_t>> done;
   for (const PatchHunk &h : hunks) {
     if (cancel && cancel->load())
@@ -1578,7 +1763,10 @@ std::string service::matchCve(Session &s, const CveAdvisory &adv,
     std::vector<std::string> regs = argumentRegisters(s.defaultAbi());
     struct Resolved {
       FixGuard g;
-      ResolvedOperand lo, ro;
+      ResolvedExpr le, re;
+      std::string layout; // the field layout it assumes (for the report)
+      bool inferred = false; // the layout is inferred from the function's loads
+      bool infer = false;    // some field needs inference (expanded per function)
     };
     std::vector<Resolved> resolvedGuards;
     for (const FixGuard &g : fixGuards(h)) {
@@ -1586,12 +1774,51 @@ std::string service::matchCve(Session &s, const CveAdvisory &adv,
       // An operand's candidates: one, or one per layout a field may have
       // (computed from source with #if blocks). Fields: DWARF first, else
       // the layout computed from the fix commit's source (or source_dir).
+      auto layoutsOf = [&](const GuardOperand &o) {
+        std::vector<FieldLayout> layouts;
+        std::string dwarfWhy;
+        if (auto fl = fieldLayout(s.path(), h.function, unsigned(o.param), o.paramType, o.path, dwarfWhy))
+          layouts.push_back(*fl);
+        if (layouts.empty() && (!hint.sourceDir.empty() || !h.fixUrl.empty())) {
+          std::string srcWhy;
+          layouts = sourceFieldLayouts(sourceProviderFor(h.fixUrl, hint.sourceDir), h.file, o.paramType,
+                                       o.path, dataModelFor(*s.image()), srcWhy);
+          if (layouts.empty())
+            why = o.text + ": " + dwarfWhy + "; from the source: " + srcWhy;
+        } else if (layouts.empty()) {
+          why = o.text + ": " + dwarfWhy + "; no source to compute it from (give source_dir)";
+        }
+        return layouts;
+      };
       auto resolve = [&](const GuardOperand &o) -> std::vector<ResolvedOperand> {
         ResolvedOperand r;
         if (o.kind == GuardOperand::Const) {
           r.isConst = true;
           r.value = o.value;
           r.desc = o.text;
+          return {r};
+        }
+        if (o.kind == GuardOperand::SizeofType) {
+          // sizeof a basic type, from the target's data model
+          DataModel dm = dataModelFor(*s.image());
+          StringRef t = StringRef(o.paramType).trim();
+          uint64_t sz = t.contains('*') ? dm.pointer
+                        : t == "char" || t == "unsigned char" || t == "signed char" ? 1
+                        : t == "short" || t == "unsigned short" ? 2
+                        : t == "int" || t == "unsigned" || t == "unsigned int" || t == "float" ? 4
+                        : t == "long" || t == "unsigned long" ? dm.long_
+                        : t == "long long" || t == "unsigned long long" || t == "double" ? 8
+                        : t == "size_t" || t == "ssize_t" || t == "uintptr_t" || t == "intptr_t" ? dm.pointer
+                                                                                             : 0;
+          if (auto it = intType(t); !sz && it)
+            sz = it->first / 8;
+          if (!sz) {
+            why = "unknown size: " + o.text;
+            return {};
+          }
+          r.isConst = true;
+          r.value = sz;
+          r.desc = o.text + " = " + std::to_string(sz);
           return {r};
         }
         if (o.param < 0 || size_t(o.param) >= regs.size()) {
@@ -1611,52 +1838,119 @@ std::string service::matchCve(Session &s, const CveAdvisory &adv,
                    o.paramType + ")";
           return {r};
         }
-        std::vector<FieldLayout> layouts;
-        std::string dwarfWhy;
-        if (auto fl = fieldLayout(s.path(), h.function, unsigned(o.param), o.paramType, o.path, dwarfWhy))
-          layouts.push_back(*fl);
-        if (layouts.empty() && (!hint.sourceDir.empty() || !h.fixUrl.empty())) {
-          std::string srcWhy;
-          layouts = sourceFieldLayouts(sourceProviderFor(h.fixUrl, hint.sourceDir), h.file, o.paramType,
-                                       o.path, dataModelFor(*s.image()), srcWhy);
-          if (layouts.empty())
-            why = o.text + ": " + dwarfWhy + "; from the source: " + srcWhy;
-        } else if (layouts.empty()) {
-          why = o.text + ": " + dwarfWhy + "; no source to compute it from (give source_dir)";
-        }
         std::vector<ResolvedOperand> out;
-        for (const FieldLayout &fl : layouts) {
+        std::vector<FieldLayout> layouts = layoutsOf(o);
+        if (layouts.empty() && o.kind == GuardOperand::Field) {
+          // No layout: inferred per function from its loads.
           ResolvedOperand f = r;
-          f.offsets = fl.offsets;
-          f.loadBits = fl.bytes * 8;
-          f.cWidth = f.loadBits;
-          f.isSigned = fl.isSigned;
-          f.assumed = fl.assumed;
+          unsigned depth = 0;
+          for (const PathStep &st : o.path)
+            depth += st.arrow;
+          f.inferDepth = depth;
+          f.text = o.text;
+          f.desc = o.text + ": layout inferred from the function's loads through " + f.reg + " (" + why + ")";
+          why.clear();
+          return {f};
+        }
+        for (const FieldLayout &fl : layouts) {
           std::string chain;
           for (size_t k = 0; k < fl.offsets.size(); ++k)
             chain += (k ? " -> +" : "+") + ("0x" + utohexstr(fl.offsets[k], true));
+          if (o.kind == GuardOperand::SizeofField) {
+            if (!fl.totalBytes)
+              continue;
+            ResolvedOperand c;
+            c.isConst = true;
+            c.value = fl.totalBytes;
+            c.assumed = fl.assumed;
+            c.desc = o.text + " = " + std::to_string(fl.totalBytes) + " (" + fl.source + ")";
+            out.push_back(std::move(c));
+            continue;
+          }
+          if (!fl.bytes)
+            continue; // an aggregate: not a value
+          ResolvedOperand f = r;
+          f.offsets = fl.offsets;
+          f.loadBits = fl.bits ? fl.bits : fl.bytes * 8;
+          f.bitOffset = fl.bits ? fl.bitOffset : 0;
+          f.cWidth = f.loadBits;
+          f.isSigned = fl.isSigned;
+          f.assumed = fl.assumed;
+          std::string what = fl.bits ? fl.type + ":" + std::to_string(fl.bits) + " bitfield at bit " +
+                                           std::to_string(fl.bitOffset)
+                                     : fl.type + ", " + std::to_string(fl.bytes) + " bytes";
           f.desc = o.text + " at " + chain + " from parameter " + std::to_string(o.param + 1) + " (" +
-                   f.reg + "; " + fl.type + ", " + std::to_string(fl.bytes) + " bytes, " + fl.source + ")";
+                   f.reg + "; " + what + ", " + fl.source + ")";
           out.push_back(std::move(f));
         }
+        if (out.empty() && why.empty())
+          why = o.text + ": no usable layout";
         return out;
       };
-      std::vector<ResolvedOperand> los = resolve(g.lhs);
-      std::vector<ResolvedOperand> ros = los.empty() ? std::vector<ResolvedOperand>() : resolve(g.rhs);
-      os << "  fix adds guard: " << g.text << " -> exit";
-      if (!los.empty() && !ros.empty()) {
-        os << "\n";
-        for (const ResolvedOperand &lo : los) {
-          os << "    " << lo.desc << "\n";
-          for (const ResolvedOperand &ro : ros)
-            // Fields of one struct come from one choice of its #if blocks.
-            if (resolvedGuards.size() < 16 &&
-                (lo.assumed.empty() || ro.assumed.empty() || lo.assumed == ro.assumed))
-              resolvedGuards.push_back({g, lo, ro});
+      // A side's candidates: one per combination of its terms' candidates
+      // (fields of one struct from one choice of its #if blocks).
+      auto consistent = [](const ResolvedExpr &e, const ResolvedOperand &o) {
+        if (o.assumed.empty())
+          return true;
+        for (const auto &t : e.terms)
+          if (!t.first.assumed.empty() && t.first.assumed != o.assumed)
+            return false;
+        return true;
+      };
+      auto resolveExpr = [&](const GuardExpr &e, std::vector<ResolvedExpr> &out) {
+        ResolvedExpr base;
+        base.constant = e.constant;
+        out = {base};
+        for (const auto &[op, k] : e.terms) {
+          std::vector<ResolvedOperand> cs = resolve(op);
+          if (cs.empty())
+            return false;
+          std::vector<ResolvedExpr> next;
+          for (const ResolvedExpr &x : out)
+            for (const ResolvedOperand &c : cs)
+              if (consistent(x, c) && next.size() < 16) {
+                ResolvedExpr y = x;
+                y.terms.push_back({c, k});
+                next.push_back(std::move(y));
+              }
+          out = std::move(next);
+          if (out.empty())
+            return false;
         }
-        for (const ResolvedOperand &ro : ros)
-          if (!ro.isConst)
-            os << "    " << ro.desc << "\n";
+        return true;
+      };
+      std::vector<ResolvedExpr> ls, rs;
+      bool ok = resolveExpr(g.lhs, ls) && resolveExpr(g.rhs, rs);
+      os << "  fix adds guard: " << g.text << " -> exit";
+      if (ok) {
+        os << "\n";
+        std::set<std::string> shown;
+        for (const auto *side : {&ls, &rs})
+          for (const ResolvedExpr &e : *side)
+            for (const auto &t : e.terms)
+              // operands (and resolved sizeofs, "sizeof(b->name) = 32")
+              if (!t.first.desc.empty() &&
+                  (!t.first.isConst || t.first.desc.find(" = ") != std::string::npos) &&
+                  shown.insert(t.first.desc).second)
+                os << "    " << t.first.desc << "\n";
+        for (const ResolvedExpr &l : ls)
+          for (const ResolvedExpr &r : rs) {
+            bool same = true;
+            for (const auto &t : r.terms)
+              same &= consistent(l, t.first);
+            if (!same || resolvedGuards.size() >= 16)
+              continue;
+            std::string layout;
+            for (const auto *e : {&l, &r})
+              for (const auto &t : e->terms)
+                if (!t.first.offsets.empty() && layout.empty())
+                  layout = t.first.desc;
+            bool infer = false;
+            for (const auto *e : {&l, &r})
+              for (const auto &t : e->terms)
+                infer |= t.first.inferDepth > 0;
+            resolvedGuards.push_back({g, l, r, layout, false, infer});
+          }
       } else {
         os << " (not checked: " << why << ")\n";
       }
@@ -1737,10 +2031,83 @@ std::string service::matchCve(Session &s, const CveAdvisory &adv,
       req.nameOf = [sp](uint64_t t) { return sp->nameAt(t); };
       // The fix's guards, checked on the lifted function itself.
       std::vector<std::pair<const Resolved *, GuardResult>> guardResults;
+      std::deque<Resolved> inferredGuards; // concrete layouts tried per function
       if (!resolvedGuards.empty())
         req.inspectMach = [&](mlir::Operation *module) {
-          for (const Resolved &rg : resolvedGuards)
-            guardResults.push_back({&rg, findGuard(module, rg.g, rg.lo, rg.ro)});
+          for (const Resolved &rg : resolvedGuards) {
+            if (!rg.infer) {
+              guardResults.push_back({&rg, findGuard(module, rg.g, rg.le, rg.re)});
+              continue;
+            }
+            // Fields without a layout: every assignment of distinct loads
+            // the function makes to them (at most 64), unsigned and signed.
+            std::vector<const ResolvedOperand *> keys;
+            for (const auto *e : {&rg.le, &rg.re})
+              for (const auto &t : e->terms)
+                if (t.first.inferDepth &&
+                    llvm::none_of(keys, [&](const ResolvedOperand *k) { return k->text == t.first.text; }))
+                  keys.push_back(&t.first);
+            std::vector<std::vector<std::pair<std::vector<uint64_t>, unsigned>>> cands;
+            for (const ResolvedOperand *k : keys)
+              cands.push_back(fieldLoads(module, k->reg, k->inferDepth));
+            std::vector<size_t> pick(keys.size());
+            size_t tried = 0;
+            std::function<void(size_t)> assign = [&](size_t i) {
+              if (tried >= 64)
+                return;
+              if (i == keys.size()) {
+                for (bool sgn : {false, true}) {
+                  Resolved c = rg;
+                  c.infer = false;
+                  c.inferred = true;
+                  std::string layout;
+                  for (auto *e : {&c.le, &c.re})
+                    for (auto &t : e->terms) {
+                      if (!t.first.inferDepth)
+                        continue;
+                      size_t ki = 0;
+                      while (keys[ki]->text != t.first.text)
+                        ++ki;
+                      const auto &[chain, w] = cands[ki][pick[ki]];
+                      t.first.inferDepth = 0;
+                      t.first.offsets = chain;
+                      t.first.loadBits = t.first.cWidth = w;
+                      t.first.isSigned = sgn;
+                    }
+                  for (size_t ki = 0; ki < keys.size(); ++ki) {
+                    const auto &[chain, w] = cands[ki][pick[ki]];
+                    std::string ch;
+                    for (size_t j = 0; j < chain.size(); ++j)
+                      ch += (j ? " -> +" : "+") + ("0x" + utohexstr(chain[j], true));
+                    layout += (ki ? ", " : "") + keys[ki]->text + " at " + ch + " (" + (sgn ? "int" : "uint") +
+                              std::to_string(w) + ")";
+                  }
+                  c.layout = layout;
+                  inferredGuards.push_back(std::move(c));
+                  guardResults.push_back({&inferredGuards.back(),
+                                          findGuard(module, rg.g, inferredGuards.back().le,
+                                                    inferredGuards.back().re)});
+                }
+                ++tried;
+                return;
+              }
+              for (size_t j = 0; j < cands[i].size(); ++j) {
+                bool clash = false; // distinct fields of one struct: distinct loads
+                for (size_t q = 0; q < i; ++q)
+                  clash |= keys[q]->reg == keys[i]->reg && cands[q][pick[q]].first == cands[i][j].first;
+                if (clash)
+                  continue;
+                pick[i] = j;
+                assign(i + 1);
+              }
+            };
+            assign(0);
+            if (!tried) { // the function reads no candidate: not checked
+              inferredGuards.push_back(rg);
+              inferredGuards.back().inferred = true;
+              guardResults.push_back({&inferredGuards.back(), GuardResult()});
+            }
+          }
         };
       LiftResult r = runLift(*s.image(), req);
       os << "  " << hex(addr) << " " << s.displayName(addr) << " (" << how << ")";
@@ -1781,7 +2148,7 @@ std::string service::matchCve(Session &s, const CveAdvisory &adv,
       // registers may belong to a caller with the code inlined).
       std::vector<std::string> missing, unchecked;
       bool bySymbol = StringRef(how).starts_with("symbol");
-      bool guardPresent = false;
+      bool guardPresent = false, guardLikely = false, missingSure = false, missingLikely = false;
       // One guard may have several candidate layouts: present if proven
       // under one of them, missing only if missing under all.
       std::map<std::string, std::vector<std::pair<const Resolved *, GuardResult>>> byGuard;
@@ -1799,10 +2166,37 @@ std::string service::matchCve(Session &s, const CveAdvisory &adv,
           anyRecognized |= rr.second.paramUsed;
         }
         bool allRecognized = anyRecognized;
+        bool inferred = !results.empty() && results.front().first->inferred;
+        if (inferred) {
+          // A layout inferred from the loads: weaker evidence ("likely").
+          size_t proven = 0;
+          for (const auto &rr : results)
+            proven += rr.second.at.has_value();
+          if (hit) {
+            fixHits.push_back(desc + ": a branch exits early for every such value, proven at " +
+                              hex(*hit->second.at) + " under an inferred layout (" + hit->first->layout + ")" +
+                              (proven > 1 ? "; " + std::to_string(proven) + " of " +
+                                                std::to_string(results.size()) + " layouts tried prove it"
+                                          : std::string()));
+            guardLikely = true;
+          } else if (bySymbol && anyRecognized && results.front().first->g.text.find("!=") == std::string::npos &&
+                     results.front().first->g.op == "!=") {
+            // `if (c->closed)`: the field may be a bitfield, which whole
+            // loads cannot show.
+            unchecked.push_back(desc + ": no layout, and a flag may be a bitfield the loads do not show");
+          } else if (bySymbol && anyRecognized) {
+            missing.push_back(desc + ": no branch exits for those values under any of the " +
+                              std::to_string(results.size()) + " layouts the function's loads allow");
+            missingLikely = true;
+          } else if (bySymbol) {
+            unchecked.push_back(desc + ": the function reads no field its layout could be inferred from");
+          }
+          continue;
+        }
         if (hit) {
           std::string layout;
-          if (results.size() > 1 && !hit->first->lo.offsets.empty())
-            layout = " (with " + hit->first->lo.desc + ")";
+          if (results.size() > 1 && !hit->first->layout.empty())
+            layout = " (with " + hit->first->layout + ")";
           fixHits.push_back(desc + ": a branch exits early for every such value, proven at " +
                             hex(*hit->second.at) + layout);
           guardPresent = true;
@@ -1811,6 +2205,7 @@ std::string service::matchCve(Session &s, const CveAdvisory &adv,
                             (results.size() > 1 ? " (under any of its " + std::to_string(results.size()) +
                                                       " candidate layouts)"
                                                 : std::string()));
+          missingSure = true;
         } else if (bySymbol) {
           unchecked.push_back(desc + ": its operands are not read in a form recognized here");
         }
@@ -1820,10 +2215,12 @@ std::string service::matchCve(Session &s, const CveAdvisory &adv,
       std::string v;
       if (guardPresent)
         v = "patched";
-      else if (!missing.empty() && !bySymbol)
+      else if (missingSure)
         v = "vulnerable";
-      else if (!missing.empty())
-        v = "vulnerable";
+      else if (guardLikely && vulnHits.empty())
+        v = "likely patched";
+      else if (missingLikely && fixHits.empty())
+        v = "likely vulnerable";
       else if (!fixHits.empty() && vulnHits.empty())
         v = "patched";
       else if (fixHits.empty() && !vulnHits.empty())
@@ -1896,7 +2293,8 @@ std::string service::matchCve(Session &s, const CveAdvisory &adv,
       };
       for (const auto &[rg, gr] : guardResults)
         if (gr.at && *gr.at)
-          mark(*gr.at, "fix", "guard `" + rg->g.text + "`: exits early for every such value (proven by Z3)");
+          mark(*gr.at, "fix", "guard `" + rg->g.text + "`: exits early for every such value (proven by Z3" +
+                                  (rg->inferred ? ", under an inferred layout: " + rg->layout : std::string()) + ")");
       markStrings(fp.fixStrings, "fix", "added by the fix");
       markStrings(fp.vulnStrings, "vulnerable", "removed by the fix");
       jc.push_back(json::Object{{"addr", hex(addr)}, {"name", s.displayName(addr)},
@@ -1904,8 +2302,9 @@ std::string service::matchCve(Session &s, const CveAdvisory &adv,
                                 {"fix", std::move(jf)}, {"vulnerable", std::move(jv)},
                                 {"marks", std::move(marks)}});
     }
-    patched += hv == "patched";
+    patched += hv == "patched" || hv == "likely patched";
     vulnerable += hv == "vulnerable" || hv == "likely vulnerable";
+    sure += hv == "patched" || hv == "vulnerable";
     jh["verdict"] = hv;
     jh["candidates"] = std::move(jc);
     jHunks.push_back(std::move(jh));
@@ -1919,7 +2318,7 @@ std::string service::matchCve(Session &s, const CveAdvisory &adv,
   if (!code.empty() && !distroVerdict.empty() && code != distroVerdict && code != "unclear")
     overall = "unclear (the code says " + code + ", the distribution's package data " + distroVerdict + ")";
   else if (!code.empty())
-    overall = code;
+    overall = (sure || code == "unclear" ? "" : "likely ") + code;
   else if (!distroVerdict.empty())
     overall = distroVerdict + " by the distribution's package data";
   else if (versionVulnerable && !versionFixed)

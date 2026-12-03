@@ -1,0 +1,11 @@
+Subject: [PATCH] fix for CVE-2099-0005
+
+diff --git a/src/f5.c b/src/f5.c
+--- a/src/f5.c
++++ b/src/f5.c
+@@ -10,6 +10,7 @@ int minilib_write(struct minilib_buf *b, const unsigned char *src, unsigned n)
+ {
+-  if (n > b->cap)
++  if (b->len + n > b->cap)
+     return -1;
+   return 0;

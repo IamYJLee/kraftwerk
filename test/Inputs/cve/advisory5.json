@@ -1,0 +1,13 @@
+{
+  "id": "CVE-2099-0005",
+  "summary": "minilib: minilib_write overflows the buffer when it is partly used",
+  "affected": [
+    {
+      "package": { "name": "minilib", "ecosystem": "GIT" },
+      "ranges": [ { "type": "SEMVER", "events": [ { "introduced": "0" }, { "fixed": "1.4.2" } ] } ]
+    }
+  ],
+  "references": [
+    { "type": "FIX", "url": "https://github.com/example/minilib/commit/0000000000000000000000000000000000000005" }
+  ]
+}
