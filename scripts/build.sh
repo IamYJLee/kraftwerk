@@ -16,7 +16,8 @@
 #   --jobs N        parallel jobs (default: all cores)
 #
 # Needs: cmake (3.20+), ninja, git, clang/clang++ (or set CC/CXX), lld
-# (optional), node + npm, zlib, sqlite3 and z3 development packages. On
+# (optional), node + npm, zlib, sqlite3 and z3 development packages (z3 with
+# Z3Config.cmake, else set VCPKG_ROOT to build it with vcpkg). On
 # Ubuntu: apt install cmake ninja-build git clang lld nodejs npm
 #         zlib1g-dev libsqlite3-dev libz3-dev pkg-config
 set -euo pipefail
@@ -93,6 +94,14 @@ if [ $use_simba = 1 ]; then
     git clone --depth 1 --branch "$SIMBA_REF" "$SIMBA_REPO" "$simba"
   fi
   simba_args=(-DKRAFTWERK_SIMBA_DIR="$simba")
+  # Z3 with its CMake package (Z3Config.cmake). Distribution packages without
+  # it (Ubuntu 22.04's libz3-dev): set VCPKG_ROOT to take Z3 from vcpkg (a
+  # static library, so nothing to bundle).
+  if [ -n "${VCPKG_ROOT:-}" ]; then
+    step "Z3 (vcpkg: $VCPKG_ROOT)"
+    "$VCPKG_ROOT/vcpkg" install --triplet x64-linux z3
+    simba_args+=(-DZ3_DIR="$VCPKG_ROOT/installed/x64-linux/share/z3")
+  fi
 fi
 
 step "Kraftwerk -> $build"
