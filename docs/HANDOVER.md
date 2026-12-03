@@ -4,7 +4,7 @@ Start here in a new session, then read `docs/design.md`.
 
 ## Status in one paragraph
 
-Kraftwerk (formerly Heber) is an MLIR-based x86-64 lifter for obfuscated code. Milestone 1 is done: compiled x86-64 functions (487 mnemonics with their own semantics, incl. SSE up to 4.2, AVX/AVX2, FMA, F16C, BMI1/2 and scalar/packed FP, plus 194 VEX mnemonics lifted through their legacy SSE semantics) lift to the `mach` dialect, export to LLVM IR and match Unicorn or, for VEX code, the host CPU on random state; 99.99% of the functions in the locally built LLVM tools and 99.95% in unprotected Windows binaries lift without gaps, and all four protected samples lift without gaps. Cleanup passes make the output readable: stack promotion, calling-convention pruning (`--abi=sysv|win64`), read-only image constants and lane vectorization (`clz32` matches Saturn exactly after LLVM -O2; `guarded` is 228 instructions against Saturn's 282). Milestone 2 is well under way: `--resolve` iterates lift and simplify to resolve jump tables (bounded, unbounded, two-level), constant computed jumps, merges of constant targets and constant conditional branches, always exactly (unresolved edges stay `mach.jump_indirect`). Milestone 3 has started: SiMBA (the user's own project) is linked as a library; `--mba` simplifies linear MBAs exactly and nonlinear ones at 64 bits through a 16-bit candidate plus an exact proof. For PE files, `--emulate-loader` runs the loader stub in Unicorn with a minimal Windows environment and lifts from the state it hands over; the difftest runs Windows functions in that environment, with callees bridged to Unicorn. Since then: front ends for AArch64, i386, ARMv7 and Android DEX (sessions 7-9), Kraftwerk Studio, and a first cut of VM devirtualization as a `vm` dialect (session 10, docs/vm-dialect.md). 80 lit tests pass in `build` and `build-arm` (SiMBA tests need `-DKRAFTWERK_SIMBA_DIR`, one needs a host with AVX2 and FMA, the DEX tests need the Android SDK tools).
+Kraftwerk (formerly Heber) is an MLIR-based x86-64 lifter for obfuscated code. Milestone 1 is done: compiled x86-64 functions (487 mnemonics with their own semantics, incl. SSE up to 4.2, AVX/AVX2, FMA, F16C, BMI1/2 and scalar/packed FP, plus 194 VEX mnemonics lifted through their legacy SSE semantics) lift to the `mach` dialect, export to LLVM IR and match Unicorn or, for VEX code, the host CPU on random state; 99.99% of the functions in the locally built LLVM tools and 99.95% in unprotected Windows binaries lift without gaps, and all four protected samples lift without gaps. Cleanup passes make the output readable: stack promotion, calling-convention pruning (`--abi=sysv|win64`), read-only image constants and lane vectorization (`clz32` matches Saturn exactly after LLVM -O2; `guarded` is 228 instructions against Saturn's 282). Milestone 2 is well under way: `--resolve` iterates lift and simplify to resolve jump tables (bounded, unbounded, two-level), constant computed jumps, merges of constant targets and constant conditional branches, always exactly (unresolved edges stay `mach.jump_indirect`). Milestone 3 has started: SiMBA (the user's own project) is linked as a library; `--mba` simplifies linear MBAs exactly and nonlinear ones at 64 bits through a 16-bit candidate plus an exact proof. For PE files, `--emulate-loader` runs the loader stub in Unicorn with a minimal Windows environment and lifts from the state it hands over; the difftest runs Windows functions in that environment, with callees bridged to Unicorn. Since then: front ends for AArch64, i386, ARMv7 and Android DEX (sessions 7-9), Kraftwerk Studio, and a first cut of VM devirtualization as a `vm` dialect (session 10, docs/vm-dialect.md). 82 lit tests pass in `build` and `build-arm` (SiMBA tests need `-DKRAFTWERK_SIMBA_DIR`, one needs a host with AVX2 and FMA, the DEX tests need the Android SDK tools).
 
 ## Starting a new session
 
@@ -421,6 +421,37 @@ Plan and status: `docs/dex-design.md`. Committed on branch `android-dex` (no rem
 - Proof cache (`lib/MBA/ProveCondition.cpp`, "Proof cache"): opaque-predicate and path-condition proofs are keyed on the condition's canonical form. Exact entries (same formula, any verdict) and generalized entries for proven opaque predicates (template plus the known bits of each constant the proof needs, computed by Z3 in training, after Kennedy et al., "A Fistful of Abstract Values", POPL 2027, `papers/`). Files: the shipped `share/kraftwerk/proofs-v1.tsv` (source: `data/proofs-v1.tsv`, made by `scripts/train-proof-cache.sh`), and the user cache `~/.cache/kraftwerk/proofs-v1.tsv` (`KRAFTWERK_PROOF_CACHE=PATH|off`; `KRAFTWERK_PROOF_TRAIN=1` adds generalized entries). Tests run with the cache off; `test/Lift/proof-cache.test` covers it. Measured (`KRAFTWERK_PROVE_LOG=FILE` logs every request) on 1,170 functions of the four protected samples and two protected Android libraries, cold (in-process cache only) / held-out (cache trained on the other binaries) / warm (same binary again): requests answered from the cache 80% / 96% / 99.6%; prover time 49.6 s / 9.3 s / 0.6 s; wall time per sample 17 s / 4-5 s / 4 s (sample-maximum 60 / 48 / 45 s); identical LLVM IR to cold in 1170/1170. The samples are one program at four protection levels, so held-out between them is near warm. The libraries' heavy functions spend under 1% of their time in the prover (lib wall time unchanged by the cache): their time goes elsewhere, not yet profiled. Fixed by the benchmark: parallel training lifts sharing one cache file aborted in `MemoryBuffer::getFile` (mapped file grown by another process: "Buffer is not null terminated"); the cache is now read volatile without terminator and appended one unbuffered write per line.
 - Releases: `scripts/build.sh` (Linux) and `scripts/build.ps1` (Windows) build everything (frontend, LLVM/MLIR 23.1.6 into `deps/` once, SiMBA++, the tools) and `--package`/`-Package` the release archive; `.github/workflows/release.yml` runs them on Ubuntu 22.04 and Windows 2022 (LLVM cached), and a `v*` tag publishes a GitHub pre-release. Release builds use `-DKRAFTWERK_WITH_UNICORN=OFF`: Unicorn is GPL-2.0-only, so emulation reports "not available" (`lib/Emu/NoUnicorn.cpp`) and the lit suite is unsupported in such builds. SiMBA++ is linked statically; the user owns it and licenses it to Kraftwerk. The server finds the frontend in `../share/kraftwerk/web` next to its executable; `--version` prints the CMake project version.
 - Studio deep links (`?fn=&view=&graph=1&show=&abi=&resolve=&mba=&devirt=`), `?hold=MS` / `/api/hold` for headless screenshots; difftest `0xADDR` argument kind.
+
+## Session 11 (2026-12-03): Mach-O, security review
+
+- **Mach-O (macOS, iOS)** in `BinaryImage` (`addMachO`): universal (fat)
+  files (`--slice=ARCH` on kraftwerk-lift/-server/-difftest; default arm64,
+  arm64e, x86_64; a load note says which), section permissions,
+  `LC_FUNCTION_STARTS` (stripped binaries), `LC_MAIN`, imports through the
+  indirect symbol table (`__stubs`/`__auth_stubs` named after their import,
+  `__got`/`__la_symbol_ptr` slots, "libSystem.B.dylib!printf"), chained
+  fixups decoded by Kraftwerk itself (LLVM's reader only knows two formats):
+  DYLD_CHAINED_PTR_64, 64_OFFSET, ARM64E, ARM64E_USERLAND, USERLAND24 with
+  authenticated rebases and binds (rebased pointers written back into the
+  image, so pointer tables fold), bind opcodes (LC_DYLD_INFO), the export
+  trie (own walker), `__DATA_CONST`/`__AUTH_CONST` as RELRO, encrypted
+  (FairPlay) text reported as a load note. Symbols drop the leading
+  underscore (`_main` -> `main`). arm64e PAC instructions (pacibsp, retab)
+  lift. Studio shows "Mach-O" and the load notes.
+  `test/Lift/macho.test` builds macOS arm64/x86-64, iOS arm64, arm64e,
+  stripped and fat files with clang + ld64.lld against
+  `test/Inputs/macho/libSystem.tbd` (no Apple SDK), re-encodes the chains in
+  the other formats with `utils/macho-rechain.py`, and difftests the lifts.
+  **Gap:** Apple's arm64 convention passes variadic arguments on the stack;
+  calls to variadic imports (printf) still show the AAPCS64 register
+  arguments. Objective-C (selectors for objc_msgSend) is not modelled.
+- **Security review** (`docs/security.md`): Mach-O loader fuzzed (3,610
+  cases; fixed a crash in LLVM's export-trie parser by walking it ourselves,
+  an abort on bad symbol indices, an OOB read in the A64 PLT scan, unbounded
+  counts in the fixup decoder); the Studio server now rejects foreign Host
+  headers (DNS rebinding) and cross-origin state-changing requests. Open:
+  a per-run API token (other local users), fuzzing ELF/PE/DEX, difftest
+  runs lifted code natively (trusted inputs only).
 
 ## Next steps
 

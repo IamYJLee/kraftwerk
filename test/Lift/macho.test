@@ -1,0 +1,80 @@
+# Mach-O (macOS and iOS): test/Inputs/macho/macho.c built for macOS arm64
+# and x86-64, iOS arm64 and macOS arm64e, linked with ld64.lld against a
+# libSystem stub, plus a stripped and a universal (fat) file.
+# REQUIRES: macho-tools
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang -target arm64-apple-macos13 -O2 -fno-stack-protector -c %S/../Inputs/macho/macho.c -o %t/a.o
+# RUN: ld64.lld -arch arm64 -platform_version macos 13.0 13.0 -o %t/arm64 %t/a.o %S/../Inputs/macho/libSystem.tbd
+# RUN: clang -target x86_64-apple-macos13 -O2 -fno-stack-protector -c %S/../Inputs/macho/macho.c -o %t/x.o
+# RUN: ld64.lld -arch x86_64 -platform_version macos 13.0 13.0 -o %t/x86_64 %t/x.o %S/../Inputs/macho/libSystem.tbd
+# RUN: clang -target arm64-apple-ios16 -O2 -fno-stack-protector -c %S/../Inputs/macho/macho.c -o %t/i.o
+# RUN: ld64.lld -arch arm64 -platform_version ios 16.0 16.0 -o %t/ios %t/i.o %S/../Inputs/macho/libSystem.tbd
+# arm64e: ld64.lld cannot link signed function pointers yet, hence
+# -fno-ptrauth-calls (the code still has pacibsp/retab); it writes bind
+# opcodes (LC_DYLD_INFO) instead of chained fixups for arm64e.
+# RUN: clang -target arm64e-apple-macos13 -O2 -fno-stack-protector -fno-ptrauth-calls -c %S/../Inputs/macho/macho.c -o %t/e.o
+# RUN: ld64.lld -arch arm64e -platform_version macos 13.0 13.0 -o %t/arm64e %t/e.o %S/../Inputs/macho/libSystem.tbd
+# RUN: llvm-strip -o %t/stripped %t/arm64
+# RUN: llvm-lipo -create %t/arm64 %t/x86_64 -output %t/fat
+# The other chained pointer formats (Apple's ld64 writes 64_OFFSET for apps,
+# arm64e binaries use ARM64E / USERLAND / USERLAND24 with authenticated
+# pointers), re-encoded from the arm64 file's DYLD_CHAINED_PTR_64 chains.
+# RUN: %python %S/../../utils/macho-rechain.py %t/arm64 %t/fmt6 6
+# RUN: %python %S/../../utils/macho-rechain.py %t/arm64 %t/fmt1 1 --auth
+# RUN: %python %S/../../utils/macho-rechain.py %t/arm64 %t/fmt9 9
+# RUN: %python %S/../../utils/macho-rechain.py %t/arm64 %t/fmt12 12 --auth
+
+# Symbols lose their leading underscore (_main -> main); the printf stub is
+# named after its import.
+# RUN: kraftwerk-lift %t/arm64 --list-functions | FileCheck %s --check-prefix=SYMS
+# SYMS-DAG: add3
+# SYMS-DAG: callop
+# SYMS-DAG: main
+# SYMS-DAG: printf
+
+# Stripped: the functions come from LC_FUNCTION_STARTS, main from LC_MAIN.
+# RUN: kraftwerk-lift %t/stripped --list-functions | FileCheck %s --check-prefix=STRIP
+# STRIP: 0x
+# STRIP: 0x
+# STRIP-DAG: main
+# STRIP-DAG: printf
+
+# A fat file: arm64 by default, said in a note; --slice picks another.
+# RUN: kraftwerk-lift %t/fat --list-functions 2>&1 | FileCheck %s --check-prefix=FAT
+# FAT: note: fat Mach-O with slices x86_64, arm64; using arm64
+# RUN: kraftwerk-lift %t/fat --slice=x86_64 --list-functions 2>&1 | FileCheck %s --check-prefix=FAT64
+# FAT64: using x86_64
+# RUN: not kraftwerk-lift %t/fat --slice=ppc --list-functions 2>&1 | FileCheck %s --check-prefix=NOSLICE
+# NOSLICE: no slice 'ppc' in this fat file (it has x86_64, arm64)
+
+# The call through the stub is a call to the import.
+# RUN: kraftwerk-server %t/arm64 --tool=lift --tool-args='{"addr":"say","view":"c","abi":"aapcs64"}' | FileCheck %s --check-prefix=IMPORT
+# RUN: kraftwerk-server %t/x86_64 --tool=lift --tool-args='{"addr":"say","view":"c","abi":"sysv"}' | FileCheck %s --check-prefix=IMPORT
+# RUN: kraftwerk-server %t/arm64e --tool=lift --tool-args='{"addr":"say","view":"c","abi":"aapcs64"}' | FileCheck %s --check-prefix=IMPORT
+# IMPORT: printf(
+
+# Chained fixups: the constant table of function pointers (__DATA_CONST,
+# rebases) is decoded, so the indirect call resolves to both functions,
+# which are inlined. arm64e uses the authenticated pointer format.
+# RUN: kraftwerk-server %t/arm64 --tool=lift --tool-args='{"addr":"callop","view":"c","abi":"aapcs64","resolve":true}' | FileCheck %s --check-prefix=CHAINED
+# RUN: kraftwerk-server %t/x86_64 --tool=lift --tool-args='{"addr":"callop","view":"c","abi":"sysv","resolve":true}' | FileCheck %s --check-prefix=CHAINED-X86
+# CHAINED-X86: (rdi & 1) == 0 ? rsi + 1 : rsi * 3
+# RUN: kraftwerk-server %t/arm64e --tool=lift --tool-args='{"addr":"callop","view":"c","abi":"aapcs64","resolve":true}' | FileCheck %s --check-prefix=CHAINED
+# RUN: kraftwerk-server %t/fmt6 --tool=lift --tool-args='{"addr":"callop","view":"c","abi":"aapcs64","resolve":true}' | FileCheck %s --check-prefix=CHAINED
+# RUN: kraftwerk-server %t/fmt1 --tool=lift --tool-args='{"addr":"callop","view":"c","abi":"aapcs64","resolve":true}' | FileCheck %s --check-prefix=CHAINED
+# RUN: kraftwerk-server %t/fmt9 --tool=lift --tool-args='{"addr":"callop","view":"c","abi":"aapcs64","resolve":true}' | FileCheck %s --check-prefix=CHAINED
+# RUN: kraftwerk-server %t/fmt12 --tool=lift --tool-args='{"addr":"callop","view":"c","abi":"aapcs64","resolve":true}' | FileCheck %s --check-prefix=CHAINED
+# CHAINED: x1 * 3 : x1 + 1
+# Binds in every format still name the import.
+# RUN: kraftwerk-server %t/fmt1 --tool=lift --tool-args='{"addr":"say","view":"c","abi":"aapcs64"}' | FileCheck %s --check-prefix=IMPORT
+# RUN: kraftwerk-server %t/fmt12 --tool=lift --tool-args='{"addr":"say","view":"c","abi":"aapcs64"}' | FileCheck %s --check-prefix=IMPORT
+
+# The lifts run like the native code (Unicorn).
+# RUN: kraftwerk-difftest %t/arm64 --abi=aapcs64 --resolve --trials=100 --func=add3 --func=sw --func=callop 2>&1 | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t/x86_64 --abi=sysv --resolve --trials=100 --func=add3 --func=sw --func=callop 2>&1 | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t/ios --abi=aapcs64 --resolve --trials=100 --func=add3 --func=sw --func=callop 2>&1 | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t/arm64e --abi=aapcs64 --resolve --trials=100 --func=add3 --func=sw --func=callop 2>&1 | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t/fmt1 --abi=aapcs64 --resolve --trials=100 --func=add3 --func=sw --func=callop 2>&1 | FileCheck %s --check-prefix=DIFF
+# DIFF: PASS add3
+# DIFF: PASS sw
+# DIFF: PASS callop

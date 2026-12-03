@@ -1,5 +1,6 @@
 # -*- Python -*-
 import os
+import sys
 
 import lit.formats
 from lit.llvm import llvm_config
@@ -37,6 +38,10 @@ if d8 and dexdump and shutil.which("javac"):
     config.available_features.add("dex-tools")
     config.substitutions.append(("%d8", d8))
     config.substitutions.append(("%dexdump", dexdump))
+config.substitutions.append(("%python", sys.executable))
+# Mach-O tests build their inputs with clang and ld64.lld (no Apple SDK).
+if shutil.which("clang") and shutil.which("ld64.lld"):
+    config.available_features.add("macho-tools")
 if shutil.which("java") and shutil.which("javac") and shutil.which("clang"):
     config.available_features.add("jvm")
 android_jars = sorted(glob.glob(os.path.join(os.environ.get("HOME", ""), "Android", "Sdk", "platforms", "android-*", "android.jar")))

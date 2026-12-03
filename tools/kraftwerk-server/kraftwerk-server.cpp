@@ -83,6 +83,8 @@ static llvm::cl::opt<bool> snapshotOpt(
     llvm::cl::desc("treat binaries as memory snapshots (dumps): memory a "
                    "function does not write keeps the image's bytes, "
                    "writable or not"));
+static llvm::cl::opt<std::string> sliceOpt(
+    "slice", llvm::cl::desc("universal (fat) Mach-O files: the slice to load (arm64, arm64e, x86_64, ...); default arm64, then arm64e, then x86_64"));
 static llvm::cl::opt<bool> oneCfgResolve(
     "cfg-resolve", llvm::cl::desc("with --cfg: lift with resolution first "
                                   "and include its decisions"));
@@ -287,13 +289,19 @@ json::Value sessionJson(Session &s) {
   auto loader = s.loaderRun();
   json::Object o{{"path", s.path()},
                  {"name", llvm::sys::path::filename(s.path()).str()},
-                 {"format", s.isPE() ? "PE" : "ELF"},
+                 {"format", s.isPE() ? "PE" : img->isMachO() ? "Mach-O" : "ELF"},
                  {"abi", s.defaultAbi()},
                  {"entry", hex(img->entryPoint())},
                  {"base", hex(s.imageBase())},
                  {"functions", int64_t(img->functions().size())},
                  {"imports", int64_t(img->importSlots().size())},
                  {"segments", std::move(segs)}};
+  {
+    json::Array notes;
+    for (const std::string &n : img->loadNotes())
+      notes.push_back(n);
+    o["notes"] = std::move(notes);
+  }
   if (loader)
     o["loader"] = json::Object{{"stopReason", loader->stopReason},
                                {"stoppedAt", hex(loader->stoppedAt)},
@@ -345,7 +353,12 @@ json::Array loadRecent() {
 }
 
 void addRecentPath(const std::string &path, const std::string &format);
-void addRecent(Session &s) { addRecentPath(s.path(), s.isPE() ? "PE" : "ELF"); }
+void addRecent(Session &s) {
+  auto img = s.image();
+  addRecentPath(s.path(), s.isPE()                     ? "PE"
+                          : img && img->isMachO() ? "Mach-O"
+                                                  : "ELF");
+}
 
 struct RecentSessionPath {
   std::string p;
@@ -422,6 +435,9 @@ bool openSession(const std::string &path, std::string &err) {
     return false;
   }
   std::shared_ptr<Session> sp = std::move(*s);
+  if (auto img = sp->image())
+    for (const std::string &n : img->loadNotes())
+      llvm::errs() << path << ": note: " << n << "\n";
   addRecent(*sp);
   {
     std::lock_guard<std::mutex> g(state.mu);
@@ -2871,6 +2887,7 @@ int main(int argc, char **argv) {
       argc, argv, kraftwerk::withCopyright("Kraftwerk Studio server\n").c_str());
   initializeLiftPipeline();
   service::Session::setOpenAsSnapshot(snapshotOpt);
+  BinaryImage::setPreferredSlice(sliceOpt);
   state.agent.endpoint = llmEndpoint;
   state.agent.model = llmModel;
 
@@ -3038,6 +3055,48 @@ int main(int argc, char **argv) {
   svr.set_payload_max_length(512ull << 20);
   svr.set_read_timeout(60);
   svr.set_write_timeout(900);
+  // Requests only from this server's own pages and from non-browser
+  // clients. The API opens and reads any file this user can read and
+  // writes files, so:
+  // - the Host header must name this server (a DNS-rebinding page has its
+  //   own host name there, while resolving it to 127.0.0.1);
+  // - a state-changing request from a browser (it sends Origin) must come
+  //   from this server's origin: other sites may POST here without a CORS
+  //   preflight ("simple" requests), and the server would act on them.
+  // curl and the tools send no Origin and are not affected.
+  svr.set_pre_routing_handler([](const httplib::Request &req,
+                                 httplib::Response &res) {
+    std::string p = std::to_string(unsigned(port));
+    std::vector<std::string> hosts = {"127.0.0.1:" + p, "localhost:" + p,
+                                      "[::1]:" + p};
+    std::string h = host;
+    hosts.push_back((h.find(':') != std::string::npos ? "[" + h + "]" : h) +
+                    ":" + p);
+    std::string reqHost = req.get_header_value("Host");
+    bool hostOk = llvm::is_contained(hosts, reqHost);
+    if (!hostOk) {
+      res.status = 403;
+      res.set_content("forbidden: unexpected Host header '" + reqHost +
+                          "' (open Studio as http://127.0.0.1:" + p + "/)",
+                      "text/plain");
+      return httplib::Server::HandlerResponse::Handled;
+    }
+    bool safe = req.method == "GET" || req.method == "HEAD" ||
+                req.method == "OPTIONS";
+    if (!safe && req.has_header("Origin")) {
+      std::string origin = req.get_header_value("Origin");
+      bool originOk = false;
+      for (const std::string &hp : hosts)
+        originOk |= origin == "http://" + hp;
+      if (!originOk) {
+        res.status = 403;
+        res.set_content("forbidden: cross-origin request from '" + origin + "'",
+                        "text/plain");
+        return httplib::Server::HandlerResponse::Handled;
+      }
+    }
+    return httplib::Server::HandlerResponse::Unhandled;
+  });
   addRoutes(svr);
 
   std::string web = webDir;

@@ -6,7 +6,8 @@
 
 <p align="center">
   An MLIR-based binary lifter for obfuscated code.<br>
-  x86-64 · i386 · AArch64 · ARMv7 · Android DEX
+  x86-64 · i386 · AArch64 · ARMv7 · Android DEX<br>
+  ELF · PE · Mach-O (macOS, iOS)
 </p>
 
 ---
@@ -304,6 +305,8 @@ that is not devirtualized, with the reason) instead of being guessed.
 - [`docs/vm-dialect.md`](docs/vm-dialect.md): VM devirtualization
 - [`docs/dex-design.md`](docs/dex-design.md): the Android DEX front end
 - [`docs/webui.md`](docs/webui.md): Kraftwerk Studio
+- [`docs/security.md`](docs/security.md): security review (hostile
+  binaries, the local server, the agent)
 - [`docs/HANDOVER.md`](docs/HANDOVER.md): current state and next steps
 
 ---

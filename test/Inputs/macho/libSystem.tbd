@@ -1,0 +1,9 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ x86_64-macos, arm64-macos, arm64-ios, arm64e-macos, arm64e-ios ]
+install-name: '/usr/lib/libSystem.B.dylib'
+current-version: 1311
+exports:
+  - targets: [ x86_64-macos, arm64-macos, arm64-ios, arm64e-macos, arm64e-ios ]
+    symbols: [ _printf, _malloc, dyld_stub_binder ]
+...

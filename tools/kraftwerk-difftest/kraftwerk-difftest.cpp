@@ -86,6 +86,7 @@ static cl::opt<std::string> archOpt(
 static cl::opt<unsigned> samplesOpt(
     "samples", cl::init(4'000'000),
     cl::desc("--forms --arch=aarch64: random words decoded to find forms"));
+static cl::opt<std::string> slice("slice", cl::desc("universal (fat) Mach-O files: the slice to load (arm64, arm64e, x86_64, ...); default arm64, then arm64e, then x86_64"));
 static cl::opt<std::string> filter("filter",
                                    cl::desc("only forms of this mnemonic"));
 static cl::opt<unsigned> variants("variants", cl::init(3),
@@ -2466,11 +2467,14 @@ int main(int argc, char **argv) {
     errs() << "need BINARY --func=... or --forms\n";
     return 2;
   }
+  BinaryImage::setPreferredSlice(slice);
   auto image = BinaryImage::load(inputFile);
   if (!image) {
     errs() << toString(image.takeError()) << "\n";
     return 2;
   }
+  for (const std::string &n : image->loadNotes())
+    errs() << inputFile << ": note: " << n << "\n";
 #ifdef KRAFTWERK_HAVE_ARM
   if (image->arch() == BinaryImage::Arch::ARM)
     return runArmFunctions(ctx, *image,

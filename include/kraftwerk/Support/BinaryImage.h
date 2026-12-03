@@ -18,6 +18,7 @@
 
 namespace llvm::object {
 class COFFObjectFile;
+class MachOObjectFile;
 }
 
 namespace kraftwerk {
@@ -44,6 +45,16 @@ public:
   Arch arch() const { return archKind; }
   /// PE/COFF (else ELF or Mach-O).
   bool isPE() const { return peFormat; }
+  /// Mach-O (macOS, iOS).
+  bool isMachO() const { return machoFormat; }
+  /// Which slice of a universal (fat) Mach-O file load() takes: an arch
+  /// name as lipo prints it ("arm64", "arm64e", "x86_64"); empty picks
+  /// arm64, then arm64e, then x86_64, then the first slice. Process-wide
+  /// (set once by the tools' --slice option).
+  static void setPreferredSlice(llvm::StringRef arch);
+  /// What the loader wants the user to know: the slice it took from a fat
+  /// file, encrypted text (App Store binaries), ... One line each.
+  const std::vector<std::string> &loadNotes() const { return notes; }
   /// ARM: code at `addr` is Thumb (T32); else A32. From the function
   /// symbols (bit 0 / mapping symbols $t) and code pointers seen.
   bool isThumb(uint64_t addr) const;
@@ -161,6 +172,8 @@ public:
 private:
   Arch archKind = Arch::Unknown;
   bool peFormat = false;
+  bool machoFormat = false;
+  std::vector<std::string> notes;
   std::set<uint64_t> thumbStarts;
   bool hardFloat = false;
   uint64_t peBase = 0;
@@ -197,6 +210,10 @@ private:
   const Segment *segmentFor(uint64_t addr) const;
   static void addPEFunctions(BinaryImage &img,
                              const llvm::object::COFFObjectFile &coff);
+  /// Mach-O: function starts, entry point, imports (indirect symbols,
+  /// chained fixups, bind opcodes), exports, encryption.
+  static void addMachO(BinaryImage &img,
+                       const llvm::object::MachOObjectFile &mo);
 };
 
 } // namespace kraftwerk

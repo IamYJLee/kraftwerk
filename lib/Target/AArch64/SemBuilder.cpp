@@ -698,8 +698,8 @@ void SemBuilder::sys(unsigned i) {
   // Cache maintenance to the point of coherency/unification and persistence
   // (dc cvac/cvau/civac/cvap/cvadp, ic ivau): no effect on the data.
   if (op1 == 3 && crn == 7 &&
-      ((crm == 10 || crm == 11 || crm == 12 || crm == 13 || crm == 14) &&
-           op2 == 1 ||
+      (((crm == 10 || crm == 11 || crm == 12 || crm == 13 || crm == 14) &&
+        op2 == 1) ||
        (crm == 5 && op2 == 1)))
     return;
   fail("system instruction not modelled");

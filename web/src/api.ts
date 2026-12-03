@@ -8,7 +8,9 @@ export interface SessionInfo {
   /** 'dex' for a DEX/APK (then only path, name, format, dexFiles, classes, methods). */
   kind?: 'dex';
   dexFiles?: number; classes?: number; methods?: number;
-  path: string; name: string; format: 'PE' | 'ELF' | 'DEX' | 'APK'; abi: string;
+  path: string; name: string; format: 'PE' | 'ELF' | 'Mach-O' | 'DEX' | 'APK'; abi: string;
+  /** What the loader wants the user to know (fat slice taken, encrypted text). */
+  notes?: string[];
   entry: Hex; base: Hex; functions: number; imports: number;
   segments: Segment[];
   loader: null | { stopReason: string; stoppedAt: Hex; apiCalls: number; slots: number };

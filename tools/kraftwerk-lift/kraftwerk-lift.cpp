@@ -87,6 +87,7 @@ static cl::opt<bool> snapshot(
     cl::desc("treat the binary as a memory snapshot (a dump): memory a "
              "function does not write keeps the image's bytes, writable or "
              "not (protected code keeps keys and jump bases there)"));
+static cl::opt<std::string> slice("slice", cl::desc("universal (fat) Mach-O files: the slice to load (arm64, arm64e, x86_64, ...); default arm64, then arm64e, then x86_64"));
 static cl::opt<bool> emulateLoader(
     "emulate-loader",
     cl::desc("run the image's loader stub (PE) in Unicorn first and lift "
@@ -531,12 +532,15 @@ int main(int argc, char **argv) {
       errs() << "need BINARY --func=... or --hex=...\n";
       return 1;
     }
+    kraftwerk::BinaryImage::setPreferredSlice(slice);
     auto loaded = kraftwerk::BinaryImage::load(inputFile);
     if (!loaded) {
       errs() << inputFile << ": " << toString(loaded.takeError()) << "\n";
       return 1;
     }
     image = std::move(*loaded);
+    for (const std::string &n : image->loadNotes())
+      errs() << inputFile << ": note: " << n << "\n";
     image->setSnapshot(snapshot);
     if (emulateLoader) {
       kraftwerk::EmulateOptions eo;
@@ -698,7 +702,9 @@ int main(int argc, char **argv) {
                      : "--abi needs sysv or win64\n");
       return 1;
     }
-    kraftwerk::x86::PromoteStackOptions po{*conv, stackArgBytes};
+    kraftwerk::x86::PromoteStackOptions po;
+    po.convention = *conv;
+    po.stackArgBytes = stackArgBytes;
     if (image->arch() == kraftwerk::BinaryImage::Arch::X86_32 &&
         !image->isPE()) {
       po.entryAlign = 16;
@@ -740,7 +746,10 @@ int main(int argc, char **argv) {
       errs() << "unknown convention '" << promoteStack << "'\n";
       return 1;
     }
-    kraftwerk::x86::addPromoteStackPipeline(pm, {*conv, stackArgBytes});
+    kraftwerk::x86::PromoteStackOptions po;
+    po.convention = *conv;
+    po.stackArgBytes = stackArgBytes;
+    kraftwerk::x86::addPromoteStackPipeline(pm, po);
   }
   if (emit == Emit::LLVM)
     pm.addPass(kraftwerk::createConvertMachToLLVM());

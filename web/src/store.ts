@@ -173,13 +173,14 @@ export async function loadSession(session: SessionInfo | null) {
     return;
   }
   // The binary decides the calling convention: win64 for PE, aapcs64 for
-  // AArch64, sysv for other ELF
+  // AArch64, sysv for other ELF and x86-64 Mach-O
   // (the toolbar can still change it for this session).
   if (state.liftOptions.abi !== session.abi) setLiftOptions({ abi: session.abi });
   setStatus(`Loading ${session.name}…`);
   const [functions] = await Promise.all([api.functions(), refreshAnnotations(), refreshSummaries()]);
   setState({ functions });
-  setStatus(`${session.name}: ${functions.length} functions`);
+  setStatus(`${session.name}: ${functions.length} functions` +
+            (session.notes?.length ? ` · ${session.notes.join(' · ')}` : ''));
   // Restore the agent conversation for this binary.
   try {
     const saved = await api.getExtra('agent');

@@ -5,6 +5,13 @@
 #include "llvm/Object/COFF.h"
 #include "llvm/Object/ELFObjectFile.h"
 #include "llvm/Object/MachO.h"
+#include "llvm/Object/MachOUniversal.h"
+#include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/Path.h"
+
+#include <functional>
+#include "llvm/BinaryFormat/Magic.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/Object/ObjectFile.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -18,6 +25,14 @@
 
 using namespace llvm;
 using namespace llvm::object;
+
+static std::string &preferredSliceName() {
+  static std::string name;
+  return name;
+}
+void kraftwerk::BinaryImage::setPreferredSlice(StringRef arch) {
+  preferredSliceName() = arch.str();
+}
 
 namespace kraftwerk {
 
@@ -127,6 +142,42 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
   if (!buf)
     return errorCodeToError(buf.getError());
   std::unique_ptr<MemoryBuffer> data = std::move(*buf);
+  // A universal (fat) Mach-O file: one slice, the preferred one (see
+  // setPreferredSlice), said in a load note.
+  std::string sliceNote;
+  if (identify_magic(data->getBuffer()) == file_magic::macho_universal_binary) {
+    auto fat = MachOUniversalBinary::create(data->getMemBufferRef());
+    if (!fat)
+      return fat.takeError();
+    std::vector<std::string> archs;
+    for (const auto &o : (*fat)->objects())
+      archs.push_back(o.getArchFlagName());
+    std::string pick;
+    std::vector<std::string> order;
+    if (!preferredSliceName().empty())
+      order.push_back(preferredSliceName());
+    for (const char *a : {"arm64", "arm64e", "x86_64"})
+      order.push_back(a);
+    for (const std::string &want : order)
+      if (llvm::is_contained(archs, want)) {
+        pick = want;
+        break;
+      }
+    if (pick.empty() && !archs.empty())
+      pick = archs.front();
+    if (!preferredSliceName().empty() && pick != preferredSliceName())
+      return createStringError("no slice '" + preferredSliceName() +
+                               "' in this fat file (it has " +
+                               llvm::join(archs, ", ") + ")");
+    auto slice = (*fat)->getMachOObjectForArch(pick);
+    if (!slice)
+      return slice.takeError();
+    // Copy the slice: the image outlives the fat buffer's view.
+    MemoryBufferRef ref = (*slice)->getMemoryBufferRef();
+    data = MemoryBuffer::getMemBufferCopy(ref.getBuffer(), path);
+    sliceNote = "fat Mach-O with slices " + llvm::join(archs, ", ") +
+                "; using " + pick + " (--slice=ARCH picks another)";
+  }
   auto parsed = ObjectFile::createObjectFile(data->getMemBufferRef());
   if (!parsed) {
     // Some PE files carry data directories that point outside the image
@@ -154,6 +205,9 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
   default: img.archKind = Arch::Unknown; break;
   }
   img.peFormat = isa<COFFObjectFile>(obj);
+  img.machoFormat = isa<MachOObjectFile>(obj);
+  if (!sliceNote.empty())
+    img.notes.push_back(sliceNote);
   if (img.archKind == Arch::ARM)
     if (auto *elf = dyn_cast<ELFObjectFileBase>(obj))
       img.hardFloat = elf->getPlatformFlags() & ELF::EF_ARM_ABI_FLOAT_HARD;
@@ -220,8 +274,13 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
         return;
       }
     }
-    if (img.symbols.try_emplace(*name, *addr).second)
-      img.byAddr.push_back({*addr, name->str()});
+    // Mach-O: C names carry a leading underscore (_main, __Z3foov); the
+    // image uses the C-level name (main, _Z3foov), like ELF.
+    StringRef cname = *name;
+    if (img.machoFormat && cname.size() > 1 && cname[0] == '_')
+      cname = cname.drop_front();
+    if (img.symbols.try_emplace(cname, *addr).second)
+      img.byAddr.push_back({*addr, cname.str()});
     if (*type == SymbolRef::ST_Function) {
       img.funcs.push_back(*addr);
       // ARM: Thumb functions (LLVM clears bit 0 of the address and reports
@@ -468,6 +527,8 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
                       img.funcs.end());
     }
   }
+  if (auto *mo = dyn_cast<MachOObjectFile>(obj))
+    addMachO(img, *mo);
   img.addImportThunks();
   if (isa<ELFObjectFileBase>(obj))
     img.addEntryStubFunctions();
@@ -738,7 +799,12 @@ void BinaryImage::nameThunk(uint64_t a, const std::string &imp) {
 //===--- AArch64 (decoded by bit patterns: Support does not link MC) ------===//
 
 namespace {
+/// A little-endian word, or 0 past the end of `b` (overlapping or
+/// truncated sections in a hostile file leave fewer bytes than a scan
+/// expects).
 uint32_t word(ArrayRef<uint8_t> b) {
+  if (b.size() < 4)
+    return 0;
   return uint32_t(b[0]) | uint32_t(b[1]) << 8 | uint32_t(b[2]) << 16 |
          uint32_t(b[3]) << 24;
 }
@@ -766,6 +832,8 @@ unsigned BinaryImage::addImportThunksA64() {
     uint64_t start = (sg.addr + 3) & ~3ull;
     for (uint64_t a = start; a + 16 <= sg.addr + sg.bytes.size(); a += 4) {
       ArrayRef<uint8_t> b = bytesAt(a);
+      if (b.size() < 16)
+        continue;
       uint32_t w0 = word(b);
       auto page = adrpValue(w0, a);
       if (!page || (w0 & 31) != 16)
@@ -1155,4 +1223,422 @@ const std::vector<std::vector<uint64_t>> &kraftwerk::BinaryImage::vtableSlots() 
 unsigned kraftwerk::BinaryImage::vtableCount() const {
   vtableSlots();
   return vtables->tables;
+}
+
+//===----------------------------------------------------------------------===//
+// Mach-O
+//===----------------------------------------------------------------------===//
+
+namespace {
+/// Library names (the install name's last component) by two-level ordinal
+/// (1-based, in LC_*_DYLIB order).
+std::vector<std::string> machoLibraries(const MachOObjectFile &mo) {
+  std::vector<std::string> libs;
+  for (const auto &lc : mo.load_commands()) {
+    switch (lc.C.cmd) {
+    case MachO::LC_LOAD_DYLIB:
+    case MachO::LC_LOAD_WEAK_DYLIB:
+    case MachO::LC_REEXPORT_DYLIB:
+    case MachO::LC_LAZY_LOAD_DYLIB:
+    case MachO::LC_LOAD_UPWARD_DYLIB: {
+      MachO::dylib_command d = mo.getDylibIDLoadCommand(lc);
+      if (d.dylib.name >= d.cmdsize) { // hostile: name outside the command
+        libs.push_back("?");
+        break;
+      }
+      const char *p = lc.Ptr + d.dylib.name;
+      StringRef path(p, strnlen(p, d.cmdsize - d.dylib.name));
+      libs.push_back(llvm::sys::path::filename(path).str());
+      break;
+    }
+    default:
+      break;
+    }
+  }
+  return libs;
+}
+
+/// "lib!name" for an import of `rawName` (with its leading underscore) from
+/// library `ordinal`.
+std::string machoImportName(const std::vector<std::string> &libs, int ordinal,
+                            StringRef rawName) {
+  StringRef n = rawName;
+  if (n.size() > 1 && n[0] == '_')
+    n = n.drop_front();
+  if (ordinal >= 1 && unsigned(ordinal) <= libs.size())
+    return libs[ordinal - 1] + "!" + n.str();
+  return n.str(); // self, main executable, flat lookup
+}
+} // namespace
+
+void kraftwerk::BinaryImage::addMachO(kraftwerk::BinaryImage &img,
+                                      const MachOObjectFile &mo) {
+  const bool is64 = mo.is64Bit();
+  const unsigned ptrSize = is64 ? 8 : 4;
+  // The image base: the segment mapping the start of the file (__TEXT).
+  uint64_t base = 0;
+  for (const auto &lc : mo.load_commands()) {
+    if (lc.C.cmd == MachO::LC_SEGMENT_64) {
+      auto sc = mo.getSegment64LoadCommand(lc);
+      if (sc.fileoff == 0 && sc.filesize)
+        base = sc.vmaddr;
+    } else if (lc.C.cmd == MachO::LC_SEGMENT) {
+      auto sc = mo.getSegmentLoadCommand(lc);
+      if (sc.fileoff == 0 && sc.filesize)
+        base = sc.vmaddr;
+    }
+  }
+  // Segments dyld fixes up once and then protects (like ELF RELRO):
+  // __DATA_CONST / __AUTH_CONST, or any segment flagged SG_READ_ONLY.
+  for (const auto &lc : mo.load_commands()) {
+    if (lc.C.cmd != MachO::LC_SEGMENT_64)
+      continue;
+    auto sc = mo.getSegment64LoadCommand(lc);
+    StringRef name(sc.segname, strnlen(sc.segname, sizeof(sc.segname)));
+    if (name == "__DATA_CONST" || name == "__AUTH_CONST" ||
+        (sc.flags & 0x10 /* SG_READ_ONLY */))
+      img.relro.push_back({sc.vmaddr, sc.vmaddr + sc.vmsize});
+  }
+  std::vector<std::string> libs = machoLibraries(mo);
+  StringRef file = mo.getData();
+  auto rd = [&](uint64_t off, unsigned n) -> uint64_t {
+    uint64_t v = 0;
+    if (off + n <= file.size())
+      for (unsigned i = 0; i < n; ++i)
+        v |= uint64_t(uint8_t(file[off + i])) << (8 * i);
+    return v;
+  };
+  auto putPointer = [&](uint64_t at, uint64_t value) {
+    uint8_t b[8];
+    for (unsigned k = 0; k < 8; ++k)
+      b[k] = uint8_t(value >> (8 * k));
+    img.writeBytes(at, ArrayRef<uint8_t>(b, ptrSize));
+  };
+
+  // Function starts (LC_FUNCTION_STARTS, offsets from the base) and the
+  // entry point (LC_MAIN); stripped binaries have nothing else.
+  for (uint64_t off : mo.getFunctionStarts())
+    if (img.isExecutable(base + off))
+      img.funcs.push_back(base + off);
+  for (const auto &lc : mo.load_commands()) {
+    if (lc.C.cmd == MachO::LC_MAIN) {
+      MachO::entry_point_command ep = mo.getEntryPointCommand(lc);
+      img.entry = base + ep.entryoff;
+      if (img.isExecutable(img.entry))
+        img.funcs.push_back(img.entry);
+      if (!img.symbolAt(img.entry) && !img.symbols.count("main")) {
+        img.symbols["main"] = img.entry;
+        img.byAddr.insert(std::lower_bound(img.byAddr.begin(), img.byAddr.end(),
+                                           std::make_pair(img.entry, std::string())),
+                          {img.entry, "main"});
+      }
+    }
+    if (lc.C.cmd == MachO::LC_ENCRYPTION_INFO || lc.C.cmd == MachO::LC_ENCRYPTION_INFO_64) {
+      uint32_t cryptid = lc.C.cmd == MachO::LC_ENCRYPTION_INFO_64
+                             ? mo.getEncryptionInfoCommand64(lc).cryptid
+                             : mo.getEncryptionInfoCommand(lc).cryptid;
+      uint32_t cryptoff = lc.C.cmd == MachO::LC_ENCRYPTION_INFO_64
+                              ? mo.getEncryptionInfoCommand64(lc).cryptoff
+                              : mo.getEncryptionInfoCommand(lc).cryptoff;
+      uint32_t cryptsize = lc.C.cmd == MachO::LC_ENCRYPTION_INFO_64
+                               ? mo.getEncryptionInfoCommand64(lc).cryptsize
+                               : mo.getEncryptionInfoCommand(lc).cryptsize;
+      if (cryptid)
+        img.notes.push_back(
+            formatv("encrypted Mach-O (App Store FairPlay): file bytes {0:x}-{1:x} "
+                    "are ciphertext, so code there does not disassemble; lift a "
+                    "decrypted dump instead",
+                    cryptoff, uint64_t(cryptoff) + cryptsize)
+                .str());
+    }
+  }
+
+  // Exports (the export trie; addresses are offsets from the base). Walked
+  // here with bounds, a depth limit and a visited set: LLVM's
+  // MachOObjectFile::exports() crashes on some corrupt tries.
+  {
+    ArrayRef<uint8_t> trie;
+    for (const auto &lc : mo.load_commands()) {
+      uint64_t off = 0, size = 0;
+      if (lc.C.cmd == MachO::LC_DYLD_EXPORTS_TRIE) {
+        auto ld = mo.getLinkeditDataLoadCommand(lc);
+        off = ld.dataoff, size = ld.datasize;
+      } else if (lc.C.cmd == MachO::LC_DYLD_INFO ||
+                 lc.C.cmd == MachO::LC_DYLD_INFO_ONLY) {
+        auto di = mo.getDyldInfoLoadCommand(lc);
+        off = di.export_off, size = di.export_size;
+      }
+      if (size && off + size <= file.size() && off + size >= off)
+        trie = ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(file.data()) + off, size);
+    }
+    auto uleb = [&](uint64_t &p, bool &ok) -> uint64_t {
+      uint64_t v = 0;
+      for (unsigned sh = 0; ok; sh += 7) {
+        if (p >= trie.size() || sh > 63) {
+          ok = false;
+          return 0;
+        }
+        uint8_t b = trie[p++];
+        v |= uint64_t(b & 0x7f) << sh;
+        if (!(b & 0x80))
+          break;
+      }
+      return v;
+    };
+    std::set<uint64_t> visited;
+    std::function<void(uint64_t, std::string, unsigned)> walk =
+        [&](uint64_t node, std::string prefix, unsigned depth) {
+          if (depth > 128 || node >= trie.size() || !visited.insert(node).second ||
+              img.exportList.size() > 1000000)
+            return;
+          bool ok = true;
+          uint64_t p = node;
+          uint64_t termSize = uleb(p, ok);
+          if (!ok || p + termSize > trie.size())
+            return;
+          uint64_t children = p + termSize;
+          if (termSize) {
+            uint64_t q = p;
+            uint64_t flags = uleb(q, ok);
+            if (ok && !(flags & (MachO::EXPORT_SYMBOL_FLAGS_REEXPORT |
+                                 MachO::EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER)) &&
+                (flags & MachO::EXPORT_SYMBOL_FLAGS_KIND_MASK) !=
+                    MachO::EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE) {
+              uint64_t addr = uleb(q, ok);
+              StringRef n = prefix;
+              if (ok && !n.empty()) {
+                if (n.size() > 1 && n[0] == '_')
+                  n = n.drop_front();
+                img.exportList.push_back({n.str(), base + addr, 0, ""});
+              }
+            }
+          }
+          p = children;
+          if (p >= trie.size())
+            return;
+          uint8_t count = trie[p++];
+          for (unsigned c = 0; c < count; ++c) {
+            size_t len = 0;
+            while (p + len < trie.size() && trie[p + len])
+              ++len;
+            if (p + len >= trie.size())
+              return;
+            std::string edge(reinterpret_cast<const char *>(trie.data() + p), len);
+            p += len + 1;
+            bool ok2 = true;
+            uint64_t child = uleb(p, ok2);
+            if (!ok2)
+              return;
+            walk(child, prefix + edge, depth + 1);
+          }
+        };
+    if (!trie.empty())
+      walk(0, "", 0);
+  }
+
+  // Import pointer slots and stubs through the indirect symbol table:
+  // __got / __la_symbol_ptr / __auth_got (pointers) and __stubs /
+  // __auth_stubs (code; one entry per import).
+  std::vector<std::pair<uint64_t, std::string>> stubs;
+  MachO::dysymtab_command dys = mo.getDysymtabLoadCommand();
+  if (dys.nindirectsyms) {
+    for (const SectionRef &sec : mo.sections()) {
+      DataRefImpl d = sec.getRawDataRefImpl();
+      uint32_t flags, reserved1, reserved2;
+      uint64_t addr, size;
+      if (is64) {
+        MachO::section_64 s64 = mo.getSection64(d);
+        flags = s64.flags; reserved1 = s64.reserved1; reserved2 = s64.reserved2;
+        addr = s64.addr; size = s64.size;
+      } else {
+        MachO::section s32 = mo.getSection(d);
+        flags = s32.flags; reserved1 = s32.reserved1; reserved2 = s32.reserved2;
+        addr = s32.addr; size = s32.size;
+      }
+      uint32_t type = flags & MachO::SECTION_TYPE;
+      unsigned stride;
+      bool isStub = type == MachO::S_SYMBOL_STUBS;
+      if (isStub)
+        stride = reserved2;
+      else if (type == MachO::S_LAZY_SYMBOL_POINTERS ||
+               type == MachO::S_NON_LAZY_SYMBOL_POINTERS ||
+               type == MachO::S_LAZY_DYLIB_SYMBOL_POINTERS)
+        stride = ptrSize;
+      else
+        continue;
+      if (!stride)
+        continue;
+      for (uint64_t i = 0; i < size / stride; ++i) {
+        if (reserved1 + i >= dys.nindirectsyms)
+          break;
+        uint32_t idx = mo.getIndirectSymbolTableEntry(dys, reserved1 + i);
+        if (idx & (MachO::INDIRECT_SYMBOL_LOCAL | MachO::INDIRECT_SYMBOL_ABS))
+          continue;
+        // getSymbolByIndex aborts the process on a bad index (a hostile
+        // indirect symbol table): check it first.
+        if (idx >= mo.getSymtabLoadCommand().nsyms)
+          continue;
+        symbol_iterator sym = mo.getSymbolByIndex(idx);
+        if (sym == mo.symbol_end())
+          continue;
+        auto name = sym->getName();
+        if (!name) {
+          consumeError(name.takeError());
+          continue;
+        }
+        int ordinal = 0;
+        DataRefImpl sd = sym->getRawDataRefImpl();
+        uint16_t desc = is64 ? mo.getSymbol64TableEntry(sd).n_desc
+                             : mo.getSymbolTableEntry(sd).n_desc;
+        ordinal = MachO::GET_LIBRARY_ORDINAL(desc);
+        Expected<uint32_t> sf = sym->getFlags();
+        bool undefined = sf && (*sf & SymbolRef::SF_Undefined);
+        if (!sf)
+          consumeError(sf.takeError());
+        if (!undefined)
+          continue; // a local definition, not an import
+        std::string imp = machoImportName(libs, ordinal, *name);
+        uint64_t at = addr + i * stride;
+        if (isStub)
+          stubs.push_back({at, imp});
+        else
+          img.imports[at] = imp;
+      }
+    }
+  }
+
+  // Chained fixups (macOS 12 / iOS 15 and later): rebased pointers get
+  // their target written back, bound slots become imports. The formats
+  // userland binaries use: DYLD_CHAINED_PTR_64(_OFFSET) and the arm64e
+  // formats (ARM64E, ARM64E_USERLAND, ARM64E_USERLAND24).
+  for (const auto &lc : mo.load_commands()) {
+    if (lc.C.cmd != MachO::LC_DYLD_CHAINED_FIXUPS)
+      continue;
+    MachO::linkedit_data_command ld = mo.getLinkeditDataLoadCommand(lc);
+    uint64_t h = ld.dataoff;
+    // Every count and offset below comes from the file: bounded by the
+    // fixup data (a hostile file must not make this loop or allocate
+    // without end).
+    uint64_t dataSize = ld.datasize;
+    if (h + dataSize > file.size())
+      continue;
+    uint32_t startsOff = rd(h + 4, 4), importsOff = rd(h + 8, 4),
+             symbolsOff = rd(h + 12, 4), importsCount = rd(h + 16, 4),
+             importsFormat = rd(h + 20, 4);
+    {
+      uint64_t entry = importsFormat == 1 ? 4 : importsFormat == 2 ? 8 : 16;
+      if (importsOff > dataSize || importsCount > (dataSize - importsOff) / entry)
+        importsCount = 0;
+    }
+    // The import table: ordinal -> name.
+    std::vector<std::string> targets;
+    for (uint32_t i = 0; i < importsCount; ++i) {
+      int libOrdinal;
+      uint64_t nameOff;
+      if (importsFormat == 1 || importsFormat == 2) { // IMPORT, IMPORT_ADDEND
+        uint32_t w = rd(h + importsOff + i * (importsFormat == 1 ? 4 : 8), 4);
+        libOrdinal = int8_t(w & 0xff);
+        nameOff = w >> 9;
+      } else if (importsFormat == 3) { // IMPORT_ADDEND64
+        uint64_t w = rd(h + importsOff + i * 16, 8);
+        libOrdinal = int16_t(w & 0xffff);
+        nameOff = w >> 32;
+      } else {
+        break;
+      }
+      uint64_t p = h + symbolsOff + nameOff;
+      StringRef nm = p < file.size() ? StringRef(file.data() + p, strnlen(file.data() + p, file.size() - p)) : StringRef();
+      targets.push_back(machoImportName(libs, libOrdinal, nm));
+    }
+    uint32_t segCount = rd(h + startsOff, 4);
+    if (startsOff > dataSize || segCount > (dataSize - startsOff) / 4)
+      segCount = 0;
+    for (uint32_t si = 0; si < segCount; ++si) {
+      uint32_t segInfo = rd(h + startsOff + 4 + 4 * si, 4);
+      if (!segInfo)
+        continue;
+      uint64_t sseg = h + startsOff + segInfo;
+      uint16_t pageSize = rd(sseg + 4, 2), format = rd(sseg + 6, 2);
+      uint64_t segOffset = rd(sseg + 8, 8);
+      uint16_t pageCount = rd(sseg + 20, 2);
+      if (sseg + 22 + 2 * uint64_t(pageCount) > h + dataSize || !pageSize)
+        continue;
+      bool arm64e = format == 1 || format == 9 || format == 12;
+      bool offsetTargets = format == 6 || format == 9 || format == 12;
+      if (!(format == 2 || format == 6 || arm64e))
+        continue; // kernel / firmware / 32-bit formats: not userland 64-bit
+      unsigned stride = arm64e ? 8 : 4;
+      for (uint16_t pi = 0; pi < pageCount; ++pi) {
+        uint16_t start = rd(sseg + 22 + 2 * pi, 2);
+        if (start == 0xffff) // DYLD_CHAINED_PTR_START_NONE
+          continue;
+        uint64_t at = base + segOffset + uint64_t(pi) * pageSize + start;
+        // A chain stays in its page: at most pageSize / stride links.
+        for (unsigned guard = 0; guard <= pageSize / stride; ++guard) {
+          ArrayRef<uint8_t> raw = img.bytesAt(at);
+          if (raw.size() < 8)
+            break;
+          uint64_t v = 0;
+          for (unsigned k = 0; k < 8; ++k)
+            v |= uint64_t(raw[k]) << (8 * k);
+          uint64_t next;
+          if (arm64e) {
+            bool auth = v >> 63, bind = (v >> 62) & 1;
+            next = (v >> 51) & 0x7ff;
+            if (bind) {
+              uint32_t ord = format == 12 ? (v & 0xffffff) : (v & 0xffff);
+              if (ord < targets.size())
+                img.imports[at] = targets[ord];
+              putPointer(at, 0);
+            } else if (auth) {
+              putPointer(at, base + (v & 0xffffffff));
+            } else {
+              uint64_t target = v & 0x7ffffffffffull, high8 = (v >> 43) & 0xff;
+              putPointer(at, (offsetTargets ? base + target : target) | (high8 << 56));
+            }
+          } else {
+            bool bind = v >> 63;
+            next = (v >> 51) & 0xfff;
+            if (bind) {
+              uint32_t ord = v & 0xffffff;
+              if (ord < targets.size())
+                img.imports[at] = targets[ord];
+              putPointer(at, 0);
+            } else {
+              uint64_t target = v & 0xfffffffffull, high8 = (v >> 36) & 0xff;
+              putPointer(at, (offsetTargets ? base + target : target) | (high8 << 56));
+            }
+          }
+          if (!next)
+            break;
+          at += next * stride;
+        }
+      }
+    }
+  }
+
+  // Older binaries: bind opcodes (LC_DYLD_INFO). Their rebased pointers are
+  // already absolute in the file.
+  {
+    Error err = Error::success();
+    auto addBinds = [&](auto range) {
+      for (const MachOBindEntry &b : range)
+        img.imports.try_emplace(b.address(),
+                                machoImportName(libs, b.ordinal(), b.symbolName()));
+    };
+    MachOObjectFile &m = const_cast<MachOObjectFile &>(mo);
+    addBinds(m.bindTable(err));
+    consumeError(std::move(err));
+    err = Error::success();
+    addBinds(m.lazyBindTable(err));
+    consumeError(std::move(err));
+    err = Error::success();
+    addBinds(m.weakBindTable(err));
+    consumeError(std::move(err));
+  }
+
+  llvm::sort(img.funcs);
+  img.funcs.erase(std::unique(img.funcs.begin(), img.funcs.end()), img.funcs.end());
+  for (const auto &[a, imp] : stubs)
+    img.nameThunk(a, imp);
 }
