@@ -482,8 +482,13 @@ Plan and status: `docs/dex-design.md`. Committed on branch `android-dex` (no rem
   input parts (wide loads of adjacent fields, gaps unconstrained); a guard
   is "missing" only if one of its operands is recognized in the function.
   Tests: CVE-2099-0003/0004 (two fields, nested), push-wide.c (one 8-byte
-  load), no debug info. Stage 2 (layout computed from fetched source
-  headers) and 3 (inference from access patterns) are next. Then:
+  load), no debug info. Stage 2 done: layouts computed from source
+  (`lib/Service/SourceLayout.cpp`, tool `source_field`, `source_dir`,
+  raw files at the fix commit; data models LP64/LLP64/ILP32/AAPCS; #if
+  variants as candidate layouts; `test/Service/source-layout.test` checks
+  against clang's DWARF on x86-64, i386, AArch64; fuzzed).
+  `KRAFTWERK_OFFLINE=1` (set by lit) stops all fetching. Stage 3
+  (inference from access patterns) is next. Then:
   source-feature location for stripped binaries
   without strings (call-graph refinement), more guard shapes (struct
   fields need offsets), fetching the full fixed file when the signature is

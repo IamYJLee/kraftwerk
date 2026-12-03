@@ -35,6 +35,7 @@ add_mlir_library(KraftwerkService
   Session.cpp
   CVE.cpp
   DebugTypes.cpp
+  SourceLayout.cpp
   Tools.cpp
 
   LINK_LIBS PUBLIC

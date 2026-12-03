@@ -53,6 +53,8 @@ llvm_config.with_system_environment(["ANDROID_HOME", "ANDROID_SDK_ROOT"])
 # Tests do not read or write the user's proof cache (~/.cache/kraftwerk);
 # test/Lift/proof-cache.test sets its own file.
 config.environment["KRAFTWERK_PROOF_CACHE"] = "off"
+# No network from tests (CVE matching fetches advisories, patches, headers).
+config.environment["KRAFTWERK_OFFLINE"] = "1"
 
 # Most tests check lifts against Unicorn (kraftwerk-difftest,
 # kraftwerk-flagcheck); a build without it (-DKRAFTWERK_WITH_UNICORN=OFF, the

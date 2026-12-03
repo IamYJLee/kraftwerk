@@ -2092,7 +2092,8 @@ void addRoutes(httplib::Server &svr) {
     json::Object result;
     CvePackageHint hint{body->getString("package").value_or("").str(),
                         body->getString("package_version").value_or("").str(),
-                        body->getString("ecosystem").value_or("").str()};
+                        body->getString("ecosystem").value_or("").str(),
+                        body->getString("source_dir").value_or("").str()};
     std::string text = matchCve(*s, adv, hunks, nullptr, &result, hint);
     result["text"] = text + notes;
     sendJson(res, std::move(result));

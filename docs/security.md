@@ -103,6 +103,12 @@ Strings, symbol names and comments from the binary reach the model.
   local addresses (SSRF). Other references are listed, not fetched.
 - The id is checked (letters, digits, `-_.`, at most 64) before it becomes
   part of a URL. curl runs without a shell, with a size and time limit.
+- Struct layouts without debug info fetch the fixed file and the headers it
+  includes as raw files at the fix commit (the same allow-listed hosts,
+  paths with `..` refused, at most a few dozen files of 2 MB). The source
+  is parsed, never compiled or run; the parser was fuzzed (600 mutated
+  headers x 4 paths: no crash, no hang). `KRAFTWERK_OFFLINE=1` stops all
+  fetching.
 - The package lookup reads the local dpkg database and runs `rpm -qf` /
   `pacman -Qo` (no shell, a time limit); nothing goes to the network.
 - Local inputs (`advisory_file`, `patch_file`) must be `.json` / `.patch` /

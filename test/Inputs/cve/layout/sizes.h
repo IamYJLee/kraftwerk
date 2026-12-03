@@ -1,0 +1,2 @@
+#define NAME_MAX_BASE 15
+#define NAME_MAX (NAME_MAX_BASE << 1)

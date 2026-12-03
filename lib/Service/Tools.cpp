@@ -2,6 +2,7 @@
 
 #include "kraftwerk/Service/Tools.h"
 #include "kraftwerk/Service/CVE.h"
+#include "kraftwerk/Service/SourceLayout.h"
 #include <set>
 #include "kraftwerk/Service/Prototypes.h"
 
@@ -949,8 +950,59 @@ std::vector<Tool> makeTools() {
                    {"fetch_patch", prop("boolean", "fetch the fix commit's patch (default true)")},
                    {"package", prop("string", "the binary's package name, if not installed here")},
                    {"package_version", prop("string", "its distribution version (e.g. 1.1.1n-0+deb11u5)")},
-                   {"ecosystem", prop("string", "its distribution as OSV names it (e.g. Debian:11)")}});
+                   {"ecosystem", prop("string", "its distribution as OSV names it (e.g. Debian:11)")},
+                   {"source_dir", prop("string", "a local checkout of the project at the fix (struct layouts without debug info)")}});
   };
+
+  t.push_back({"source_field",
+               "Where a struct field lives for this binary, computed from C "
+               "source (no compiler): the struct's definition from a file and the "
+               "headers it includes, laid out with the binary's data model "
+               "(LP64 / LLP64 / ILP32). One line per candidate layout (#if blocks).",
+               schema({{"source_dir", prop("string", "a local checkout of the project")},
+                       {"file", prop("string", "the file to start from, relative to source_dir")},
+                       {"param_type", prop("string", "the pointer type, e.g. 'struct buf *' or 'buf_t *'")},
+                       {"path", prop("string", "the access, e.g. 'b->hdr.len' or 'ctx->out->len'")}},
+                      {"source_dir", "file", "param_type", "path"}),
+               [](ToolContext &ctx, const json::Object &a) {
+                 std::string path = argStr(a, "path");
+                 // name, then ->member / .member steps
+                 std::vector<PathStep> steps;
+                 llvm::StringRef rest = path;
+                 rest = rest.drop_while([](char c) { return isalnum(c) || c == '_'; });
+                 while (!rest.empty()) {
+                   PathStep st;
+                   if (rest.consume_front("->"))
+                     st.arrow = true;
+                   else if (rest.consume_front("."))
+                     st.arrow = false;
+                   else
+                     throw ToolError{"cannot read the path '" + path + "'"};
+                   size_t n = 0;
+                   while (n < rest.size() && (isalnum(rest[n]) || rest[n] == '_'))
+                     ++n;
+                   st.name = rest.take_front(n).str();
+                   rest = rest.drop_front(n);
+                   steps.push_back(st);
+                 }
+                 if (steps.empty() || !steps.front().arrow)
+                   throw ToolError{"the path must start with 'param->'"};
+                 std::string why;
+                 auto ls = sourceFieldLayouts(sourceProviderFor("", argStr(a, "source_dir")),
+                                              argStr(a, "file"), argStr(a, "param_type"), steps,
+                                              dataModelFor(*ctx.session.image()), why);
+                 if (ls.empty())
+                   throw ToolError{"no layout: " + why};
+                 std::string out;
+                 for (const FieldLayout &f : ls) {
+                   std::string chain;
+                   for (size_t k = 0; k < f.offsets.size(); ++k)
+                     chain += (k ? " -> +" : "+") + ("0x" + llvm::utohexstr(f.offsets[k], true));
+                   out += path + " at " + chain + ": " + f.type + ", " + std::to_string(f.bytes) +
+                          " bytes, " + (f.isSigned ? "signed" : "unsigned") + " (" + f.source + ")\n";
+                 }
+                 return out;
+               }});
 
   t.push_back({"cve_lookup",
                "Fetch a CVE's advisory (OSV) and its fix commit: affected "
@@ -1007,7 +1059,7 @@ std::vector<Tool> makeTools() {
                  std::string notes;
                  cveInputs(a, adv, hunks, notes);
                  CvePackageHint hint{argStr(a, "package"), argStr(a, "package_version"),
-                                     argStr(a, "ecosystem")};
+                                     argStr(a, "ecosystem"), argStr(a, "source_dir")};
                  return matchCve(ctx.session, adv, hunks, ctx.cancel, nullptr, hint) + notes;
                }});
 

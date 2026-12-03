@@ -46,7 +46,8 @@ struct CveAdvisory {
 /// An OSV record (https://ossf.github.io/osv-schema/).
 llvm::Expected<CveAdvisory> parseOsv(llvm::StringRef json);
 
-/// Downloads `url` with curl (at most `maxBytes`). Only https URLs on
+/// Downloads `url` with curl (at most `maxBytes`); never with
+/// KRAFTWERK_OFFLINE set. Only https URLs on
 /// api.osv.dev, github.com, gitlab.com and git.kernel.org are fetched: the
 /// URLs come from advisories, which must not make Kraftwerk request
 /// arbitrary (local) addresses.
@@ -64,6 +65,7 @@ struct PatchHunk {
   std::string file;
   std::string function; // from the hunk header ("@@ ... @@ int f(...)")
   std::string header;   // the hunk header's context (the function's signature line)
+  std::string fixUrl;   // the commit the hunk comes from (for its source files)
   std::vector<std::string> added, removed, context;
   std::vector<std::string> lines; // the hunk as in the diff ("+...", "-...", " ...")
 };
@@ -138,6 +140,10 @@ int compareRpmVersions(llvm::StringRef a, llvm::StringRef b);
 /// What the caller knows about the binary's package (overrides the lookup).
 struct CvePackageHint {
   std::string package, version, ecosystem; // ecosystem as OSV names it ("Debian:12")
+  /// A local checkout of the project at the fix (struct layouts are
+  /// computed from its headers when the binary has no debug info); empty:
+  /// fetched from the fix commit.
+  std::string sourceDir;
 };
 
 /// Matches the advisory and its fix against the session's binary: a

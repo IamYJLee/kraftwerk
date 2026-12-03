@@ -32,7 +32,8 @@ virtual-machine protection.
   fix commit, finds the changed functions in the binary (also stripped) and
   checks their lifted code for the fix. Guards the fix adds
   (`if (len > 260) return …`, `if (b->len >= b->cap) …` with struct
-  layouts from DWARF) are proven present or missing with Z3 on the lifted
+  layouts from DWARF, or computed from the project's headers when there is
+  no debug info) are proven present or missing with Z3 on the lifted
   CFG, so off-by-one fixes are decided too; for installed packages,
   the distribution's backported fixes count (dpkg / rpm version order).
 - **Kraftwerk Studio**, a local web UI with a built-in LLM agent.

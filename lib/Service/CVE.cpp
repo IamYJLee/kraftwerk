@@ -26,6 +26,7 @@
 #include "kraftwerk/Service/CVE.h"
 
 #include "kraftwerk/Service/LiftPipeline.h"
+#include "kraftwerk/Service/SourceLayout.h"
 #include "kraftwerk/Dialect/Mach/MachOps.h"
 #include "kraftwerk/MBA/MBA.h"
 #include "kraftwerk/Target/Common/ArchState.h"
@@ -120,6 +121,9 @@ Expected<CveAdvisory> service::parseOsv(StringRef text) {
 }
 
 Expected<std::string> service::fetchUrl(StringRef url, size_t maxBytes) {
+  // KRAFTWERK_OFFLINE=1: no network at all (tests, air-gapped machines).
+  if (getenv("KRAFTWERK_OFFLINE"))
+    return createStringError("offline (KRAFTWERK_OFFLINE): not fetching " + url.str());
   // Only public sources the CVE workflow needs, over https.
   StringRef rest = url;
   if (!rest.consume_front("https://"))
@@ -211,6 +215,11 @@ Error service::loadCveInputs(StringRef id, StringRef advisoryFile,
     if (!text)
       return text.takeError();
     hunks = parsePatch(*text);
+    // A local diff of the advisory's one fix commit: its source files come
+    // from that commit.
+    if (adv.fixUrls.size() == 1)
+      for (PatchHunk &h : hunks)
+        h.fixUrl = adv.fixUrls[0];
     return Error::success();
   }
   if (!fetchPatch)
@@ -227,6 +236,8 @@ Error service::loadCveInputs(StringRef id, StringRef advisoryFile,
       continue;
     }
     auto hs = parsePatch(*diff);
+    for (PatchHunk &h : hs)
+      h.fixUrl = u;
     hunks.insert(hunks.end(), hs.begin(), hs.end());
   }
   if (adv.fixUrls.empty())
@@ -1032,6 +1043,7 @@ struct ResolvedOperand {
   bool isSigned = true;
   std::string reg;                // Param, Field: the parameter's register
   std::vector<uint64_t> offsets;  // Field: the load chain from the register
+  std::string assumed;            // Field: the #if choices of its layout
   unsigned loadBits = 0;          // Field: the field's width
   std::string desc;               // "b->len at +0xc (unsigned int, DWARF)"
 };
@@ -1571,57 +1583,80 @@ std::string service::matchCve(Session &s, const CveAdvisory &adv,
     std::vector<Resolved> resolvedGuards;
     for (const FixGuard &g : fixGuards(h)) {
       std::string why;
-      auto resolve = [&](const GuardOperand &o) -> std::optional<ResolvedOperand> {
+      // An operand's candidates: one, or one per layout a field may have
+      // (computed from source with #if blocks). Fields: DWARF first, else
+      // the layout computed from the fix commit's source (or source_dir).
+      auto resolve = [&](const GuardOperand &o) -> std::vector<ResolvedOperand> {
         ResolvedOperand r;
         if (o.kind == GuardOperand::Const) {
           r.isConst = true;
           r.value = o.value;
           r.desc = o.text;
-          return r;
+          return {r};
         }
         if (o.param < 0 || size_t(o.param) >= regs.size()) {
           why = "parameter " + std::to_string(o.param + 1) + " is not in a register under " +
                 std::string(s.defaultAbi());
-          return std::nullopt;
+          return {};
         }
         r.reg = regs[o.param];
         if (o.kind == GuardOperand::Param) {
           auto it = intType(o.paramType);
           if (!it) {
             why = "unknown type '" + o.paramType + "'";
-            return std::nullopt;
+            return {};
           }
           r.cWidth = it->first, r.isSigned = it->second;
           r.desc = o.text + " = parameter " + std::to_string(o.param + 1) + " (" + r.reg + ", " +
                    o.paramType + ")";
-          return r;
+          return {r};
         }
-        auto fl = fieldLayout(s.path(), h.function, unsigned(o.param), o.paramType, o.path, why);
-        if (!fl) {
-          why = o.text + ": " + why;
-          return std::nullopt;
+        std::vector<FieldLayout> layouts;
+        std::string dwarfWhy;
+        if (auto fl = fieldLayout(s.path(), h.function, unsigned(o.param), o.paramType, o.path, dwarfWhy))
+          layouts.push_back(*fl);
+        if (layouts.empty() && (!hint.sourceDir.empty() || !h.fixUrl.empty())) {
+          std::string srcWhy;
+          layouts = sourceFieldLayouts(sourceProviderFor(h.fixUrl, hint.sourceDir), h.file, o.paramType,
+                                       o.path, dataModelFor(*s.image()), srcWhy);
+          if (layouts.empty())
+            why = o.text + ": " + dwarfWhy + "; from the source: " + srcWhy;
+        } else if (layouts.empty()) {
+          why = o.text + ": " + dwarfWhy + "; no source to compute it from (give source_dir)";
         }
-        r.offsets = fl->offsets;
-        r.loadBits = fl->bytes * 8;
-        r.cWidth = r.loadBits;
-        r.isSigned = fl->isSigned;
-        std::string chain;
-        for (size_t k = 0; k < fl->offsets.size(); ++k)
-          chain += (k ? " -> +" : "+") + ("0x" + utohexstr(fl->offsets[k], true));
-        r.desc = o.text + " at " + chain + " from parameter " + std::to_string(o.param + 1) + " (" +
-                 r.reg + "; " + fl->type + ", " + std::to_string(fl->bytes) + " bytes, " +
-                 fl->source + ")";
-        return r;
+        std::vector<ResolvedOperand> out;
+        for (const FieldLayout &fl : layouts) {
+          ResolvedOperand f = r;
+          f.offsets = fl.offsets;
+          f.loadBits = fl.bytes * 8;
+          f.cWidth = f.loadBits;
+          f.isSigned = fl.isSigned;
+          f.assumed = fl.assumed;
+          std::string chain;
+          for (size_t k = 0; k < fl.offsets.size(); ++k)
+            chain += (k ? " -> +" : "+") + ("0x" + utohexstr(fl.offsets[k], true));
+          f.desc = o.text + " at " + chain + " from parameter " + std::to_string(o.param + 1) + " (" +
+                   f.reg + "; " + fl.type + ", " + std::to_string(fl.bytes) + " bytes, " + fl.source + ")";
+          out.push_back(std::move(f));
+        }
+        return out;
       };
-      auto lo = resolve(g.lhs);
-      auto ro = lo ? resolve(g.rhs) : std::nullopt;
+      std::vector<ResolvedOperand> los = resolve(g.lhs);
+      std::vector<ResolvedOperand> ros = los.empty() ? std::vector<ResolvedOperand>() : resolve(g.rhs);
       os << "  fix adds guard: " << g.text << " -> exit";
-      if (lo && ro) {
-        os << " (" << lo->desc;
-        if (!ro->isConst)
-          os << "; " << ro->desc;
-        os << ")\n";
-        resolvedGuards.push_back({g, *lo, *ro});
+      if (!los.empty() && !ros.empty()) {
+        os << "\n";
+        for (const ResolvedOperand &lo : los) {
+          os << "    " << lo.desc << "\n";
+          for (const ResolvedOperand &ro : ros)
+            // Fields of one struct come from one choice of its #if blocks.
+            if (resolvedGuards.size() < 16 &&
+                (lo.assumed.empty() || ro.assumed.empty() || lo.assumed == ro.assumed))
+              resolvedGuards.push_back({g, lo, ro});
+        }
+        for (const ResolvedOperand &ro : ros)
+          if (!ro.isConst)
+            os << "    " << ro.desc << "\n";
       } else {
         os << " (not checked: " << why << ")\n";
       }
@@ -1747,17 +1782,38 @@ std::string service::matchCve(Session &s, const CveAdvisory &adv,
       std::vector<std::string> missing, unchecked;
       bool bySymbol = StringRef(how).starts_with("symbol");
       bool guardPresent = false;
-      for (const auto &[rg, gr] : guardResults) {
-        std::string desc = "guard `" + rg->g.text + "`";
-        if (gr.at) {
-          fixHits.push_back(desc + ": a branch exits early for every such value, proven at " +
-                            hex(*gr.at));
-          guardPresent = true;
+      // One guard may have several candidate layouts: present if proven
+      // under one of them, missing only if missing under all.
+      std::map<std::string, std::vector<std::pair<const Resolved *, GuardResult>>> byGuard;
+      for (const auto &[rg, gr] : guardResults)
+        byGuard[rg->g.text].push_back({rg, gr});
+      for (const auto &[text, results] : byGuard) {
+        std::string desc = "guard `" + text + "`";
+        const std::pair<const Resolved *, GuardResult> *hit = nullptr;
+        // A candidate layout whose operands the binary never reads is not
+        // the one it was built with: it drops out.
+        bool anyRecognized = false;
+        for (const auto &rr : results) {
+          if (rr.second.at && !hit)
+            hit = &rr;
+          anyRecognized |= rr.second.paramUsed;
         }
-        else if (bySymbol && gr.paramUsed)
-          missing.push_back(desc + ": no branch exits for those values");
-        else if (bySymbol)
+        bool allRecognized = anyRecognized;
+        if (hit) {
+          std::string layout;
+          if (results.size() > 1 && !hit->first->lo.offsets.empty())
+            layout = " (with " + hit->first->lo.desc + ")";
+          fixHits.push_back(desc + ": a branch exits early for every such value, proven at " +
+                            hex(*hit->second.at) + layout);
+          guardPresent = true;
+        } else if (bySymbol && allRecognized) {
+          missing.push_back(desc + ": no branch exits for those values" +
+                            (results.size() > 1 ? " (under any of its " + std::to_string(results.size()) +
+                                                      " candidate layouts)"
+                                                : std::string()));
+        } else if (bySymbol) {
           unchecked.push_back(desc + ": its operands are not read in a form recognized here");
+        }
       }
       // A guard decided by Z3 outweighs fingerprints (constants one apart
       // match both versions of an off-by-one fix).

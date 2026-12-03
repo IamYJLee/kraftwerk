@@ -36,6 +36,7 @@ struct FieldLayout {
   bool isSigned = false;
   std::string type;   // the field's type name
   std::string source; // "DWARF", "DWARF (debug file PATH)"
+  std::string assumed; // the #if choices a computed layout assumes ("" for DWARF)
 };
 
 /// Resolves `steps` from parameter `paramIndex` of `function` (its DWARF

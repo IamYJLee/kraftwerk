@@ -54,6 +54,9 @@ __attribute__((noinline)) int minilib_parse_header(const unsigned char *h, size_
 // the fix stops appending to a full buffer.
 struct minilib_buf {
   unsigned char *data;
+#ifdef MINILIB_STATS
+  unsigned long stats[2]; // as src/include/minilib/buf.h
+#endif
   unsigned cap;
   unsigned len;
 };

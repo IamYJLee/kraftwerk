@@ -1,0 +1,59 @@
+# Struct layouts computed from C source (lib/Service/SourceLayout.cpp, the
+# tool source_field), no compiler involved: test/Inputs/cve/layout/hard.h
+# has the corner cases (long by data model, bitfields, a typedef'd anonymous
+# struct by value, an anonymous union, a packed struct, function pointers, a
+# macro-sized array, a pointer to itself). The expected offsets are what
+# clang puts in DWARF for the same header (checked below with dwarfdump).
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=x86_64-linux-gnu -g -O1 -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,hard_touch -fno-stack-protector -I%S/../Inputs/cve/layout %S/../Inputs/cve/layout/hard.c -o %t/x64
+# RUN: clang --target=i686-linux-gnu -g -O1 -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,hard_touch -fno-stack-protector -I%S/../Inputs/cve/layout %S/../Inputs/cve/layout/hard.c -o %t/x86
+# RUN: clang --target=aarch64-linux-gnu -g -O1 -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,hard_touch -fno-stack-protector -I%S/../Inputs/cve/layout %S/../Inputs/cve/layout/hard.c -o %t/a64
+
+# The compiler's offsets (reference).
+# RUN: llvm-dwarfdump --debug-info %t/x64 | FileCheck %s --check-prefix=DWARF64
+# DWARF64: DW_AT_name ("hard")
+# DWARF64: DW_AT_name ("l")
+# DWARF64: DW_AT_data_member_location (0x08)
+# DWARF64: DW_AT_name ("hdr")
+# DWARF64: DW_AT_data_member_location (0x18)
+# DWARF64: DW_AT_name ("pp")
+# DWARF64: DW_AT_data_member_location (0x28)
+# DWARF64: DW_AT_name ("name")
+# DWARF64: DW_AT_data_member_location (0x40)
+# DWARF64: DW_AT_name ("next")
+# DWARF64: DW_AT_data_member_location (0x68)
+
+# LP64 (x86-64).
+# RUN: kraftwerk-server %t/x64 --tool=source_field --tool-args='{"source_dir":"%S/../Inputs/cve/layout","file":"hard.h","param_type":"struct hard *","path":"h->l"}' | FileCheck %s --check-prefix=L64
+# L64: h->l at +0x8: long, 8 bytes, signed (computed from hard.h, LP64)
+# RUN: kraftwerk-server %t/x64 --tool=source_field --tool-args='{"source_dir":"%S/../Inputs/cve/layout","file":"hard.h","param_type":"struct hard *","path":"h->hdr.flags"}' | FileCheck %s --check-prefix=HDR64
+# HDR64: h->hdr.flags at +0x1a: unsigned char, 1 bytes, unsigned
+# RUN: kraftwerk-server %t/x64 --tool=source_field --tool-args='{"source_dir":"%S/../Inputs/cve/layout","file":"hard.h","param_type":"struct hard *","path":"h->as_double"}' | FileCheck %s --check-prefix=UNION64
+# UNION64: h->as_double at +0x20: double, 8 bytes
+# RUN: kraftwerk-server %t/x64 --tool=source_field --tool-args='{"source_dir":"%S/../Inputs/cve/layout","file":"hard.h","param_type":"struct hard *","path":"h->pp.value"}' | FileCheck %s --check-prefix=PACKED64
+# PACKED64: h->pp.value at +0x29: int, 4 bytes, signed
+# RUN: kraftwerk-server %t/x64 --tool=source_field --tool-args='{"source_dir":"%S/../Inputs/cve/layout","file":"hard.h","param_type":"struct hard *","path":"h->direct_cb"}' | FileCheck %s --check-prefix=FNPTR64
+# FNPTR64: h->direct_cb at +0x38: function pointer, 8 bytes, unsigned
+# RUN: kraftwerk-server %t/x64 --tool=source_field --tool-args='{"source_dir":"%S/../Inputs/cve/layout","file":"hard.h","param_type":"struct hard *","path":"h->after"}' | FileCheck %s --check-prefix=AFTER64
+# AFTER64: h->after at +0x60: short, 2 bytes, signed
+# RUN: kraftwerk-server %t/x64 --tool=source_field --tool-args='{"source_dir":"%S/../Inputs/cve/layout","file":"hard.h","param_type":"struct hard *","path":"h->next->l"}' | FileCheck %s --check-prefix=CHAIN64
+# CHAIN64: h->next->l at +0x68 -> +0x8: long, 8 bytes, signed
+
+# ILP32 (i386: long is 4 bytes, double aligns to 4 inside structs).
+# RUN: kraftwerk-server %t/x86 --tool=source_field --tool-args='{"source_dir":"%S/../Inputs/cve/layout","file":"hard.h","param_type":"struct hard *","path":"h->l"}' | FileCheck %s --check-prefix=L32
+# L32: h->l at +0x4: long, 4 bytes, signed (computed from hard.h, ILP32)
+# RUN: kraftwerk-server %t/x86 --tool=source_field --tool-args='{"source_dir":"%S/../Inputs/cve/layout","file":"hard.h","param_type":"struct hard *","path":"h->as_double"}' | FileCheck %s --check-prefix=UNION32
+# UNION32: h->as_double at +0x14: double, 8 bytes
+# RUN: kraftwerk-server %t/x86 --tool=source_field --tool-args='{"source_dir":"%S/../Inputs/cve/layout","file":"hard.h","param_type":"struct hard *","path":"h->pp.value"}' | FileCheck %s --check-prefix=PACKED32
+# PACKED32: h->pp.value at +0x1d: int, 4 bytes, signed
+# RUN: kraftwerk-server %t/x86 --tool=source_field --tool-args='{"source_dir":"%S/../Inputs/cve/layout","file":"hard.h","param_type":"struct hard *","path":"h->next"}' | FileCheck %s --check-prefix=NEXT32
+# NEXT32: h->next at +0x50: pointer, 4 bytes, unsigned
+
+# AArch64 Linux: plain char is unsigned.
+# RUN: kraftwerk-server %t/a64 --tool=source_field --tool-args='{"source_dir":"%S/../Inputs/cve/layout","file":"hard.h","param_type":"struct hard *","path":"h->c"}' | FileCheck %s --check-prefix=CHAR
+# CHAR: h->c at +0x0: char, 1 bytes, unsigned
+
+# Bitfields are laid out (the members after them are right) but not used
+# as guard operands.
+# RUN: kraftwerk-server %t/x64 --tool=source_field --tool-args='{"source_dir":"%S/../Inputs/cve/layout","file":"hard.h","param_type":"struct hard *","path":"h->big"}' 2>&1 | FileCheck %s --check-prefix=BITFIELD
+# BITFIELD: error: no layout: 'big' is a bitfield
