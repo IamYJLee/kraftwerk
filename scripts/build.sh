@@ -6,6 +6,9 @@
 #
 #   --llvm DIR      an existing LLVM/MLIR install (contains lib/cmake/mlir);
 #                   default: deps/llvm-install, built from source if missing
+#   --z3 DIR        an existing Z3 install (contains lib/cmake/z3);
+#                   default: system Z3 if it has Z3Config.cmake, else
+#                   deps/z3-install (built from source if missing)
 #   --simba DIR     SiMBA++ checkout; default: deps/simba, cloned if missing
 #   --no-simba      build without SiMBA++ (no MBA simplification)
 #   --unicorn       build the emulation features (needs Unicorn 2,
@@ -16,18 +19,20 @@
 #   --jobs N        parallel jobs (default: all cores)
 #
 # Needs: cmake (3.20+), ninja, git, clang/clang++ (or set CC/CXX), lld
-# (optional), node + npm, zlib, sqlite3 and z3 development packages (z3 with
-# Z3Config.cmake, else set VCPKG_ROOT to build it with vcpkg). On
-# Ubuntu: apt install cmake ninja-build git clang lld nodejs npm
-#         zlib1g-dev libsqlite3-dev libz3-dev pkg-config
+# (optional), node + npm, python3 (if building Z3), zlib and sqlite3
+# development packages. On Ubuntu:
+#   apt install cmake ninja-build git clang lld nodejs npm zlib1g-dev
+#               libsqlite3-dev pkg-config
 set -euo pipefail
 
 LLVM_TAG=llvmorg-23.1.6
+Z3_TAG=z3-4.15.4
 SIMBA_REPO=https://github.com/pgarba/SiMBA-.git
 SIMBA_REF=main
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 llvm=""
+z3=""
 simba=""
 use_simba=1
 unicorn=OFF
@@ -39,6 +44,7 @@ jobs=$(nproc)
 while [ $# -gt 0 ]; do
   case $1 in
   --llvm) llvm=$(realpath -m "$2"); shift ;;
+  --z3) z3=$(realpath -m "$2"); shift ;;
   --simba) simba=$(realpath -m "$2"); shift ;;
   --no-simba) use_simba=0 ;;
   --unicorn) unicorn=ON ;;
@@ -94,13 +100,33 @@ if [ $use_simba = 1 ]; then
     git clone --depth 1 --branch "$SIMBA_REF" "$SIMBA_REPO" "$simba"
   fi
   simba_args=(-DKRAFTWERK_SIMBA_DIR="$simba")
-  # Z3 with its CMake package (Z3Config.cmake). Distribution packages without
-  # it (Ubuntu 22.04's libz3-dev): set VCPKG_ROOT to take Z3 from vcpkg (a
-  # static library, so nothing to bundle).
-  if [ -n "${VCPKG_ROOT:-}" ]; then
-    step "Z3 (vcpkg: $VCPKG_ROOT)"
-    "$VCPKG_ROOT/vcpkg" install --triplet x64-linux z3
-    simba_args+=(-DZ3_DIR="$VCPKG_ROOT/installed/x64-linux/share/z3")
+  # Z3 with its CMake package (Z3Config.cmake). Use --z3 if given, else a
+  # system Z3Config.cmake if present, else build Z3 from source into
+  # deps/z3-install (static library, so nothing extra to bundle).
+  if [ -z "$z3" ]; then
+    for d in /usr/lib/cmake/z3 /usr/lib/x86_64-linux-gnu/cmake/z3 /usr/lib64/cmake/z3 /usr/local/lib/cmake/z3; do
+      if [ -f "$d/Z3Config.cmake" ]; then z3=system; break; fi
+    done
+  fi
+  if [ "$z3" != system ]; then
+    z3=${z3:-$root/deps/z3-install}
+    if [ ! -f "$z3/lib/cmake/z3/Z3Config.cmake" ]; then
+      step "Z3 $Z3_TAG -> $z3 (once)"
+      z3_src="$root/deps/z3"
+      [ -d "$z3_src" ] || git clone --depth 1 --branch "$Z3_TAG" https://github.com/Z3Prover/z3.git "$z3_src"
+      cmake -G Ninja -S "$z3_src" -B "$root/deps/z3-build" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
+        -DCMAKE_INSTALL_PREFIX="$z3" -DCMAKE_INSTALL_LIBDIR=lib \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DZ3_BUILD_LIBZ3_SHARED=OFF -DZ3_BUILD_EXECUTABLE=OFF \
+        -DZ3_ENABLE_EXAMPLE_TARGETS=OFF -DZ3_BUILD_DOCUMENTATION=OFF \
+        -DZ3_INCLUDE_GIT_HASH=OFF -DZ3_INCLUDE_GIT_DESCRIBE=OFF
+      cmake --build "$root/deps/z3-build" -j "$jobs"
+      cmake --install "$root/deps/z3-build"
+      rm -rf "$root/deps/z3-build"
+    fi
+    simba_args+=(-DZ3_DIR="$z3/lib/cmake/z3")
   fi
 fi
 

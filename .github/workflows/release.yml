@@ -24,6 +24,7 @@ permissions:
 
 env:
   LLVM_CACHE: llvm-23.1.6-v1
+  Z3_CACHE: z3-4.15.4-v1
 
 jobs:
   build:
@@ -58,13 +59,24 @@ jobs:
           path: deps/llvm-install
           key: ${{ env.LLVM_CACHE }}-${{ matrix.name }}
 
-      # vcpkg binary cache (Z3 etc. are built once, then restored).
-      - name: Restore vcpkg packages
+      # Z3 built from source once on Linux (Ubuntu 22.04's libz3-dev has no
+      # Z3Config.cmake, and vcpkg's newer Z3 needs C++20 <format>).
+      - name: Restore Z3 (Linux)
+        id: z3-cache
+        if: runner.os == 'Linux'
+        uses: actions/cache/restore@v6
+        with:
+          path: deps/z3-install
+          key: ${{ env.Z3_CACHE }}-${{ matrix.name }}
+
+      # vcpkg binary cache on Windows (Z3, sqlite3, zlib built once, then restored).
+      - name: Restore vcpkg packages (Windows)
         id: vcpkg-cache
+        if: runner.os == 'Windows'
         uses: actions/cache/restore@v6
         with:
           path: deps/vcpkg-cache
-          key: vcpkg-${{ matrix.name }}-${{ hashFiles('scripts/build.sh', 'scripts/build.ps1') }}
+          key: vcpkg-${{ matrix.name }}-${{ hashFiles('scripts/build.ps1') }}
           restore-keys: vcpkg-${{ matrix.name }}-
 
       # While LLVM/MLIR is not cached yet, its build goes through sccache, and
@@ -106,7 +118,6 @@ jobs:
           sudo apt-get install -y ninja-build clang-15 lld-15 libsqlite3-dev zlib1g-dev pkg-config
           sudo ln -sf /usr/bin/ld.lld-15 /usr/local/bin/ld.lld
 
-      # Z3 from the runner's vcpkg: Ubuntu's libz3-dev has no Z3Config.cmake.
       # Step timeouts stay below the job's so the cache steps below still run.
       - name: Build (Linux)
         if: runner.os == 'Linux'
@@ -114,8 +125,7 @@ jobs:
         env:
           CC: clang-15
           CXX: clang++-15
-          VCPKG_ROOT: /usr/local/share/vcpkg
-        run: scripts/build.sh --package --version "$VERSION"
+        run: scripts/build.sh --z3 "$PWD/deps/z3-install" --package --version "$VERSION"
 
       # -------------------------------------------------------------- Windows
       - name: Build (Windows)
@@ -134,12 +144,19 @@ jobs:
           path: deps/llvm-install
           key: ${{ env.LLVM_CACHE }}-${{ matrix.name }}
 
-      - name: Save vcpkg packages
-        if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true' && hashFiles('deps/vcpkg-cache/**') != ''
+      - name: Save Z3 (Linux)
+        if: always() && runner.os == 'Linux' && steps.z3-cache.outputs.cache-hit != 'true' && hashFiles('deps/z3-install/lib/cmake/z3/Z3Config.cmake') != ''
+        uses: actions/cache/save@v6
+        with:
+          path: deps/z3-install
+          key: ${{ env.Z3_CACHE }}-${{ matrix.name }}
+
+      - name: Save vcpkg packages (Windows)
+        if: always() && runner.os == 'Windows' && steps.vcpkg-cache.outputs.cache-hit != 'true' && hashFiles('deps/vcpkg-cache/**') != ''
         uses: actions/cache/save@v6
         with:
           path: deps/vcpkg-cache
-          key: vcpkg-${{ matrix.name }}-${{ hashFiles('scripts/build.sh', 'scripts/build.ps1') }}
+          key: vcpkg-${{ matrix.name }}-${{ hashFiles('scripts/build.ps1') }}
 
       # Only while LLVM/MLIR is unfinished; once it is cached sccache is unused.
       - name: Stop sccache
