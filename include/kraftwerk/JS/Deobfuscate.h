@@ -26,21 +26,25 @@ namespace kraftwerk::js {
 class ScopeInfo;
 
 struct DeobfuscateOptions {
+  bool strings = true; // decode string arrays (J3: runs the decoders in the interpreter)
   bool fold = true;
   bool normalizeLiterals = true;
 };
 
 struct DeobfuscateStats {
+  unsigned decoded = 0;     // decoder calls replaced by their string
+  unsigned decoders = 0;    // string-array functions, decoders, wrappers found
+  bool machineryRemoved = false;
+  std::string decodeNote;   // why decoding was not done (when it was not)
   unsigned expressions = 0; // operator trees looked at
   unsigned folded = 0;      // trees that changed
   unsigned literals = 0;    // literals printed plainly
 };
 
-/// Rewrites `ast` in place. `scopes` (of `ast` before the rewrite) tells
-/// whether `undefined` is the global one; analyse again afterwards. With
-/// `irDump`, the folded expressions' IR is written there (before folding).
-DeobfuscateStats deobfuscate(AST &ast, const ScopeInfo &scopes, const DeobfuscateOptions &opts = {},
-                             std::string *irDump = nullptr);
+/// Rewrites `ast` in place (scopes are analysed as needed; analyse again
+/// afterwards). With `irDump`, the folded expressions' IR is written there
+/// (before folding).
+DeobfuscateStats deobfuscate(AST &ast, const DeobfuscateOptions &opts = {}, std::string *irDump = nullptr);
 
 } // namespace kraftwerk::js
 

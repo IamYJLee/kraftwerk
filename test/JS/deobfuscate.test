@@ -1,6 +1,7 @@
 # Output of the public javascript-obfuscator (test/Inputs/js/obfuscated,
-# generated from test/Inputs/js/programs/features.js): deobfuscated (J2:
-# folding, plain literals and property names), it behaves exactly as the
+# generated from test/Inputs/js/programs/features.js): deobfuscated (J3:
+# string arrays; J2: folding, plain literals and property names), it
+# behaves exactly as the
 # obfuscated code (node, in a fresh context: utils/js-run.js). That is the
 # baseline, not the original program: --transform-object-keys builds objects
 # in another key order, which shows in the output.
@@ -30,8 +31,12 @@
 # RUN: node %S/../../utils/js-run.js %S/../Inputs/js/obfuscated/features.expr.js > %t.expr.obf
 # RUN: diff %t.expr.obf %t.expr.out
 #
-# What J2 removes: split numbers, escaped and split strings, bracketed
-# property names, typeof of known values.
+# What J2 and J3 remove: the string array, split numbers, escaped and split
+# strings, bracketed property names, typeof of known values.
+# (a0_0x... names that remain are the program's own, renamed by the
+# obfuscator; the decoder a0_0x5238 and array a0_0x293e are gone)
 # RUN: kraftwerk-js %S/../Inputs/js/obfuscated/features.expr.js --deobfuscate | FileCheck %s
-# CHECK: Counter.from(40).inc()
+# CHECK-NOT: a0_0x5238
+# CHECK-NOT: a0_0x293e
+# CHECK: Counter.from(40).inc().inc(1).value
 # CHECK: console.log(caught, 'undefined', 'object', 0.30000000000000004, 1024, 1)

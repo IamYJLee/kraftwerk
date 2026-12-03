@@ -563,8 +563,11 @@ semantics), the `js` dialect (expression trees, folders), `kraftwerk-js
 --deobfuscate` (folding, plain literals and property names); obfuscator
 samples in `test/Inputs/js/obfuscated` (javascript-obfuscator is built at
 `/home/adam/github/javascript-obfuscator`), node equivalence tests
-(`utils/js-run.js`, `utils/js-fold-check.py`, lit feature `node`). Next:
-J3 (evaluator: string arrays, proxies, unflattening, self-defending).
+(`utils/js-run.js`, `utils/js-fold-check.py`, lit feature `node`). J3
+step 1: the sandboxed interpreter (`lib/JS/Interpreter.cpp`) and
+string-array decoding with machinery removal (all 18 non-self-defending
+samples decoded, behaviour unchanged in node; `test/JS/strings.test`).
+Next: proxy objects, unflattening, self-defending, Studio view.
 
 ## Next items (in priority order)
 

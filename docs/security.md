@@ -31,8 +31,17 @@ The loaders parse attacker-controlled offsets and counts.
     each is bounded by the fixup data's size or the page size.
   After the fixes: 0 crashes, 0 hangs in all 3,610 cases.
 - **ELF and PE.** Not fuzzed yet. Same approach applies (open item).
-- **JavaScript** (`lib/JS`, Studio's JavaScript sessions): parsed, never
-  executed. The parser has a nesting limit and a tree-depth limit, and tree
+- **JavaScript** (`lib/JS`, Studio's JavaScript sessions): parsed; never
+  run by an engine. String-array decoding runs the obfuscator's decoders in
+  Kraftwerk's own interpreter (`lib/JS/Interpreter.cpp`). It has no host
+  access: no node, files, network or timers, and built-ins are its own.
+  Limits:
+  - 200M steps per call and 2G in all;
+  - 2M allocations;
+  - 16M-character strings;
+  - 10000 nested calls, on the 1 GB large stack.
+  Recursion, endless loops and string doubling are cut off
+  (`test/Inputs/js/hostile-decoders.js`). The parser has a nesting limit and a tree-depth limit, and tree
   consumers run with a large stack. Fuzzed: 1,500 mutated files through
   parse, scope analysis, printing and re-parsing; no crash, hang or tree
   change.

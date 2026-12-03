@@ -5,6 +5,7 @@ add_llvm_library(KraftwerkJS PARTIAL_SOURCES_INTENDED
   Scope.cpp
   Printer.cpp
   Semantics.cpp
+  Interpreter.cpp
   )
 # The parser reports syntax errors with an exception (caught in parse()).
 if(MSVC)

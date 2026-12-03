@@ -3,8 +3,9 @@
 Status (2026-12-03): J1 done (parser, scopes, printer, Studio session,
 agent tools, naming job). J2 step 1 done: value semantics, the `js`
 dialect for expression trees with exact folding, `kraftwerk-js
---deobfuscate`. Next: J3 (the evaluator), and J2's statement-level SSA when
-J3 needs it. See "Implementation status" at the end. Read with `docs/design.md`,
+--deobfuscate`. J3 step 1 done: the sandboxed interpreter and string-array
+decoding. Next: proxy objects, unflattening, self-defending. See
+"Implementation status" at the end. Read with `docs/design.md`,
 `docs/dex-design.md` (the closest precedent: a second front end with its own
 dialect, passes and Studio session) and `docs/webui.md`.
 
@@ -339,3 +340,51 @@ option sets each):
 calls left in the samples), rotation, base64/RC4 decoders, proxy objects,
 unflattening, and disarming self-defending code. A statement-level SSA
 form in the `js` dialect comes with it, where the evaluator needs one.
+
+**J3 step 1 (2026-12-03): string arrays.**
+- **Interpreter** (`lib/JS/Interpreter.cpp`): a tree-walking evaluator over
+  the AST, sandboxed.
+  - What it covers: closures; objects, arrays and functions with
+    properties; try/catch/finally with JavaScript exceptions; all loops,
+    switch and labels; and the built-ins decoders use (parseInt,
+    String.fromCharCode, decodeURIComponent, atob, string, array and number
+    methods, Math, call/apply).
+  - Function toString gives the original source text, so self-checks see
+    what the obfuscator wrote.
+  - Limits: 200M steps per entry and 2G in all, 2M allocations,
+    16M-character strings, 10000 nested calls.
+  - Failure mode: anything unmodelled (classes, generators, regex, `in`,
+    `instanceof`, destructuring) is an exception no JavaScript code can
+    catch, and the call is left as it was.
+- **The pass** (`StringArrayDecoder` in `lib/JS/Deobfuscate.cpp`), run
+  before folding:
+  1. Find the array function: an array of five or more string literals,
+     using nothing outside itself.
+  2. Find the decoders: they use the array function directly and only the
+     machinery and built-ins.
+  3. Find the wrappers: `return D(...)` with arguments made of their own
+     parameters and constants, nested ones included.
+  4. Find the aliases: copies of those, never assigned.
+  5. Find the rotation: an IIFE given the array function, using only the
+     machinery.
+  6. Run the machinery, then replace every call with constant arguments by
+     its string.
+  7. Remove the machinery once nothing outside refers to it. Aliases of
+     aliases are counted to a fixpoint.
+  The program's own functions are never evaluated, even pure ones.
+- **Results:** on the 18 non-self-defending samples (features, sha256 and
+  astring; base64 and RC4 included), the strings are decoded and the
+  machinery removed in all of them, and each behaves as its obfuscated
+  original in node. astring with RC4 decodes 758 calls in 0.9 s.
+- **Tests:** `test/JS/strings.test` (the RC4 sample, misbehaving decoders,
+  a decoder depending on outside state) and `deobfuscate.test`.
+- `KRAFTWERK_JS_DEBUG=1` prints why a call was not decoded and what keeps
+  the machinery.
+
+**Next (J3):**
+- proxy objects (`_0x4b3525.EXAZK(a, b)` -> `a < b`; the cff samples);
+- control-flow unflattening (`'3|0|2|1'.split('|')` dispatch loops);
+- dead code from `if (false)` (folded tests);
+- self-defending and debug-protection recognisers;
+- `eval`/`Function` unpacking;
+- the deobfuscated view in Studio.

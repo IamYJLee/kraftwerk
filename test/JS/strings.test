@@ -1,0 +1,27 @@
+# String arrays (J3): the obfuscator's array function, decoders (base64 and
+# RC4 too), index-shifting wrappers and aliases are found, run in the
+# sandboxed interpreter (with the rotation), every call with constant
+# arguments becomes its string, and the machinery goes.
+# RUN: kraftwerk-js %S/../Inputs/js/obfuscated/features.rc4.js --deobfuscate --deobfuscate-stats 2> %t.stats | FileCheck %s
+# RUN: FileCheck %s --check-prefix=STATS < %t.stats
+# STATS: 5 string-array functions, 52 calls decoded, machinery removed
+# CHECK-NOT: a0_0x
+# CHECK: function checksum(
+# CHECK: _0x{{[0-9a-f]+}}.charCodeAt(_0x{{[0-9a-f]+}})
+# CHECK: class Counter {
+# CHECK: inc(_0x{{[0-9a-f]+}} = 1) {
+# CHECK: const tpl = ''.concat(first, '-')
+# The program's own pure function is not evaluated: only the machinery is.
+# CHECK: console.log(checksum('kraftwerk')), console.log(Counter.from(40).inc().inc(1).value)
+# CHECK-NOT: a0_0x
+#
+# Decoders that misbehave are bounded (call depth, steps, string length)
+# and leave their calls as they are; the others still decode.
+# RUN: kraftwerk-js %S/../Inputs/js/hostile-decoders.js --deobfuscate --deobfuscate-stats 2>&1 | FileCheck %s --check-prefix=HOSTILE
+# HOSTILE: 5 string-array functions, 1 calls decoded
+# HOSTILE: console.log(dec(1), loop(1), big(1), 'ccccc');
+#
+# A decoder that depends on state outside the machinery is not used.
+# RUN: kraftwerk-js %s.js --deobfuscate --deobfuscate-stats 2>&1 | FileCheck %s --check-prefix=OUTSIDE
+# OUTSIDE: 1 string-array functions, 0 calls decoded
+# OUTSIDE: console.log(get(0), arr()[1]);

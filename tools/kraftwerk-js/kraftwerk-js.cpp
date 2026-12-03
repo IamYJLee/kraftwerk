@@ -74,10 +74,16 @@ int main(int argc, char **argv) {
     auto scopes = analyzeScopes(a);
     std::string ir;
     if (deobfuscateOpt || emitOpt == "jsir") {
-      DeobfuscateStats st = deobfuscate(a, *scopes, {}, emitOpt == "jsir" ? &ir : nullptr);
-      if (statsOpt)
+      DeobfuscateStats st = deobfuscate(a, {}, emitOpt == "jsir" ? &ir : nullptr);
+      if (statsOpt) {
+        if (st.decoders)
+          errs() << st.decoders << " string-array functions, " << st.decoded << " calls decoded"
+                 << (st.machineryRemoved ? ", machinery removed" : "") << "\n";
+        if (!st.decodeNote.empty())
+          errs() << "strings not decoded: " << st.decodeNote << "\n";
         errs() << st.expressions << " expressions, " << st.folded << " folded, " << st.literals
                << " literals printed plainly\n";
+      }
       scopes = analyzeScopes(a); // the tree changed
       if (emitOpt == "jsir") {
         outs() << ir;
