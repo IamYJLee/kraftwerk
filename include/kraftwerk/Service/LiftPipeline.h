@@ -20,6 +20,10 @@
 #include <string>
 #include <vector>
 
+namespace mlir {
+class Operation;
+}
+
 namespace kraftwerk::service {
 
 struct LiftRequest {
@@ -45,6 +49,10 @@ struct LiftRequest {
   SummaryLookup callees;
   /// Names for call targets in the C view (user names); empty: symbols.
   std::function<std::string(uint64_t)> nameOf;
+  /// Called with the module holding the final, simplified mach function
+  /// (what the mach view prints), before export: for analyses that need
+  /// the IR itself (CVE guards). The module dies after runLift.
+  std::function<void(mlir::Operation *module)> inspectMach;
   bool wantLLVM = true, wantLLVMOpt = true, wantAsm = true;
   unsigned llvmOptLevel = 2;
   const std::atomic<bool> *cancel = nullptr;

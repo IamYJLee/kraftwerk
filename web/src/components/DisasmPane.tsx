@@ -7,6 +7,7 @@ import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type R
 import { api, big, hex, type Insn, type Segment } from '../api';
 import { followAddress, getState, knownName, navigate, refreshFunctions, segmentOf, setCursorLen, setState, useStore, displayName } from '../store';
 import { VirtualList, type VirtualListHandle } from './VirtualList';
+import { CveBubble } from './CveBubble';
 
 type Row =
   | { t: 'insn'; insn: Insn; idx: number }
@@ -93,6 +94,7 @@ export function DisasmPane() {
   const functions = useStore((s) => s.functions);
   const annotationsVersion = useStore((s) => s.annotationsVersion);
   const comments = useStore((s) => s.comments);
+  const cveMarks = useStore((s) => s.cveMarks);
   const names = useStore((s) => s.names);
   const lift = useStore((s) => s.lift);
   const session = useStore((s) => s.session);
@@ -368,6 +370,7 @@ export function DisasmPane() {
                 {showBytes && <span className="d-bytes">{(x.bytes.match(/../g) ?? []).slice(0, 8).join(' ').padEnd(24)}{x.len > 8 ? '+' : ' '} </span>}
                 <span className={x.kind === 'data' ? 'd-data' : 'd-mn ' + x.kind}>{mn.padEnd(8)}</span>{' '}
                 <Operands insn={x} onFollow={follow} />
+                <CveBubble addr={x.addr} marks={cveMarks.get(big(x.addr))} />
                 {c && <span className="d-cmt">{'    ; '}{c}</span>}
                 {!c && auto && <span className="d-cmt">{'    ; '}{auto}</span>}
               </div>

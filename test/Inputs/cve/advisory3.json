@@ -1,0 +1,13 @@
+{
+  "id": "CVE-2099-0003",
+  "summary": "minilib: minilib_push writes past a full buffer",
+  "affected": [
+    {
+      "package": { "name": "minilib", "ecosystem": "GIT" },
+      "ranges": [ { "type": "SEMVER", "events": [ { "introduced": "0" }, { "fixed": "1.4.2" } ] } ]
+    }
+  ],
+  "references": [
+    { "type": "FIX", "url": "https://github.com/example/minilib/commit/1f2e3d4c5b6a79800112233445566778899aabb0" }
+  ]
+}

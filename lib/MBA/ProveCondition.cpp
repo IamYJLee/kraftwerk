@@ -1028,3 +1028,160 @@ kraftwerk::mba::PathValue kraftwerk::mba::proveConditionUnder(
                                              : "both-possible");
   return result;
 }
+
+kraftwerk::mba::PathValue kraftwerk::mba::conditionUnderInputPredicate(
+    Value cond, unsigned xWidth, const std::function<unsigned(Value)> &lowBitsOfX,
+    const InputPredicate &pred) {
+  if (widthOf(cond) != 1 || pred.width == 0 || pred.width > xWidth)
+    return PathValue::Unknown;
+  if (auto k = constOf(cond))
+    return k->isZero() ? PathValue::False : PathValue::True;
+  Cone c;
+  if (!build(cond, c, 3000, 16))
+    return PathValue::Unknown;
+  z3::context z;
+  z3::expr x = z.bv_const("x", xWidth);
+  std::vector<z3::expr> vars;
+  for (Value l : c.leaves) {
+    unsigned b = lowBitsOfX(l);
+    if (!b || b > xWidth || b != widthOf(l))
+      return PathValue::Unknown; // the condition reads something else
+    vars.push_back(b == xWidth ? x : x.extract(b - 1, 0));
+  }
+  auto es = encodeRoots(z, c, {cond}, vars);
+  if (!es)
+    return PathValue::Unknown;
+  z3::expr xv = pred.width == xWidth ? x : x.extract(pred.width - 1, 0);
+  llvm::SmallString<64> bs;
+  pred.bound.zextOrTrunc(pred.width).toStringUnsigned(bs, 10);
+  z3::expr k = z.bv_val(bs.c_str(), pred.width);
+  z3::expr p = xv == k;
+  switch (pred.kind) {
+  case InputPredicate::UGT: p = z3::ugt(xv, k); break;
+  case InputPredicate::UGE: p = z3::uge(xv, k); break;
+  case InputPredicate::ULT: p = z3::ult(xv, k); break;
+  case InputPredicate::ULE: p = z3::ule(xv, k); break;
+  case InputPredicate::SGT: p = xv > k; break;
+  case InputPredicate::SGE: p = xv >= k; break;
+  case InputPredicate::SLT: p = xv < k; break;
+  case InputPredicate::SLE: p = xv <= k; break;
+  case InputPredicate::EQ: p = xv == k; break;
+  case InputPredicate::NE: p = xv != k; break;
+  }
+  z3::solver s(z);
+  z3::params prm(z);
+  prm.set("timeout", 2000u);
+  s.set(prm);
+  s.add(p);
+  if (s.check() == z3::unsat)
+    return PathValue::Infeasible;
+  auto possible = [&](unsigned v) {
+    s.push();
+    s.add((*es)[0] == z.bv_val(v, 1));
+    z3::check_result r = s.check();
+    s.pop();
+    return r;
+  };
+  z3::check_result canTrue = possible(1), canFalse = possible(0);
+  if (canFalse == z3::unsat && canTrue == z3::sat)
+    return PathValue::True;
+  if (canTrue == z3::unsat && canFalse == z3::sat)
+    return PathValue::False;
+  return PathValue::Unknown;
+}
+
+kraftwerk::mba::PathValue kraftwerk::mba::conditionUnderRelation(
+    Value cond, llvm::ArrayRef<GuardInput> inputs,
+    const std::function<std::vector<LeafPart>(Value)> &classify,
+    const GuardRelation &rel) {
+  if (widthOf(cond) != 1 || inputs.empty() || rel.width == 0 || rel.width > 128)
+    return PathValue::Unknown;
+  if (auto k = constOf(cond))
+    return k->isZero() ? PathValue::False : PathValue::True;
+  Cone c;
+  if (!build(cond, c, 3000, 16))
+    return PathValue::Unknown;
+  z3::context z;
+  std::vector<z3::expr> in;
+  for (unsigned i = 0; i < inputs.size(); ++i)
+    in.push_back(z.bv_const(("in" + std::to_string(i)).c_str(), inputs[i].varWidth));
+  std::vector<z3::expr> vars;
+  unsigned fresh = 0;
+  for (Value l : c.leaves) {
+    std::vector<LeafPart> parts = classify(l);
+    unsigned w = widthOf(l);
+    if (parts.empty() || !w)
+      return PathValue::Unknown; // the condition reads something else
+    std::sort(parts.begin(), parts.end(),
+              [](const LeafPart &a, const LeafPart &b) { return a.leafBit < b.leafBit; });
+    // Low to high: the parts, unconstrained bits in the gaps.
+    std::optional<z3::expr> acc;
+    unsigned at = 0;
+    auto put = [&](z3::expr e) { acc = acc ? z3::concat(e, *acc) : e; };
+    for (const LeafPart &pt : parts) {
+      if (pt.input < 0 || unsigned(pt.input) >= inputs.size() || !pt.bits ||
+          pt.bits > inputs[pt.input].varWidth || pt.leafBit < at || pt.leafBit + pt.bits > w)
+        return PathValue::Unknown;
+      if (pt.leafBit > at)
+        put(z.bv_const(("gap" + std::to_string(fresh++)).c_str(), pt.leafBit - at));
+      const z3::expr &v = in[pt.input];
+      put(pt.bits == inputs[pt.input].varWidth ? v : v.extract(pt.bits - 1, 0));
+      at = pt.leafBit + pt.bits;
+    }
+    if (at < w)
+      put(z.bv_const(("gap" + std::to_string(fresh++)).c_str(), w - at));
+    vars.push_back(*acc);
+  }
+  auto es = encodeRoots(z, c, {cond}, vars);
+  if (!es)
+    return PathValue::Unknown;
+  auto operand = [&](int idx) -> z3::expr {
+    if (idx < 0) {
+      llvm::SmallString<64> bs;
+      rel.constant.zextOrTrunc(rel.width).toStringUnsigned(bs, 10);
+      return z.bv_val(bs.c_str(), rel.width);
+    }
+    const GuardInput &g = inputs[idx];
+    z3::expr v = g.cWidth >= g.varWidth ? in[idx] : in[idx].extract(g.cWidth - 1, 0);
+    unsigned w = std::min(g.cWidth, g.varWidth);
+    if (w < rel.width)
+      v = g.isSigned ? z3::sext(v, rel.width - w) : z3::zext(v, rel.width - w);
+    else if (w > rel.width)
+      v = v.extract(rel.width - 1, 0);
+    return v;
+  };
+  z3::expr a = operand(rel.lhs), b = operand(rel.rhs);
+  z3::expr p = a == b;
+  switch (rel.kind) {
+  case InputPredicate::UGT: p = z3::ugt(a, b); break;
+  case InputPredicate::UGE: p = z3::uge(a, b); break;
+  case InputPredicate::ULT: p = z3::ult(a, b); break;
+  case InputPredicate::ULE: p = z3::ule(a, b); break;
+  case InputPredicate::SGT: p = a > b; break;
+  case InputPredicate::SGE: p = a >= b; break;
+  case InputPredicate::SLT: p = a < b; break;
+  case InputPredicate::SLE: p = a <= b; break;
+  case InputPredicate::EQ: p = a == b; break;
+  case InputPredicate::NE: p = a != b; break;
+  }
+  z3::solver s(z);
+  z3::params prm(z);
+  prm.set("timeout", 2000u);
+  s.set(prm);
+  s.add(p);
+  if (s.check() == z3::unsat)
+    return PathValue::Infeasible;
+  auto possible = [&](unsigned v) {
+    s.push();
+    s.add((*es)[0] == z.bv_val(v, 1));
+    z3::check_result r = s.check();
+    s.pop();
+    return r;
+  };
+  z3::check_result canTrue = possible(1), canFalse = possible(0);
+  if (canFalse == z3::unsat && canTrue == z3::sat)
+    return PathValue::True;
+  if (canTrue == z3::unsat && canFalse == z3::sat)
+    return PathValue::False;
+  return PathValue::Unknown;
+}

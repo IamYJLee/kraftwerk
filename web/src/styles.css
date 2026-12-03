@@ -561,3 +561,32 @@ input[type='checkbox'] { accent-color: var(--accent); }
 [data-theme='softice'] .gnode .ghead { color: #55ffff; font-weight: 400; }
 [data-theme='softice'] .gnode.current { border-color: #ffff55; }
 [data-theme='softice'] .cm-host .cm-gutters { background: #000000; border-right: 1px solid var(--border); }
+
+/* CVE markers (CveBubble.tsx): evidence of a CVE check next to instructions
+   and lines of lifted code; a click shows the fix's diff. */
+.cve-bubble {
+  display: inline-block; margin-left: 8px; padding: 0 5px; border-radius: 7px;
+  font: 600 9px/14px system-ui, sans-serif; letter-spacing: 0.05em; vertical-align: 1px;
+  cursor: pointer; user-select: none; color: #fff; white-space: nowrap;
+}
+.cve-bubble.fix { background: color-mix(in srgb, var(--ok) 85%, #000); }
+.cve-bubble.vulnerable { background: color-mix(in srgb, var(--danger) 90%, #000); }
+.cve-bubble.site { background: color-mix(in srgb, var(--warn) 80%, #000); }
+.cve-bubble:hover { filter: brightness(1.2); }
+.cve-popup {
+  position: fixed; z-index: 1100; width: 540px; max-height: 330px; overflow: auto;
+  background: var(--bg2); border: 1px solid var(--border); border-radius: 8px;
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.45); padding: 8px 10px;
+}
+.cve-popup-head { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+.cve-popup-head .cve-bubble { margin-left: 0; }
+.cve-popup-notes { font-size: 12px; margin-bottom: 6px; }
+.cve-note.fix { color: var(--ok); }
+.cve-note.vulnerable { color: var(--danger); }
+.cve-note.site { color: var(--fg-dim); }
+.cve-diff { margin: 0; padding: 6px 8px; background: var(--bg); border: 1px solid var(--border); border-radius: 4px; font-size: 12px; white-space: pre; overflow-x: auto; }
+.cve-add { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
+.cve-del { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.cve-ctx { color: var(--fg-dim); }
+.cm-host .cm-cve-gutter .cm-gutterElement { padding: 0 2px; }
+.cm-host .cm-cve-gutter .cve-bubble { margin-left: 0; }

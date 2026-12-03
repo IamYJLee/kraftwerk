@@ -1,0 +1,15 @@
+Package: libminilib1
+Status: install ok installed
+Priority: optional
+Section: libs
+Architecture: amd64
+Source: minilib
+Version: 1.4.1-2+deb12u1
+Description: tiny record library (test fixture)
+
+Package: minilib-tools
+Status: install ok installed
+Architecture: amd64
+Source: minilib (1.4.1-2+deb12u1)
+Version: 1.4.1-2+deb12u1+b1
+Description: tools (test fixture)

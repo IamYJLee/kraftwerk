@@ -32,6 +32,10 @@ struct Insn {
   std::vector<uint8_t> bytes;
   std::optional<uint64_t> target; // direct branch or call target
   std::optional<uint64_t> memRef; // absolute address of a RIP-relative operand
+  /// x86: an absolute address in an immediate or a base-less memory operand
+  /// (non-PIE code loads string addresses this way); a reference only if it
+  /// points into the image (the caller checks).
+  std::optional<uint64_t> absRef;
 
   bool endsFlow() const {
     return kind == Kind::Jump || kind == Kind::Ret ||

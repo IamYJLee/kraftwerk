@@ -28,6 +28,13 @@ virtual-machine protection.
 - **VM devirtualization** (first cut): a function that runs an interpreter
   over constant bytecode is evaluated through it; the recovered program is
   kept in the IR as a `vm` dialect.
+- **CVE matching**: give a CVE id and Kraftwerk fetches the advisory and the
+  fix commit, finds the changed functions in the binary (also stripped) and
+  checks their lifted code for the fix. Guards the fix adds
+  (`if (len > 260) return …`, `if (b->len >= b->cap) …` with struct
+  layouts from DWARF) are proven present or missing with Z3 on the lifted
+  CFG, so off-by-one fixes are decided too; for installed packages,
+  the distribution's backported fixes count (dpkg / rpm version order).
 - **Kraftwerk Studio**, a local web UI with a built-in LLM agent.
 
 How it is built, and why on MLIR, is the subject of a blog series:
@@ -211,6 +218,12 @@ kraftwerk-lift app --func=main --resolve --mba --abi=win64 --emit=llvm
 kraftwerk-lift --hex "48 8d 04 37 c3" --abi=sysv         # raw bytes
 kraftwerk-lift app --survey --resolve                    # what does not lift yet
 kraftwerk-dex --emit=smali|jir|jni|llvm app.apk          # other DEX views
+```
+
+Does a binary contain the fix for a CVE?
+
+```sh
+kraftwerk-server libfoo.so --tool=cve_match --tool-args='{"id":"CVE-2024-12345"}'
 ```
 
 `kraftwerk-server BINARY --tool=NAME --tool-args=JSON` runs any of the

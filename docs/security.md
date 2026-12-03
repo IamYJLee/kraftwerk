@@ -93,7 +93,25 @@ Strings, symbol names and comments from the binary reach the model.
   binaries you trust, or inside a sandbox (container, VM, seccomp).
 - **Studio and `kraftwerk-lift`:** never execute the binary.
 
-## 5. Other checks
+## 5. What leaves the machine (CVE matching)
+
+- `cve_lookup` / `cve_match` / the CVE pane fetch the advisory from
+  api.osv.dev (only the id is sent) and the fix commit's patch. Fetching is
+  restricted to https on api.osv.dev, github.com, gitlab.com and
+  git.kernel.org (`fetchUrl` in lib/Service/CVE.cpp; redirects https only):
+  an advisory's references must not make Kraftwerk request arbitrary or
+  local addresses (SSRF). Other references are listed, not fetched.
+- The id is checked (letters, digits, `-_.`, at most 64) before it becomes
+  part of a URL. curl runs without a shell, with a size and time limit.
+- The package lookup reads the local dpkg database and runs `rpm -qf` /
+  `pacman -Qo` (no shell, a time limit); nothing goes to the network.
+- Local inputs (`advisory_file`, `patch_file`) must be `.json` / `.patch` /
+  `.diff` files under 4 MB; they are parsed, not echoed whole. The agent
+  can pass them too, so a hostile prompt could make it parse a local JSON
+  or diff file and see parts of it in the tool output; nothing is sent
+  anywhere.
+
+## 6. Other checks
 
 - **Uploads** (`/api/upload`): only the file's base name is kept, written
   to `~/.cache/kraftwerk/uploads`; no path escape.

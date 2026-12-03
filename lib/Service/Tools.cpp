@@ -1,6 +1,7 @@
 //===- Tools.cpp - Tools the agent can call on a session ------------------===//
 
 #include "kraftwerk/Service/Tools.h"
+#include "kraftwerk/Service/CVE.h"
 #include <set>
 #include "kraftwerk/Service/Prototypes.h"
 
@@ -15,6 +16,7 @@
 
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Regex.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -928,6 +930,85 @@ std::vector<Tool> makeTools() {
                  if (ctx.emit)
                    ctx.emit("reload", json::Object{});
                  return out;
+               }});
+
+  // CVE matching (lib/Service/CVE.cpp). Network: only the advisory from
+  // api.osv.dev and the fix commit's patch from GitHub / GitLab /
+  // git.kernel.org; local files instead with advisory_file / patch_file.
+  auto cveInputs = [](const json::Object &a, CveAdvisory &adv,
+                      std::vector<PatchHunk> &hunks, std::string &notes) {
+    if (llvm::Error e = loadCveInputs(argStr(a, "id"), argStr(a, "advisory_file"),
+                                      argStr(a, "patch_file"), argBool(a, "fetch_patch", true),
+                                      adv, hunks, notes))
+      throw ToolError{llvm::toString(std::move(e))};
+  };
+  auto cveSchema = [] {
+    return schema({{"id", prop("string", "CVE-YYYY-NNNN (or GHSA-/OSV- id)")},
+                   {"advisory_file", prop("string", "a local OSV JSON instead of fetching")},
+                   {"patch_file", prop("string", "a local unified diff of the fix instead of fetching")},
+                   {"fetch_patch", prop("boolean", "fetch the fix commit's patch (default true)")},
+                   {"package", prop("string", "the binary's package name, if not installed here")},
+                   {"package_version", prop("string", "its distribution version (e.g. 1.1.1n-0+deb11u5)")},
+                   {"ecosystem", prop("string", "its distribution as OSV names it (e.g. Debian:11)")}});
+  };
+
+  t.push_back({"cve_lookup",
+               "Fetch a CVE's advisory (OSV) and its fix commit: affected "
+               "package and versions, the functions the fix changes, and the "
+               "constants, strings and calls only the fixed or only the "
+               "vulnerable code has.",
+               cveSchema(),
+               [cveInputs](ToolContext &, const json::Object &a) {
+                 CveAdvisory adv;
+                 std::vector<PatchHunk> hunks;
+                 std::string notes;
+                 cveInputs(a, adv, hunks, notes);
+                 std::string out;
+                 llvm::raw_string_ostream os(out);
+                 os << adv.id << ": " << adv.summary << "\n";
+                 for (const auto &aff : adv.affected)
+                   os << "affected: " << aff.package << " (" << aff.ecosystem << ")"
+                      << (aff.fixed.empty() ? "" : ", fixed in " + llvm::join(aff.fixed, ", ")) << "\n";
+                 for (const auto &u : adv.fixUrls)
+                   os << "fix: " << u << "\n";
+                 for (const PatchHunk &h : hunks) {
+                   Fingerprints f = fingerprints(h);
+                   os << "\n" << h.file << ": " << h.function << "\n";
+                   for (const auto &l : h.removed)
+                     os << "  - " << l << "\n";
+                   for (const auto &l : h.added)
+                     os << "  + " << l << "\n";
+                   for (const FixGuard &g : fixGuards(h)) {
+                     auto what = [](const GuardOperand &o) {
+                       return o.kind == GuardOperand::Const ? o.text
+                              : o.text + " (parameter " + std::to_string(o.param + 1) + ", " + o.paramType + ")";
+                     };
+                     os << "  guard: " << g.text << " -> exit; " << what(g.lhs);
+                     if (g.rhs.kind != GuardOperand::Const)
+                       os << ", " << what(g.rhs);
+                     os << "\n";
+                   }
+                   if (f.empty() && fixGuards(h).empty())
+                     os << "  (no constant, string, call or guard only one side has)\n";
+                 }
+                 return out + notes;
+               }});
+
+  t.push_back({"cve_match",
+               "Check whether the open binary contains the fix for a CVE: "
+               "finds the library's version strings and the functions the fix "
+               "changes (by symbol or by the strings they use), lifts them and "
+               "looks for the fix's fingerprints. Verdict patched / vulnerable / "
+               "unclear / unknown, with the evidence.",
+               cveSchema(),
+               [cveInputs](ToolContext &ctx, const json::Object &a) {
+                 CveAdvisory adv;
+                 std::vector<PatchHunk> hunks;
+                 std::string notes;
+                 cveInputs(a, adv, hunks, notes);
+                 CvePackageHint hint{argStr(a, "package"), argStr(a, "package_version"),
+                                     argStr(a, "ecosystem")};
+                 return matchCve(ctx.session, adv, hunks, ctx.cancel, nullptr, hint) + notes;
                }});
 
   t.push_back({"rename",

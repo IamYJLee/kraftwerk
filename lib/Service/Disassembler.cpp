@@ -248,6 +248,13 @@ Insn Disassembler::decode(const BinaryImage &image, uint64_t addr) const {
       ZyanU64 t;
       if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&insn, &op, addr, &t)))
         out.memRef = t;
+    } else if (op.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && op.imm.value.u > 0xffff) {
+      out.absRef = op.imm.value.u &
+                   (insn.machine_mode == ZYDIS_MACHINE_MODE_LONG_64 ? ~0ull : 0xffffffffull);
+    } else if (op.type == ZYDIS_OPERAND_TYPE_MEMORY && op.mem.base == ZYDIS_REGISTER_NONE &&
+               op.mem.index == ZYDIS_REGISTER_NONE && op.mem.disp.has_displacement &&
+               op.mem.disp.value > 0xffff) {
+      out.absRef = uint64_t(op.mem.disp.value);
     }
   }
   switch (insn.meta.category) {

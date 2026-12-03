@@ -28,8 +28,8 @@ namespace {
 /// are stdcall (they pop their arguments), the C runtime and variadic
 /// functions cdecl.
 unsigned win32ImportPops(llvm::StringRef import) {
-  llvm::StringRef dll = import.split('!').first.lower();
-  std::string d = dll.lower();
+  // (A StringRef to lower()'s temporary would dangle.)
+  std::string d = import.split('!').first.lower();
   if (llvm::StringRef(d).starts_with("msvcr") ||
       llvm::StringRef(d).starts_with("ucrtbase") ||
       llvm::StringRef(d).starts_with("api-ms-win-crt") ||
@@ -81,11 +81,12 @@ Session::open(const std::string &path) {
   service::addJNIEntryPoints(s->original);
   if (size_t at = path.find(".kraftwerk-libs/"); at != std::string::npos) {
     std::string apk = path.substr(0, at);
-    if (llvm::sys::fs::exists(apk))
+    if (llvm::sys::fs::exists(apk)) {
       if (auto d = DexSession::open(apk))
         service::registerDexNatives(**d);
       else
         llvm::consumeError(d.takeError());
+    }
   }
   s->current = std::make_shared<const BinaryImage>(s->original);
   s->openDatabase();
@@ -725,6 +726,27 @@ void Session::buildFunctions() {
       funcs.push_back({a, ext.end - a, unsigned(ext.instructions.size()),
                        displayName(a)});
     }
+  // Direct call targets are functions too (stripped binaries know only
+  // their entry point): closed over the call graph from the known starts.
+  {
+    std::set<uint64_t> known;
+    for (const FunctionInfo &f : funcs)
+      known.insert(f.addr);
+    std::vector<uint64_t> work(known.begin(), known.end());
+    while (!work.empty() && funcs.size() < 500000) {
+      uint64_t a = work.back();
+      work.pop_back();
+      FunctionExtent ext = disasm.walk(*img, a, 5000);
+      for (uint64_t c : ext.calls) {
+        if (!img->isExecutable(c) || !known.insert(c).second)
+          continue;
+        FunctionExtent ce = disasm.walk(*img, c, 5000);
+        funcs.push_back({c, ce.end - c, unsigned(ce.instructions.size()),
+                         displayName(c)});
+        work.push_back(c);
+      }
+    }
+  }
   llvm::sort(funcs, [](auto &x, auto &y) { return x.addr < y.addr; });
   functionsBuilt = true;
 }
@@ -784,8 +806,15 @@ void Session::buildXrefs() {
   buildFunctions();
   auto img = image();
   xrefs.clear();
+  bool a64 = img->arch() == BinaryImage::Arch::AArch64;
+  auto mapped = [&](uint64_t t) { return !img->bytesAt(t).empty(); };
   for (const FunctionInfo &f : funcs) {
     FunctionExtent ext = disasm.walk(*img, f.addr, 5000);
+    // AArch64: adrp gives a page; the add / ldr / str with an offset on the
+    // same register that follows gives the address (string and global
+    // references). Per function, in address order: an index for xrefs, not
+    // a data-flow analysis.
+    std::map<std::string, uint64_t> pages;
     for (uint64_t a : ext.instructions) {
       Insn in = disasm.decode(*img, a);
       if (in.target) {
@@ -793,8 +822,48 @@ void Session::buildXrefs() {
                                                  : XrefKind::Jump;
         xrefs[*in.target].push_back({a, f.addr, k});
       }
+      if (a64) {
+        llvm::StringRef t = in.text;
+        llvm::StringRef mn = t.split(' ').first;
+        llvm::SmallVector<llvm::StringRef, 4> ops;
+        t.split(' ').second.split(ops, ',');
+        for (llvm::StringRef &o : ops)
+          o = o.trim();
+        auto num = [](llvm::StringRef x, uint64_t &v) {
+          x = x.trim().ltrim('#').rtrim(']');
+          return !x.getAsInteger(0, v);
+        };
+        if (mn == "adrp" && in.memRef && !ops.empty()) {
+          pages[ops[0].str()] = *in.memRef;
+          continue;
+        }
+        uint64_t off;
+        if (mn == "add" && ops.size() == 3) {
+          if (auto it = pages.find(ops[1].str()); it != pages.end() && num(ops[2], off)) {
+            uint64_t r = it->second + off;
+            if (mapped(r))
+              xrefs[r].push_back({a, f.addr, XrefKind::Data});
+          }
+        } else if ((mn.starts_with("ldr") || mn.starts_with("str")) && ops.size() >= 3 &&
+                   ops[1].starts_with("[")) {
+          llvm::StringRef base = ops[1].drop_front();
+          if (auto it = pages.find(base.str()); it != pages.end() && num(ops[2], off)) {
+            uint64_t r = it->second + off;
+            if (mapped(r))
+              xrefs[r].push_back({a, f.addr, XrefKind::Data});
+          }
+        }
+        if (!ops.empty() && mn != "str" && !mn.starts_with("st") && !mn.starts_with("b") &&
+            !mn.starts_with("cmp") && !mn.starts_with("tst"))
+          pages.erase(ops[0].str()); // the register was overwritten
+        if (in.memRef && mn != "adrp")
+          xrefs[*in.memRef].push_back({a, f.addr, XrefKind::Data});
+        continue;
+      }
       if (in.memRef)
         xrefs[*in.memRef].push_back({a, f.addr, XrefKind::Data});
+      if (in.absRef && mapped(*in.absRef))
+        xrefs[*in.absRef].push_back({a, f.addr, XrefKind::Data});
     }
   }
   for (auto &[t, v] : xrefs) {

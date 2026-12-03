@@ -1261,7 +1261,8 @@ Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
     auto conv = kraftwerk::x86::parseConvention(abi);
     if (!conv || *conv == kraftwerk::x86::Convention::None)
       return createStringError("--abi needs sysv or win64");
-    kraftwerk::x86::PromoteStackOptions po{*conv};
+    kraftwerk::x86::PromoteStackOptions po;
+    po.convention = *conv;
     if (sysv32) {
       po.entryAlign = 16;
       po.entryBias = 12;
@@ -1271,7 +1272,9 @@ Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
     auto conv = kraftwerk::x86::parseConvention(promoteStack);
     if (!conv)
       return createStringError("unknown convention " + promoteStack);
-    kraftwerk::x86::addPromoteStackPipeline(pm, {*conv});
+    kraftwerk::x86::PromoteStackOptions po;
+    po.convention = *conv;
+    kraftwerk::x86::addPromoteStackPipeline(pm, po);
   }
   kraftwerk::ConvertMachToLLVMOptions lowerOpts;
   lowerOpts.callBridge = bridgeCalls || emulateLoaderOpt;

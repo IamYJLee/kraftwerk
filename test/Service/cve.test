@@ -1,0 +1,153 @@
+# CVE matching (lib/Service/CVE.cpp, tools cve_lookup / cve_match):
+# test/Inputs/cve has a small library with a CVE-style bug, the fix as a
+# GitHub-style patch and an OSV advisory (CVE-2099-0001, made up). The
+# library is built vulnerable and fixed, with and without symbols, for
+# x86-64, AArch64 (ELF) and macOS arm64; the verdict comes from the lifted
+# code (the fix's constant and string), the version string is extra
+# evidence. Local files stand in for the network (api.osv.dev, GitHub).
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang -O2 -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,minilib_selftest -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/cve/minilib.c -o %t/vuln
+# RUN: clang -O2 -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,minilib_selftest -fno-asynchronous-unwind-tables -fno-stack-protector -DMINILIB_FIXED %S/../Inputs/cve/minilib.c -o %t/fixed
+# RUN: llvm-strip -o %t/vuln-stripped %t/vuln
+# RUN: llvm-strip -o %t/fixed-stripped %t/fixed
+# RUN: clang -target aarch64-linux-gnu -O2 -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,minilib_selftest -fno-stack-protector %S/../Inputs/cve/minilib.c -o %t/a64-vuln
+# RUN: clang -target aarch64-linux-gnu -O2 -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,minilib_selftest -fno-stack-protector -DMINILIB_FIXED %S/../Inputs/cve/minilib.c -o %t/a64-fixed
+# RUN: llvm-strip %t/a64-vuln %t/a64-fixed
+
+# The advisory and the fix (offline).
+# RUN: kraftwerk-server %t/vuln --tool=cve_lookup --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory.json","patch_file":"%S/../Inputs/cve/fix.patch"}' | FileCheck %s --check-prefix=LOOKUP
+# LOOKUP: CVE-2099-0001: minilib: buffer overflow in minilib_parse_record
+# LOOKUP: affected: minilib (GIT), fixed in 1.4.2
+# LOOKUP: fix: https://github.com/example/minilib/commit/4b1d2c3e
+# LOOKUP: src/record.c: minilib_parse_record
+# LOOKUP: + if (len > 260)
+# LOOKUP-NOT: NEWS
+
+# With symbols: the function by name.
+# RUN: kraftwerk-server %t/vuln --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory.json","patch_file":"%S/../Inputs/cve/fix.patch"}' | FileCheck %s --check-prefix=VULN
+# VULN: "minilib version 1.4.1"  -> below the fixed 1.4.2
+# VULN: fix adds constants: 260
+# VULN: fix adds strings: "minilib: record too long"
+# VULN: fix adds guard: len > 260 -> exit (len = parameter 2 (rsi, size_t))
+# VULN: minilib_parse_record (symbol minilib_parse_record): vulnerable
+# VULN: fix missing: guard `len > 260`: no branch exits for those values
+# VULN: verdict: vulnerable
+# RUN: kraftwerk-server %t/fixed --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory.json","patch_file":"%S/../Inputs/cve/fix.patch"}' | FileCheck %s --check-prefix=FIXED
+# FIXED: "minilib version 1.4.2"  -> at or above the fixed 1.4.2
+# FIXED: minilib_parse_record (symbol minilib_parse_record): patched
+# FIXED: fix fingerprints present: constant ~260, string "minilib: record too long", guard `len > 260`: a branch exits early for every such value, proven at 0x
+# FIXED: verdict: patched
+
+# The guard on AArch64 (x1), with symbols.
+# RUN: clang -target aarch64-linux-gnu -O2 -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,minilib_selftest -fno-stack-protector %S/../Inputs/cve/minilib.c -o %t/a64s-vuln
+# RUN: clang -target aarch64-linux-gnu -O2 -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,minilib_selftest -fno-stack-protector -DMINILIB_FIXED %S/../Inputs/cve/minilib.c -o %t/a64s-fixed
+# RUN: kraftwerk-server %t/a64s-vuln --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory.json","patch_file":"%S/../Inputs/cve/fix.patch"}' | FileCheck %s --check-prefix=A64VULN
+# A64VULN: fix adds guard: len > 260 -> exit (len = parameter 2 (x1, size_t))
+# A64VULN: fix missing: guard `len > 260`
+# A64VULN: verdict: vulnerable
+# RUN: kraftwerk-server %t/a64s-fixed --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory.json","patch_file":"%S/../Inputs/cve/fix.patch"}' | FileCheck %s --check-prefix=A64FIXED
+# A64FIXED: guard `len > 260`: a branch exits early for every such value, proven at 0x
+# A64FIXED: verdict: patched
+
+# An off-by-one (CVE-2099-0002: n > 17 becomes n > 16, and only the
+# context line keeps the return): the constants are one apart, so the
+# fingerprints match both versions; the guard's meaning, proven by Z3,
+# tells them apart.
+# RUN: kraftwerk-server %t/vuln --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory2.json","patch_file":"%S/../Inputs/cve/fix2.patch"}' | FileCheck %s --check-prefix=OBO-VULN
+# RUN: kraftwerk-server %t/a64s-vuln --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory2.json","patch_file":"%S/../Inputs/cve/fix2.patch"}' | FileCheck %s --check-prefix=OBO-VULN
+# OBO-VULN: fix adds guard: n > 16 -> exit (n = parameter 2 ({{rsi|x1}}, size_t))
+# OBO-VULN: minilib_parse_header (symbol minilib_parse_header): vulnerable
+# OBO-VULN: vulnerable fingerprints present: constant
+# OBO-VULN: fix missing: guard `n > 16`
+# OBO-VULN: verdict: vulnerable
+# RUN: kraftwerk-server %t/fixed --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory2.json","patch_file":"%S/../Inputs/cve/fix2.patch"}' | FileCheck %s --check-prefix=OBO-FIXED
+# RUN: kraftwerk-server %t/a64s-fixed --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory2.json","patch_file":"%S/../Inputs/cve/fix2.patch"}' | FileCheck %s --check-prefix=OBO-FIXED
+# OBO-FIXED: minilib_parse_header (symbol minilib_parse_header): patched
+# OBO-FIXED: guard `n > 16`: a branch exits early for every such value, proven at 0x
+# OBO-FIXED: verdict: patched
+
+# Stripped: found through the strings it uses (absolute immediates on
+# x86-64, adrp/add pairs on AArch64), and the callers of a small helper
+# that uses them.
+# RUN: kraftwerk-server %t/vuln-stripped --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory.json","patch_file":"%S/../Inputs/cve/fix.patch"}' | FileCheck %s --check-prefix=SVULN
+# RUN: kraftwerk-server %t/a64-vuln --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory.json","patch_file":"%S/../Inputs/cve/fix.patch"}' | FileCheck %s --check-prefix=SVULN
+# SVULN: (references 1 of the hunk's strings): likely vulnerable
+# SVULN: (calls sub_{{[0-9a-f]+}}, which uses the hunk's strings): likely vulnerable
+# SVULN: verdict: vulnerable
+# RUN: kraftwerk-server %t/fixed-stripped --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory.json","patch_file":"%S/../Inputs/cve/fix.patch"}' | FileCheck %s --check-prefix=SFIXED
+# RUN: kraftwerk-server %t/a64-fixed --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory.json","patch_file":"%S/../Inputs/cve/fix.patch"}' | FileCheck %s --check-prefix=SFIXED
+# SFIXED: (references 2 of the hunk's strings): patched
+# SFIXED: verdict: patched
+
+# Guards on struct fields (CVE-2099-0003: b->len >= b->cap; CVE-2099-0004
+# the same through a pointer, ctx->out->len >= ctx->out->cap): the offsets
+# and types come from DWARF (built with -g), the fields are loads from the
+# parameter's register (nested: a load of a load), and the relation between
+# two fields is proven by Z3.
+# RUN: clang -g -O2 -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,minilib_selftest -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/cve/minilib.c -o %t/g-vuln
+# RUN: clang -g -O2 -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,minilib_selftest -fno-asynchronous-unwind-tables -fno-stack-protector -DMINILIB_FIXED %S/../Inputs/cve/minilib.c -o %t/g-fixed
+# RUN: clang -target aarch64-linux-gnu -g -O2 -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,minilib_selftest -fno-stack-protector %S/../Inputs/cve/minilib.c -o %t/ga-vuln
+# RUN: clang -target aarch64-linux-gnu -g -O2 -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,minilib_selftest -fno-stack-protector -DMINILIB_FIXED %S/../Inputs/cve/minilib.c -o %t/ga-fixed
+# RUN: kraftwerk-server %t/g-vuln --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory3.json","patch_file":"%S/../Inputs/cve/fix3.patch"}' | FileCheck %s --check-prefix=FIELD-VULN
+# RUN: kraftwerk-server %t/ga-vuln --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory3.json","patch_file":"%S/../Inputs/cve/fix3.patch"}' | FileCheck %s --check-prefix=FIELD-VULN
+# FIELD-VULN: fix adds guard: b->len >= b->cap -> exit (b->len at +0xc from parameter 1 ({{rdi|x0}}; unsigned int, 4 bytes, DWARF); b->cap at +0x8 from parameter 1 ({{rdi|x0}}; unsigned int, 4 bytes, DWARF))
+# FIELD-VULN: minilib_push (symbol minilib_push): vulnerable
+# FIELD-VULN: fix missing: guard `b->len >= b->cap`: no branch exits for those values
+# FIELD-VULN: verdict: vulnerable
+# RUN: kraftwerk-server %t/g-fixed --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory3.json","patch_file":"%S/../Inputs/cve/fix3.patch"}' | FileCheck %s --check-prefix=FIELD-FIXED
+# RUN: kraftwerk-server %t/ga-fixed --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory3.json","patch_file":"%S/../Inputs/cve/fix3.patch"}' | FileCheck %s --check-prefix=FIELD-FIXED
+# FIELD-FIXED: minilib_push (symbol minilib_push): patched
+# FIELD-FIXED: guard `b->len >= b->cap`: a branch exits early for every such value, proven at 0x
+# FIELD-FIXED: verdict: patched
+# RUN: kraftwerk-server %t/g-vuln --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory4.json","patch_file":"%S/../Inputs/cve/fix4.patch"}' | FileCheck %s --check-prefix=NESTED-VULN
+# RUN: kraftwerk-server %t/ga-vuln --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory4.json","patch_file":"%S/../Inputs/cve/fix4.patch"}' | FileCheck %s --check-prefix=NESTED-VULN
+# NESTED-VULN: fix adds guard: ctx->out->len >= ctx->out->cap -> exit (ctx->out->len at +0x8 -> +0xc from parameter 1
+# NESTED-VULN: fix missing: guard `ctx->out->len >= ctx->out->cap`
+# NESTED-VULN: verdict: vulnerable
+# RUN: kraftwerk-server %t/g-fixed --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory4.json","patch_file":"%S/../Inputs/cve/fix4.patch"}' | FileCheck %s --check-prefix=NESTED-FIXED
+# RUN: kraftwerk-server %t/ga-fixed --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory4.json","patch_file":"%S/../Inputs/cve/fix4.patch"}' | FileCheck %s --check-prefix=NESTED-FIXED
+# NESTED-FIXED: guard `ctx->out->len >= ctx->out->cap`: a branch exits early for every such value, proven at 0x
+# NESTED-FIXED: verdict: patched
+
+# Both fields read with one 8-byte load (push-wide.c): a cone leaf made of
+# two fields, split with a shift and slices.
+# RUN: clang -g -O2 -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,minilib_selftest -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/cve/push-wide.c -o %t/wide
+# RUN: kraftwerk-server %t/wide --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory3.json","patch_file":"%S/../Inputs/cve/fix3.patch"}' | FileCheck %s --check-prefix=WIDE
+# WIDE: guard `b->len >= b->cap`: a branch exits early for every such value, proven at 0x
+# WIDE: verdict: patched
+
+# Without debug info the field guard is not checked (and says why).
+# RUN: llvm-strip --strip-debug -o %t/nodebug-fixed %t/g-fixed
+# RUN: kraftwerk-server %t/nodebug-fixed --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory3.json","patch_file":"%S/../Inputs/cve/fix3.patch"}' | FileCheck %s --check-prefix=NODEBUG
+# NODEBUG: fix adds guard: b->len >= b->cap -> exit (not checked: b->len: no debug info (no DWARF in the binary or a local debug file))
+
+# Without the diff only the version speaks, and says so.
+# RUN: kraftwerk-server %t/vuln-stripped --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory.json","fetch_patch":false}' | FileCheck %s --check-prefix=VERSION
+# VERSION: verdict: vulnerable by version (no code evidence) (no fix diff)
+
+# The binary's package (a dpkg database and os-release in test/Inputs):
+# Debian 12 backported the fix (1.4.1-2+deb12u1), the version string still
+# says 1.4.1. The distribution's data outranks the upstream version; where
+# the code (here the vulnerable build) disagrees, the verdict says so.
+# RUN: mkdir -p %t/dpkg/info && cp %S/../Inputs/cve/dpkg/status %t/dpkg/status
+# RUN: echo %t/vuln > %t/dpkg/info/libminilib1:amd64.list
+# RUN: env KRAFTWERK_DPKG_ROOT=%t/dpkg KRAFTWERK_OS_RELEASE=%S/../Inputs/cve/os-release kraftwerk-server %t/vuln --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory.json","fetch_patch":false}' | FileCheck %s --check-prefix=DPKG
+# DPKG: "minilib version 1.4.1"  -> below the fixed 1.4.2
+# DPKG: libminilib1 (source minilib) 1.4.1-2+deb12u1 from dpkg, debian 12
+# DPKG: Debian:12: fixed in 1.4.1-2+deb12u1 -> 1.4.1-2+deb12u1 has the fix
+# DPKG: verdict: patched by the distribution's package data (no fix diff)
+# RUN: env KRAFTWERK_DPKG_ROOT=%t/dpkg KRAFTWERK_OS_RELEASE=%S/../Inputs/cve/os-release kraftwerk-server %t/vuln --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory.json","patch_file":"%S/../Inputs/cve/fix.patch"}' | FileCheck %s --check-prefix=CONFLICT
+# CONFLICT: verdict: unclear (the code says vulnerable, the distribution's package data patched)
+
+# Given versions (a binary from elsewhere), in dpkg's order: an older
+# revision, a backport build (~ sorts first), an epoch, a newer update.
+# RUN: kraftwerk-server %t/vuln --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory.json","fetch_patch":false,"package":"minilib","package_version":"1.4.1-2","ecosystem":"Debian:12"}' | FileCheck %s --check-prefix=OLDER
+# RUN: kraftwerk-server %t/vuln --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory.json","fetch_patch":false,"package":"minilib","package_version":"1.4.1-2+deb12u1~bpo11+1","ecosystem":"Debian:12"}' | FileCheck %s --check-prefix=OLDER
+# OLDER: verdict: vulnerable by the distribution's package data
+# RUN: kraftwerk-server %t/vuln --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory.json","fetch_patch":false,"package":"minilib","package_version":"1:1.0-1","ecosystem":"Debian:12"}' | FileCheck %s --check-prefix=NEWER
+# RUN: kraftwerk-server %t/vuln --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory.json","fetch_patch":false,"package":"minilib","package_version":"1.4.1-2+deb12u2","ecosystem":"Debian:12"}' | FileCheck %s --check-prefix=NEWER
+# NEWER: verdict: patched by the distribution's package data
+
+# Local files must be what they claim to be.
+# RUN: kraftwerk-server %t/vuln --tool=cve_match --tool-args='{"advisory_file":"/etc/passwd"}' 2>&1 | FileCheck %s --check-prefix=BADFILE
+# BADFILE: error: expected a .json file: /etc/passwd

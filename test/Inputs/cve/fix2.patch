@@ -1,0 +1,17 @@
+From 9a8b7c6d5e4f30211223344556677889900aabbc Mon Sep 17 00:00:00 2001
+Subject: [PATCH] header: the buffer holds 16 bytes, not 17
+
+---
+ src/header.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/header.c b/src/header.c
+--- a/src/header.c
++++ b/src/header.c
+@@ -12,7 +12,7 @@ int minilib_parse_header(const unsigned char *h, size_t n)
+ {
+-  if (n > 17)
++  if (n > 16)
+     return -1;
+   for (size_t i = 0; i < n; ++i)
+     minilib_header[i] = h[i];

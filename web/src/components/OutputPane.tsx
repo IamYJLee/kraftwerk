@@ -1,10 +1,12 @@
 // Lift output: pseudo C, mach MLIR, LLVM IR, LLVM IR -O2, recompiled
 // assembly and diagnostics, with addresses linked to the disassembly cursor.
 
+import { useMemo } from 'react';
 import { big, hex, type LiftOptions } from '../api';
 import { asmLanguage, cLanguage, llvmLanguage, mlirLanguage } from '../lang/languages';
 import { cancelLift, liftCurrent, navigate, setLiftOptions, setState, useStore, displayName, type State } from '../store';
-import { CodeView } from './CodeView';
+import { CodeView, type LineBadge } from './CodeView';
+import { bubbleKind, bubbleTitle, openCveDiff } from './CveBubble';
 
 const TABS: { id: State['outputTab']; label: string }[] = [
   { id: 'c', label: 'Pseudo C' },
@@ -58,6 +60,39 @@ export function OutputPane() {
   const cursor = useStore((s) => s.cursor);
   const func = useStore((s) => s.func);
   const session = useStore((s) => s.session);
+  const cveMarks = useStore((s) => s.cveMarks);
+  const cveId = useStore((s) => s.cve?.id ?? 'CVE');
+  const viewAddrs = (() => {
+    const rr = lift?.result;
+    if (!rr) return undefined;
+    const v = tab === 'c' ? rr.pseudoC : tab === 'mach' ? rr.mach : tab === 'llvm' ? rr.llvm : tab === 'llvmOpt' ? rr.llvmOpt : rr.asm;
+    return v?.addrs;
+  })();
+  // CVE evidence as bubbles in a gutter column. A line carries the address
+  // of the instruction it came from (often the branch or call after the
+  // compare or load the evidence is on): a marker goes to its own address,
+  // else to the nearest line address after it in the same few instructions
+  // (32 bytes; the function-entry marker 64). Markers on one line merge.
+  const cveBadges = useMemo(() => {
+    const m = new Map<string, LineBadge>();
+    if (!cveMarks.size || !viewAddrs) return m;
+    const lines = [...new Set(viewAddrs.filter(Boolean).map((a) => big(a)))].sort((x, y) => (x < y ? -1 : x > y ? 1 : 0));
+    const grouped = new Map<bigint, typeof cveMarks extends Map<bigint, infer V> ? V : never>();
+    for (const [a, marks] of cveMarks) {
+      const reach = marks.every((x) => x.side === 'site') ? 64n : 32n;
+      const at = lines.find((l) => l >= a && l - a <= reach);
+      if (at === undefined) continue;
+      grouped.set(at, [...(grouped.get(at) ?? []), ...marks]);
+    }
+    for (const [at, marks] of grouped) {
+      const key = '0x' + at.toString(16);
+      m.set(key, {
+        label: 'CVE', className: 'cve-bubble ' + bubbleKind(marks), title: bubbleTitle(cveId, marks),
+        onClick: (x, y) => openCveDiff(key, marks, x, y),
+      });
+    }
+    return m;
+  }, [cveMarks, cveId, viewAddrs]);
   const r = lift?.result;
   // The optimization level of the result on screen (else the toolbar's).
   const toolbarLevel = useStore((s) => s.liftOptions.optLevel);
@@ -125,7 +160,8 @@ export function OutputPane() {
       ) : (
         <CodeView text={v.text} addrs={v.addrs} language={lang}
                   highlight={cursor !== null ? hex(cursor) : null}
-                  onAddrClick={(a) => navigate(big(a), false)} />
+                  onAddrClick={(a) => navigate(big(a), false)}
+                  lineBadges={cveBadges} />
       );
     }
   }

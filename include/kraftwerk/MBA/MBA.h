@@ -60,6 +60,59 @@ std::optional<bool> proveConstantCondition(mlir::Value cond);
 enum class PathValue { Unknown, False, True, Infeasible };
 PathValue proveConditionUnder(
     mlir::Value cond, llvm::ArrayRef<std::pair<mlir::Value, bool>> facts);
+/// A predicate on the low `width` bits of an input x: x OP bound
+/// (signed or unsigned comparisons, equality).
+struct InputPredicate {
+  enum Kind { UGT, UGE, ULT, ULE, SGT, SGE, SLT, SLE, EQ, NE } kind = EQ;
+  unsigned width = 64;
+  llvm::APInt bound;
+};
+
+/// The value of the i1 `cond` (arith ops) for every value of the one input
+/// x (`xWidth` bits) that satisfies `pred`: True if every such x makes cond
+/// true, False if every such x makes it false, Unknown if it depends (or
+/// the cone reads anything else), Infeasible if no x satisfies pred.
+/// `lowBitsOfX(leaf)` says which cone leaves are x: the number of low bits
+/// of x the leaf is (its width), 0 if it is not x. Proven by Z3.
+PathValue conditionUnderInputPredicate(
+    mlir::Value cond, unsigned xWidth,
+    const std::function<unsigned(mlir::Value)> &lowBitsOfX,
+    const InputPredicate &pred);
+
+/// A guard's operands as inputs: each input is a variable of `varWidth`
+/// bits whose low `cWidth` bits are the C value, extended to the
+/// comparison's width by its signedness.
+struct GuardInput {
+  unsigned varWidth = 64, cWidth = 64;
+  bool isSigned = false;
+};
+/// lhs OP rhs at `width` bits; lhs / rhs are input indices, or -1 for the
+/// constant `constant`.
+struct GuardRelation {
+  InputPredicate::Kind kind = InputPredicate::EQ;
+  unsigned width = 64;
+  int lhs = 0, rhs = -1;
+  llvm::APInt constant;
+};
+
+/// Part of a cone leaf that is (low bits of) an input: leaf bits
+/// [leafBit, leafBit + bits) are input bits [0, bits). A leaf can be made of
+/// several parts (one wide load of two adjacent fields); bits no part
+/// covers are unconstrained.
+struct LeafPart {
+  int input = -1;
+  unsigned leafBit = 0, bits = 0;
+};
+
+/// The value of the i1 `cond` for all input values satisfying `rel`: as
+/// conditionUnderInputPredicate, with several inputs. `classify(leaf)`
+/// gives the parts of a cone leaf that are inputs (empty: not an input ->
+/// Unknown).
+PathValue conditionUnderRelation(
+    mlir::Value cond, llvm::ArrayRef<GuardInput> inputs,
+    const std::function<std::vector<LeafPart>(mlir::Value)> &classify,
+    const GuardRelation &rel);
+
 /// proveConditionUnder as ResolveOptions::proveConditionUnder wants it.
 inline int proveConditionUnderCode(
     mlir::Value cond, llvm::ArrayRef<std::pair<mlir::Value, bool>> facts) {

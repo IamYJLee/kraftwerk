@@ -18,6 +18,7 @@
 #include "kraftwerk/Service/LiftPipeline.h"
 #include "kraftwerk/Service/Patcher.h"
 #include "kraftwerk/Service/Session.h"
+#include "kraftwerk/Service/CVE.h"
 #include "kraftwerk/Service/Tools.h"
 
 #include "llvm/ADT/StringExtras.h"
@@ -2070,6 +2071,31 @@ void addRoutes(httplib::Server &svr) {
     for (const auto &r : d->strings())
       out.push_back(json::Array{u8(r.text), u8(r.method), r.pc});
     sendJson(res, std::move(out));
+  });
+
+  // CVE matching (lib/Service/CVE.cpp): {id} (fetched from OSV and the fix
+  // commit) or {advisory_file, patch_file}; the report text and its JSON.
+  svr.Post("/api/cve", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    CveAdvisory adv;
+    std::vector<PatchHunk> hunks;
+    std::string notes;
+    if (llvm::Error e = loadCveInputs(
+            body->getString("id").value_or("").trim(),
+            body->getString("advisory_file").value_or(""),
+            body->getString("patch_file").value_or(""),
+            body->getBoolean("fetch_patch").value_or(true), adv, hunks, notes))
+      return sendError(res, llvm::toString(std::move(e)));
+    json::Object result;
+    CvePackageHint hint{body->getString("package").value_or("").str(),
+                        body->getString("package_version").value_or("").str(),
+                        body->getString("ecosystem").value_or("").str()};
+    std::string text = matchCve(*s, adv, hunks, nullptr, &result, hint);
+    result["text"] = text + notes;
+    sendJson(res, std::move(result));
   });
 
   svr.Post("/api/loader", [](const httplib::Request &req, httplib::Response &res) {

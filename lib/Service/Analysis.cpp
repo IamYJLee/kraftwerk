@@ -180,7 +180,7 @@ void service::runAnalysis(Session &session, const AnalysisOptions &opts,
   std::vector<unsigned> level;
   for (unsigned i = 0; i < g.nodes.size(); ++i)
     level.push_back(i);
-  for (unsigned d = 0; !level.empty() && !progress.cancel; ++d) {
+  while (!level.empty() && !progress.cancel) {
     std::vector<std::vector<uint64_t>> callees(level.size());
     parallelFor(level.size(), threads, progress.cancel, [&](unsigned k) {
       FunctionExtent ext = dis.walk(*img, g.nodes[level[k]], 20000);

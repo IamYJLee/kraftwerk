@@ -3,7 +3,7 @@ import { useEffect, useRef } from 'react';
 import { DockviewReact, type DockviewApi, type DockviewReadyEvent, type IDockviewPanelProps } from 'dockview';
 import { api, big, hex } from './api';
 import {
-  THEMES, type ThemeName, applyTheme, getState, goBack, goForward, liftCurrent, loadSession, setPaneFocus, setState, useStore, displayName, pollAnalysis, openFunction, setLiftOptions,
+  THEMES, type ThemeName, runCveCheck, applyTheme, getState, goBack, goForward, liftCurrent, loadSession, setPaneFocus, setState, useStore, displayName, pollAnalysis, openFunction, setLiftOptions,
 } from './store';
 import { Toolbar } from './components/Toolbar';
 import { FunctionsPane } from './components/FunctionsPane';
@@ -18,6 +18,8 @@ import { GraphPane } from './components/GraphPane';
 import { ImportsPane, ExportsPane } from './components/ImportsPane';
 import { DexDock } from './components/DexPanes';
 import { JobsPane } from './components/JobsPane';
+import { CvePane } from './components/CvePane';
+import { CveDiffPopup } from './components/CveBubble';
 
 const components: Record<string, React.FunctionComponent<IDockviewPanelProps>> = {
   functions: () => <FunctionsPane />,
@@ -32,6 +34,7 @@ const components: Record<string, React.FunctionComponent<IDockviewPanelProps>> =
   imports: () => <ImportsPane />,
   exports: () => <ExportsPane />,
   jobs: () => <JobsPane />,
+  cve: () => <CvePane />,
 };
 
 const LAYOUT_KEY = 'kw.layout.v2'; // v2: the Jobs pane
@@ -49,6 +52,7 @@ export const PANES: { id: string; title: string; place: () => any }[] = [
   { id: 'jobs', title: 'Jobs', place: () => ({ referencePanel: 'hex', direction: 'within' }) },
   { id: 'agent', title: 'Agent', place: () => ({ referencePanel: 'output', direction: 'below' }) },
   { id: 'patch', title: 'Patch', place: () => ({ referencePanel: 'agent', direction: 'within' }) },
+  { id: 'cve', title: 'CVE', place: () => ({ referencePanel: 'agent', direction: 'within' }) },
 ];
 
 let dockApi: DockviewApi | null = null;
@@ -115,6 +119,13 @@ function openDeepLink() {
     if (PANES.some((p) => p.id === id)) showPane(id);
   const fn = q.get('fn');
   if (fn) openFunction(big(fn));
+  // ?cve=ID (or ?cve_advisory=FILE.json&cve_patch=FILE.patch): run a CVE
+  // check and show its markers.
+  if (q.has('cve') || q.has('cve_advisory')) {
+    showPane('cve');
+    runCveCheck({ id: q.get('cve') ?? undefined, advisory_file: q.get('cve_advisory') ?? undefined,
+                  patch_file: q.get('cve_patch') ?? undefined });
+  }
 }
 
 export function App() {
@@ -202,6 +213,7 @@ export function App() {
         <span className="copyright">{COPYRIGHT}</span>
       </div>
       <Dialogs />
+      <CveDiffPopup />
     </div>
   );
 }

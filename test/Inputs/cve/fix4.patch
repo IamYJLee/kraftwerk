@@ -1,0 +1,13 @@
+From 2a3b4c5d6e7f80910a1b2c3d4e5f60718293a4b5 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] ctx: check the output buffer before writing
+
+diff --git a/src/ctx.c b/src/ctx.c
+--- a/src/ctx.c
++++ b/src/ctx.c
+@@ -31,6 +31,8 @@ int minilib_ctx_put(struct minilib_ctx *ctx, unsigned char c)
+ {
++  if (ctx->out->len >= ctx->out->cap)
++    return -1;
+   ctx->out->data[ctx->out->len++] = c;
+   return 0;
+ }

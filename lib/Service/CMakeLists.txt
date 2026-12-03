@@ -1,4 +1,4 @@
-set(LLVM_LINK_COMPONENTS Core Support Demangle Passes AsmParser TransformUtils Target Object
+set(LLVM_LINK_COMPONENTS Core Support Demangle Passes AsmParser TransformUtils Target Object DebugInfoDWARF
   native nativecodegen)
 
 set(KRAFTWERK_SERVICE_MBA)
@@ -33,6 +33,8 @@ add_mlir_library(KraftwerkService
   PseudoC.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/PrototypeData.c
   Session.cpp
+  CVE.cpp
+  DebugTypes.cpp
   Tools.cpp
 
   LINK_LIBS PUBLIC

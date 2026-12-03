@@ -74,6 +74,48 @@ function markDecorations(marks: TextMark[]): Extension {
   });
 }
 
+/** A bubble in the gutter at the lines of one address (CVE evidence). */
+export interface LineBadge { label: string; className: string; title: string; onClick: (x: number, y: number) => void }
+
+class BadgeMarker extends GutterMarker {
+  constructor(readonly badge: LineBadge) { super(); }
+  eq(o: GutterMarker) { return o instanceof BadgeMarker && o.badge === this.badge; }
+  toDOM() {
+    const el = document.createElement('span');
+    el.className = this.badge.className;
+    el.textContent = this.badge.label;
+    el.title = this.badge.title;
+    el.onmousedown = (e) => { e.stopPropagation(); e.preventDefault(); };
+    el.onclick = (e) => { e.stopPropagation(); this.badge.onClick(e.clientX, e.clientY); };
+    return el;
+  }
+}
+
+/** Normalized hex for matching line addresses ("0x0201230" -> "0x201230"). */
+const normHex = (a: string) => { try { return '0x' + BigInt(a).toString(16); } catch { return a; } };
+
+/** A gutter column with the bubbles (always visible, unlike line ends of
+ *  wide code): on the first line of each address that has one. */
+function badgeGutter(lineAddrs: string[], badges: Map<string, LineBadge>): Extension {
+  const firstLine = new Map<number, LineBadge>();
+  const seen = new Set<string>();
+  lineAddrs.forEach((a, i) => {
+    if (!a) return;
+    const key = normHex(a);
+    const badge = badges.get(key);
+    if (!badge || seen.has(key)) return;
+    seen.add(key);
+    firstLine.set(i + 1, badge);
+  });
+  return gutter({
+    class: 'cm-cve-gutter',
+    lineMarker(v, line) {
+      const b = firstLine.get(v.state.doc.lineAt(line.from).number);
+      return b ? new BadgeMarker(b) : null;
+    },
+  });
+}
+
 export interface CodeViewProps {
   text: string;
   addrs?: string[];
@@ -82,9 +124,11 @@ export interface CodeViewProps {
   onAddrClick?: (hex: string) => void;
   showLineNumbers?: boolean;
   marks?: TextMark[];
+  /** Bubbles in a gutter next to the lines, by normalized hex address. */
+  lineBadges?: Map<string, LineBadge>;
 }
 
-export function CodeView({ text, addrs, language, highlight, onAddrClick, showLineNumbers = true, marks }: CodeViewProps) {
+export function CodeView({ text, addrs, language, highlight, onAddrClick, showLineNumbers = true, marks, lineBadges }: CodeViewProps) {
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
   const clickRef = useRef(onAddrClick);
@@ -140,13 +184,14 @@ export function CodeView({ text, addrs, language, highlight, onAddrClick, showLi
       }));
     }
     if (marks?.length) exts.push(markDecorations(marks));
+    if (lineBadges?.size && lineAddrs.length) exts.push(badgeGutter(lineAddrs, lineBadges));
     exts.push(foldGutter());
     const v = new EditorView({ state: EditorState.create({ doc: text, extensions: exts }), parent: host.current });
     view.current = v;
     if (highlight) v.dispatch({ effects: setHighlight.of(highlight) });
     return () => { v.destroy(); view.current = null; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [text, addrs, language, showLineNumbers, marks]);
+  }, [text, addrs, language, showLineNumbers, marks, lineBadges]);
 
   useEffect(() => {
     const v = view.current;

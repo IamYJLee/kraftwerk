@@ -1,0 +1,13 @@
+{
+  "id": "CVE-2099-0002",
+  "summary": "minilib: one-byte overflow of the header buffer in minilib_parse_header",
+  "affected": [
+    {
+      "package": { "name": "minilib", "ecosystem": "GIT" },
+      "ranges": [ { "type": "SEMVER", "events": [ { "introduced": "0" }, { "fixed": "1.4.2" } ] } ]
+    }
+  ],
+  "references": [
+    { "type": "FIX", "url": "https://github.com/example/minilib/commit/9a8b7c6d5e4f30211223344556677889900aabbc" }
+  ]
+}

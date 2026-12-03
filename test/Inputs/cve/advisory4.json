@@ -1,0 +1,13 @@
+{
+  "id": "CVE-2099-0004",
+  "summary": "minilib: minilib_ctx_put writes past a full output buffer",
+  "affected": [
+    {
+      "package": { "name": "minilib", "ecosystem": "GIT" },
+      "ranges": [ { "type": "SEMVER", "events": [ { "introduced": "0" }, { "fixed": "1.4.2" } ] } ]
+    }
+  ],
+  "references": [
+    { "type": "FIX", "url": "https://github.com/example/minilib/commit/2a3b4c5d6e7f80910a1b2c3d4e5f60718293a4b5" }
+  ]
+}

@@ -453,6 +453,48 @@ Plan and status: `docs/dex-design.md`. Committed on branch `android-dex` (no rem
   a per-run API token (other local users), fuzzing ELF/PE/DEX, difftest
   runs lifted code natively (trusted inputs only).
 
+## Session 11, continued: CVE matching
+
+- `lib/Service/CVE.cpp` (`include/kraftwerk/Service/CVE.h`): OSV advisory
+  (fetched with curl from api.osv.dev, hosts allow-listed) -> fix commit
+  patch (GitHub/GitLab/kernel.org) -> hunks with their function names and
+  fingerprints (constants |v| >= 3, strings, calls only one side has) ->
+  candidates in the binary (symbol; else xrefs to the hunk's strings, a
+  literal found inside a longer scanned run; callers of small helpers) ->
+  lifted (resolved, LLVM -O2 text) and searched (constants +-1) ->
+  verdict per hunk and overall; version strings compared with the fixed
+  versions as extra evidence. Tools `cve_lookup`, `cve_match`, endpoint
+  `POST /api/cve`, Studio CVE pane. `test/Service/cve.test` (minilib
+  vulnerable/fixed, x86-64 and AArch64, with and without symbols; offline
+  advisory and patch in `test/Inputs/cve`). The live fetch is not covered
+  by tests (no network in CI).
+- Matching without compiling (2026-12-03): guards the fix adds become
+  predicates on a parameter's argument register and are proven present or
+  missing on the lifted CFG with Z3 (`fixGuards`, `findGuard`,
+  `mba::conditionUnderInputPredicate`, `LiftRequest::inspectMach`); the
+  binary's package (dpkg/rpm/pacman, os-release, or given) against OSV's
+  distribution entries with dpkg/rpm version order (backports). Tests:
+  `test/Service/cve.test` incl. an off-by-one CVE (advisory2/fix2) and a
+  dpkg fixture. Struct fields (stage 1 of the plan): guard operands are
+  constants, parameters or field paths (`b->len`, `ctx->out->len`) on both
+  sides; layouts from DWARF (`lib/Service/DebugTypes.cpp`, also a local
+  .build-id debug file); `mba::conditionUnderRelation` with leaves made of
+  input parts (wide loads of adjacent fields, gaps unconstrained); a guard
+  is "missing" only if one of its operands is recognized in the function.
+  Tests: CVE-2099-0003/0004 (two fields, nested), push-wide.c (one 8-byte
+  load), no debug info. Stage 2 (layout computed from fetched source
+  headers) and 3 (inference from access patterns) are next. Then:
+  source-feature location for stripped binaries
+  without strings (call-graph refinement), more guard shapes (struct
+  fields need offsets), fetching the full fixed file when the signature is
+  cut off in the hunk header.
+- Found on the way: data xrefs now include absolute immediates and
+  base-less memory operands on x86 (non-PIE code) and adrp+add/ldr/str
+  pairs on AArch64 (`Session::buildXrefs`); the function list is closed
+  over direct calls (stripped binaries listed only their entry point);
+  fixed a use-after-free (StringRef to a temporary) in the i386 import
+  convention lookup.
+
 ## Next steps
 
 **ARMv7** is complete for compiled code (soft and hard float, see

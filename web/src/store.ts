@@ -5,6 +5,7 @@ import { useSyncExternalStore } from 'react';
 import {
   api, big, hex, type FunctionExtent, type FunctionRow, type LiftOptions,
   type LiftResult, type SessionInfo, type AgentConfig, type Summary, type AnalysisStatus, type NamingStatus,
+  type CveResult,
 } from './api';
 import { loadDexSession, refreshDexAnnotations } from './components/DexPanes';
 
@@ -53,6 +54,39 @@ export interface LiftState {
   options?: LiftOptions;
 }
 
+/** A CVE marker at one instruction: which side of the fix its evidence is
+ *  ("fix": the fix is there, "vulnerable": the code the fix removes, "site":
+ *  the function the fix changes), what it is, and the hunk (diff). */
+export interface CveMarkAt { side: 'fix' | 'vulnerable' | 'site'; what: string; hunk: number }
+
+/** Shows a CVE check's evidence in the listing, graph and code views. */
+export function setCveResult(r: CveResult | null) {
+  const marks = new Map<bigint, CveMarkAt[]>();
+  r?.hunks.forEach((h, hunk) =>
+    h.candidates.forEach((c) =>
+      (c.marks ?? []).forEach((m) => {
+        const a = big(m.addr);
+        const list = marks.get(a) ?? [];
+        if (!list.some((x) => x.side === m.side && x.what === m.what))
+          list.push({ side: m.side as CveMarkAt['side'], what: m.what, hunk });
+        marks.set(a, list);
+      })));
+  setState({ cve: r, cveMarks: marks, cveDiff: null, cveError: '' });
+}
+
+/** Runs a CVE check (deep link ?cve=ID, or ?cve_advisory=FILE.json
+ *  [&cve_patch=FILE.patch]) and shows it like the CVE pane does. */
+export async function runCveCheck(body: { id?: string; advisory_file?: string; patch_file?: string }) {
+  setState({ cveBusy: true, cveError: '' });
+  try {
+    setCveResult(await api.cve(body));
+  } catch (e: any) {
+    setState({ cveError: String(e.message ?? e) });
+  } finally {
+    setState({ cveBusy: false });
+  }
+}
+
 export interface State {
   session: SessionInfo | null;
   functions: FunctionRow[];
@@ -68,6 +102,13 @@ export interface State {
   lift: LiftState | null;
   outputTab: 'c' | 'mach' | 'llvm' | 'llvmOpt' | 'asm' | 'diag';
   theme: ThemeName;
+  /** The last CVE check (CVE pane), its evidence by instruction address and
+   *  the diff pop-up a marker opened. */
+  cve: CveResult | null;
+  cveMarks: Map<bigint, CveMarkAt[]>;
+  cveDiff: { hunk: number; addr: string; x: number; y: number; marks: CveMarkAt[] } | null;
+  cveBusy: boolean;
+  cveError: string;
   agent: AgentConfig | null;
   chat: ChatMessage[];
   agentItems: AgentItem[];
@@ -108,6 +149,11 @@ let state: State = {
   lift: null,
   outputTab: 'llvmOpt',
   theme: savedTheme,
+  cve: null,
+  cveMarks: new Map(),
+  cveDiff: null,
+  cveBusy: false,
+  cveError: '',
   agent: null,
   chat: [],
   agentItems: [],
@@ -160,6 +206,7 @@ export async function loadSession(session: SessionInfo | null) {
   setState({
     session, functions: [], cursor: null, func: null, history: [], future: [],
     lift: null, chat: [], agentItems: [], xrefsFor: null, importNames: new Map(),
+    cve: null, cveMarks: new Map(), cveDiff: null,
   });
   if (!session) return;
   if (session.kind === 'dex') {

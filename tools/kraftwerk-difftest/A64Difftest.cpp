@@ -225,13 +225,17 @@ Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
     auto conv = common::parseConvention(o.abi);
     if (!conv || *conv != common::Convention::AAPCS64)
       return createStringError("--abi needs aapcs64 for AArch64 code");
-    x86::addAbiPipeline(pm, {*conv});
+    x86::PromoteStackOptions po;
+    po.convention = *conv;
+    x86::addAbiPipeline(pm, po);
   } else if (!o.promoteStack.empty()) {
     auto conv = common::parseConvention(o.promoteStack);
     if (!conv || (*conv != common::Convention::None &&
                   *conv != common::Convention::AAPCS64))
       return createStringError("--promote-stack needs none or aapcs64");
-    x86::addPromoteStackPipeline(pm, {*conv});
+    x86::PromoteStackOptions po;
+    po.convention = *conv;
+    x86::addPromoteStackPipeline(pm, po);
   }
   if (const char *dump = getenv("KRAFTWERK_DIFFTEST_DUMP")) {
     if (failed(pm.run(*module)))

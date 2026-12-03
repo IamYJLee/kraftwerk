@@ -78,6 +78,23 @@ export interface NamingOptions {
 export interface PatchFunction { addr: Hex; name: string; status: string; patched: boolean; wiped: boolean; trampoline: string; verification: string; verified: boolean }
 export interface PatchResult { ok: boolean; error: string; output: string; section: string; sectionSize: number; functions: PatchFunction[]; notes: string[]; seconds: number }
 export interface PatchRequest { functions: Hex[]; wipe: boolean; verify: boolean; gapKB: number }
+export interface CveCandidate {
+  addr: Hex; name: string; found: string; verdict: string; fix: string[]; vulnerable: string[];
+  /** Where the evidence is: instructions with a fingerprint, the function entry. */
+  marks?: { addr: Hex; side: string; what: string }[];
+}
+export interface CveResult {
+  id: string; summary: string; verdict: string; text: string;
+  versions: { addr: Hex; text: string; verdict: string }[];
+  /** The binary's package from the local package database (or given). */
+  package?: { manager?: string; package?: string; source?: string; version?: string; distro?: string; verdict?: string };
+  hunks: {
+    file: string; function: string; verdict: string; candidates: CveCandidate[];
+    added: string[]; removed: string[]; context: string[];
+    /** The hunk as in the diff: lines starting with '+', '-' or ' '. */
+    lines: string[];
+  }[];
+}
 export interface RecentFile { path: string; name: string; format: string; opened: number; exists: boolean }
 export interface Xref { from: Hex; function: Hex; functionName: string; kind: string }
 export interface FunctionExtent { addr: Hex; end: Hex; name: string; instructions: Hex[] }
@@ -125,6 +142,9 @@ export const api = {
     if (!r.ok) throw new Error(data?.error ?? r.statusText);
     return data as SessionInfo;
   },
+  /** CVE matching: {id} fetched (OSV and the fix commit), or local files. */
+  cve: (body: { id?: string; advisory_file?: string; patch_file?: string }) =>
+    req<CveResult>('POST', '/api/cve', body),
   loader: (args: string, stopAt: string, anyway: boolean) =>
     req<any>('POST', '/api/loader', { args, stopAt, anyway }),
   functions: async () => {

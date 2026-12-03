@@ -3189,6 +3189,8 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
   module->walk([&](Operation *) { ++res.ops; });
 
   res.mach = printMach(*module);
+  if (req.inspectMach)
+    req.inspectMach(module->getOperation());
 
   if (!(req.wantLLVM || req.wantLLVMOpt || req.wantAsm)) {
     res.ok = true;

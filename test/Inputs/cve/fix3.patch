@@ -1,0 +1,13 @@
+From 1f2e3d4c5b6a79800112233445566778899aabb0 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] buf: do not append to a full buffer
+
+diff --git a/src/buf.c b/src/buf.c
+--- a/src/buf.c
++++ b/src/buf.c
+@@ -20,6 +20,8 @@ int minilib_push(struct minilib_buf *b, unsigned char c)
+ {
++  if (b->len >= b->cap)
++    return -1;
+   b->data[b->len++] = c;
+   return 0;
+ }

@@ -9,6 +9,7 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { api, big, hex, type Insn, type Resolution } from '../api';
 import { displayName, navigate, useStore } from '../store';
 import { Operands } from './DisasmPane';
+import { CveBubble } from './CveBubble';
 import { type EdgeKind, type Laid, type LayoutBlock } from './graphLayout';
 
 interface Edge { to: string; kind: EdgeKind; inside: boolean; name: string; dead?: boolean }
@@ -92,6 +93,7 @@ interface GraphBlockProps {
 }
 
 const GraphBlock = memo(function GraphBlock({ n, b, isCur, dim, cursorHex, comments, lifted }: GraphBlockProps) {
+  const cveMarks = useStore((s) => s.cveMarks);
   const badge = b.unreached ? 'dead code' : b.unresolved ? 'unresolved jump'
     : b.decided === 'proven' ? 'opaque predicate' : b.decided === 'constant' ? 'constant branch'
     : b.term === 'ijump' && b.succs.length ? (b.succs.length > 1 ? `jump table · ${b.succs.length}` : 'computed jump') : '';
@@ -112,6 +114,7 @@ const GraphBlock = memo(function GraphBlock({ n, b, isCur, dim, cursorHex, comme
               <span className="d-seg">{x.addr.replace(/^0x/, '').slice(-8)}</span>{' '}
               <span className={'d-mn ' + x.kind}>{x.text.split(' ')[0].padEnd(7)}</span>{' '}
               <Operands insn={x} onFollow={(a) => navigate(a)} />
+              <CveBubble addr={x.addr} marks={cveMarks.get(big(x.addr))} />
               {c && <span className="d-cmt">{'  ; '}{c}</span>}
             </div>
           );
