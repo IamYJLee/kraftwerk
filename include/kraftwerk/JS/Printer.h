@@ -1,0 +1,46 @@
+//===- Printer.h - JavaScript from the syntax tree ---------------*- C++ -*-===//
+//
+// Prints a tree as formatted JavaScript: one statement per line, indented
+// blocks, parentheses exactly where precedence and JavaScript's statement
+// rules need them, literals as written (their raw text), and the names of a
+// ScopeInfo (renamed bindings; shorthand properties, imports and exports are
+// expanded where a rename separates the property name from the variable).
+// Parsing the output gives the same tree (tests: test/JS, the corpus check
+// in utils/js-oracle-corpus.mjs), except where a block is added to keep a
+// dangling `else` with its `if`.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef KRAFTWERK_JS_PRINTER_H
+#define KRAFTWERK_JS_PRINTER_H
+
+#include "kraftwerk/JS/AST.h"
+
+#include <string>
+#include <vector>
+
+namespace kraftwerk::js {
+
+class ScopeInfo;
+
+struct PrintOptions {
+  unsigned indent = 2;
+  const ScopeInfo *names = nullptr; // renamed bindings
+};
+
+struct PrintResult {
+  std::string text;
+  /// Per output line: the source offset of the statement or member the
+  /// line belongs to (UINT32_MAX: none).
+  std::vector<uint32_t> lineSource;
+};
+
+PrintResult printJS(const Node *program, const PrintOptions &opts = {});
+
+/// A JavaScript string literal for `s` (quotes chosen to need fewer
+/// escapes).
+std::string quoteJSString(const std::u16string &s);
+
+} // namespace kraftwerk::js
+
+#endif

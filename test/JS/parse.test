@@ -1,0 +1,7 @@
+# The parser's trees against Babel's (ESTree mode) on a sample of the whole
+# grammar: literals, operators, ASI, destructuring, classes, async,
+# templates. (A larger check over node_modules: utils/js-oracle-corpus.mjs.)
+# REQUIRES: babel
+# RUN: kraftwerk-js %S/../Inputs/js/syntax.js --script --emit=canonical > %t.ours
+# RUN: %js-oracle %S/../Inputs/js/syntax.js --script > %t.babel
+# RUN: diff %t.babel %t.ours

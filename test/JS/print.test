@@ -1,0 +1,37 @@
+# Printing and parsing again gives the same tree.
+# RUN: kraftwerk-js %S/../Inputs/js/syntax.js --script --emit=roundtrip | FileCheck %s --check-prefix=SAME
+# RUN: kraftwerk-js %S/../Inputs/js/scopes.js --emit=roundtrip | FileCheck %s --check-prefix=SAME
+# RUN: kraftwerk-js %S/../Inputs/js/obfuscated.js --emit=roundtrip | FileCheck %s --check-prefix=SAME
+# SAME: same tree
+#
+# Parentheses only where needed, statement starts kept unambiguous.
+# RUN: kraftwerk-js %s.js | FileCheck %s
+# CHECK: (function() {});
+# CHECK: ({ a: 1 }.a);
+# CHECK: (a, b) => ({ c: 1 });
+# CHECK: x = (a + b) * c;
+# CHECK: y = a ** -b;
+# CHECK: z = (-a) ** b;
+# CHECK: w = (a ?? b) || c;
+# CHECK: v = new (f())();
+# CHECK: u = new f.g();
+# CHECK: t = (1).toString() + 1.5.toFixed();
+# CHECK: s = - -a + + +a + !!a;
+# CHECK: for (var i = ("k" in o); i;) {}
+# A block written around an inner if stays (else belongs to the outer if).
+# CHECK:      if (a) {
+# CHECK-NEXT:   if (b)
+# CHECK-NEXT:     c();
+# CHECK-NEXT: } else
+# CHECK-NEXT:   d();
+# CHECK: (a?.b).c;
+# CHECK: let r = async (x) => await x;
+#
+# The obfuscator-style sample, formatted.
+# RUN: kraftwerk-js %S/../Inputs/js/obfuscated.js | FileCheck %s --check-prefix=OBF
+# OBF: var _0x4e2a = ['log', 'Hello\x20World', 'split', '3|0|2|1', 'push', 'shift'];
+# OBF: function _0x3c4d(_0x6a7b8c) {
+# OBF:   while (!![]) {
+# OBF:     switch (_0x2b3c4d[_0x5e6f7a++]) {
+# OBF:       case '0':
+# OBF:         var _0x1a = _0x9d0e1f['aBcDe'](_0x6a7b8c, -0x1 * 0x2a9 + 0x5d3 * 0x1 + -0x32a);

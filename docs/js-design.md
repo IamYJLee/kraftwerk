@@ -1,6 +1,8 @@
 # Kraftwerk for JavaScript: deobfuscation on MLIR (plan)
 
-Status: plan (2026-12-03), nothing implemented. Read with `docs/design.md`,
+Status (2026-12-03): J1 core done (parser, scope analysis, printer with
+renames, `kraftwerk-js`, tests); J1's Studio session and agent tools next.
+See "Implementation status" at the end. Read with `docs/design.md`,
 `docs/dex-design.md` (the closest precedent: a second front end with its own
 dialect, passes and Studio session) and `docs/webui.md`.
 
@@ -224,3 +226,53 @@ semantic care is.
    pseudo-JavaScript enough? (The plan assumes runnable.)
 3. Is node acceptable as a test-only dependency (parser oracle, difftest)?
 4. Should HTML pages (inline scripts, event handlers) be in v1?
+
+## Implementation status
+
+**J1 core (2026-12-03):** `lib/JS` (`include/kraftwerk/JS`), tool
+`kraftwerk-js`, tests `test/JS`.
+
+- **Parser** (`Parser.cpp`): ES2024 scripts and modules into an ESTree-shaped
+  tree (`AST.h`: one node struct, slots per type, ESTree JSON and a canonical
+  form). Hostile input: a nesting limit while parsing (1500), a depth limit
+  on the finished tree (20000; chains like `a+b+c...` are built in a loop),
+  and tree consumers run on a thread with a 1 GB stack
+  (`runWithLargeStack`).
+  - Checked against Babel 7.29 (ESTree mode, `utils/js-oracle.mjs`): all
+    3,047 JavaScript files of `web/node_modules` and node's own packages
+    give the same tree (`utils/js-oracle-corpus.mjs`; Babel rejects 2).
+  - Fuzzed: 1,500 mutated files, no crash or hang.
+  - The 9 MB TypeScript compiler parses in 0.38 s.
+  - Not supported: TypeScript, JSX, decorators, HTML-like comments.
+  - More permissive than Babel on some early errors (`"use strict"` with
+    non-simple parameters, `new.target` outside functions), which doesn't
+    matter for a deobfuscator (its input runs in real engines).
+- **Scope analysis** (`Scope.cpp`):
+  - Hoisting: `var` and functions to the function scope; `let`, `const` and
+    `class` per block; Annex B block functions as one binding registered in
+    both scopes.
+  - Scopes for parameters, catch clauses, classes (with the inner name of a
+    class expression) and a function expression's own name.
+  - Bindings reachable by name (direct `eval`, references inside `with`)
+    are marked and never renamed.
+  - Renaming checks the new name by resolving every affected identifier
+    again: clashes, shadowing and captured globals are refused with the
+    line:column where meaning would change.
+- **Printer** (`Printer.cpp`):
+  - Formatted JavaScript with the renames. Parentheses come from precedence
+    and the statement-start rules.
+  - Shorthand properties, imports and exports are expanded when a rename
+    separates a property name from its variable.
+  - Checks: printing and parsing again gives the same tree for all corpus
+    files; V8 (`node --check`) accepts the printed code (429 sampled files).
+- **`kraftwerk-js`:** `--emit=js|scopes|canonical|estree|roundtrip` and
+  `--rename=LINE:COL=NAME`.
+
+**Next (J1, Studio):**
+- a `js` session kind in kraftwerk-server: open `.js`/`.mjs`, the formatted
+  view with line mapping, `n` to rename a variable, renames in the project
+  database;
+- agent tools: view, rename, scopes;
+- the naming job for JavaScript functions and variables.
+
+Then J2 (the `js` dialect).

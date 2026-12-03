@@ -17,7 +17,7 @@ llvm_config.use_default_substitutions()
 
 tool_dirs = [os.path.join(config.kraftwerk_obj_root, "bin"), config.llvm_tools_dir]
 llvm_config.with_environment("PATH", config.llvm_tools_dir, append_path=True)
-llvm_config.add_tool_substitutions(["kraftwerk-opt", "kraftwerk-flagcheck", "kraftwerk-lift", "kraftwerk-difftest", "kraftwerk-server", "kraftwerk-dex"], tool_dirs)
+llvm_config.add_tool_substitutions(["kraftwerk-opt", "kraftwerk-flagcheck", "kraftwerk-lift", "kraftwerk-difftest", "kraftwerk-server", "kraftwerk-dex", "kraftwerk-js"], tool_dirs)
 
 # Android/JVM tools for the DEX tests: javac, d8 and dexdump from the SDK
 # build tools ($ANDROID_HOME or ~/Android/Sdk), java and the JNI headers.
@@ -39,6 +39,13 @@ if d8 and dexdump and shutil.which("javac"):
     config.substitutions.append(("%d8", d8))
     config.substitutions.append(("%dexdump", dexdump))
 config.substitutions.append(("%python", sys.executable))
+# The JavaScript parser is checked against Babel (node and the Studio's
+# web/node_modules/@babel/parser).
+repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+babel_parser = os.path.join(repo_root, "web", "node_modules", "@babel", "parser")
+if shutil.which("node") and os.path.isdir(babel_parser):
+    config.available_features.add("babel")
+    config.substitutions.append(("%js-oracle", "node " + os.path.join(repo_root, "utils", "js-oracle.mjs")))
 # Mach-O tests build their inputs with clang and ld64.lld (no Apple SDK).
 if shutil.which("clang") and shutil.which("ld64.lld"):
     config.available_features.add("macho-tools")

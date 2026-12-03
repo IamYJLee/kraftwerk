@@ -545,6 +545,15 @@ Plan and status: `docs/dex-design.md`. Committed on branch `android-dex` (no rem
   `n` on variables, the CVE file dialog and locations, the naming panel's
   new counters. Checked through the API, the tools and the TypeScript build.
 
+## Session 11, continued: JavaScript (J1 core)
+
+`docs/js-design.md` (plan and implementation status): `lib/JS` parser
+(checked against Babel on 3,047 files, fuzzed), scope analysis with safe
+renaming, printer (round trip exact on the corpus, V8 accepts the output),
+`kraftwerk-js`, `test/JS` (the Babel comparison needs node and
+`web/node_modules`: lit feature `babel`). Next: the Studio `js` session and
+agent tools, then J2.
+
 ## Next items (in priority order)
 
 1. **Look at this session's Studio changes in a browser**: `n` on a

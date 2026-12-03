@@ -1,0 +1,56 @@
+# Scope analysis: hoisting, closures, block functions (Annex B: one binding
+# for the block and the function), catch, classes, function-expression names.
+# RUN: kraftwerk-js %S/../Inputs/js/scopes.js --emit=scopes | FileCheck %s
+# CHECK: var counter at 1:5, 2 references, global
+# CHECK: parameter a at 2:16, 2 references
+# CHECK: var early at 4:7, 4 references
+# CHECK: function blockFn at 9:14, 2 references
+# CHECK: catch parameter err at 14:27, 1 references
+# CHECK: function name self at 19:23, 1 references
+# CHECK: globals: log risky use
+#
+# Renames: declarations, references, and shorthand properties (expanded so
+# the property keeps its name).
+# RUN: kraftwerk-js %S/../Inputs/js/scopes.js --rename=4:7=sum --rename=2:16=first --rename=1:5=total --rename=10:9=a | FileCheck %s --check-prefix=RENAMED
+# RENAMED: var total = 0;
+# RENAMED: function outer(first, b) {
+# RENAMED:   use(sum);
+# RENAMED:   var sum = first + b;
+# RENAMED:   function inner(a) {
+# RENAMED:     return a + b + total;
+# RENAMED:   if (first) {
+# RENAMED:     let a = 2;
+# RENAMED:     blockFn(a);
+# RENAMED:   const obj = { early: sum, inner };
+# RENAMED:   const { early: e2, b: bb = sum } = obj;
+#
+# Refused renames: a clash, capturing a global, shadowing a reference,
+# reserved words, nothing there.
+# RUN: not kraftwerk-js %S/../Inputs/js/scopes.js --rename=2:16=b 2>&1 | FileCheck %s --check-prefix=CLASH
+# CLASH: 'b' is already declared in that scope
+# RUN: not kraftwerk-js %S/../Inputs/js/scopes.js --rename=2:16=use 2>&1 | FileCheck %s --check-prefix=CAPTURE
+# CAPTURE: renaming to 'use' would change what 'use' at 3:3 refers to
+# RUN: not kraftwerk-js %S/../Inputs/js/scopes.js --rename=5:12=counter 2>&1 | FileCheck %s --check-prefix=SHADOW
+# SHADOW: renaming to 'counter' would change what 'counter' at 6:20 refers to
+# RUN: not kraftwerk-js %S/../Inputs/js/scopes.js --rename=19:23=n 2>&1 | FileCheck %s --check-prefix=SHADOW2
+# SHADOW2: renaming to 'n' would change what 'self' at 19:44 refers to
+# RUN: not kraftwerk-js %S/../Inputs/js/scopes.js --rename=2:16=var 2>&1 | FileCheck %s --check-prefix=RESERVED
+# RESERVED: 'var' is not a usable identifier
+# RUN: not kraftwerk-js %S/../Inputs/js/scopes.js --rename=16:11=x 2>&1 | FileCheck %s --check-prefix=NONE
+# NONE: no variable at 16:11
+#
+# Code that reaches variables by name: everything a direct eval can see,
+# and what is referenced inside with, is not renamed.
+# RUN: kraftwerk-js %S/../Inputs/js/dynamic.js --emit=scopes | FileCheck %s --check-prefix=DYN
+# DYN: var g at 1:5, 0 references, global, reachable by name (eval/with)
+# DYN: var local at 2:23, 0 references, reachable by name (eval/with)
+# DYN: parameter o at 3:19, 1 references
+# DYN: parameter y at 3:22, 1 references, reachable by name (eval/with)
+# RUN: not kraftwerk-js %S/../Inputs/js/dynamic.js --rename=2:23=v 2>&1 | FileCheck %s --check-prefix=EVAL
+# EVAL: 'local' is visible to eval or with: code can reach it by name
+#
+# The obfuscator-style sample with readable names.
+# RUN: kraftwerk-js %S/../Inputs/js/obfuscated.js --rename=1:362=greet --rename=1:370=count | FileCheck %s --check-prefix=OBF
+# OBF: function greet(count) {
+# OBF: var _0x1a = _0x9d0e1f['aBcDe'](count, -0x1 * 0x2a9 + 0x5d3 * 0x1 + -0x32a);
+# OBF: count = count || 0x0;

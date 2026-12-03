@@ -1,0 +1,14 @@
+# Syntax errors say where (g(1, ) on line 3 is valid: a trailing comma);
+# hostile nesting is an error, not a crash.
+# RUN: not kraftwerk-js %S/../Inputs/js/bad.js 2>&1 | FileCheck %s
+# CHECK: bad.js:4:13: unexpected ';', expected an expression
+# RUN: %python -c "print('x=' + '('*100000 + '1' + ')'*100000)" > %t.deep.js
+# RUN: not kraftwerk-js %t.deep.js 2>&1 | FileCheck %s --check-prefix=DEEP
+# DEEP: nested too deeply
+# RUN: %python -c "print('x=1' + '+1'*30000)" > %t.long.js
+# RUN: not kraftwerk-js %t.long.js 2>&1 | FileCheck %s --check-prefix=LONG
+# LONG: expression nested deeper than 20000 levels
+# A long chain under the limit prints (the printer recurses: large stack).
+# RUN: %python -c "print('x=1' + '+1'*19000)" > %t.ok.js
+# RUN: kraftwerk-js %t.ok.js --emit=roundtrip | FileCheck %s --check-prefix=OK
+# OK: same tree
