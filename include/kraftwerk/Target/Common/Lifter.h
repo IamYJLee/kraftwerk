@@ -67,6 +67,20 @@ struct LiftOptions {
   /// undecodable bytes trap, and code that is unmapped or has no semantics
   /// becomes mach.jump_indirect to its address.
   bool stubUntranslatable = false;
+  /// Returns whose popped address is not the caller's (protected code
+  /// chains its blocks with `push X; ret` and `xchg [rsp], reg; ret`): a
+  /// return with known targets (indirectTargets, keyed on the ret's
+  /// address) jumps there; any other value returns. With retProbes (the
+  /// resolver's iterations) a return without known targets is lifted as a
+  /// mach.jump_indirect marked `kraftwerk.ret`, so the resolver computes
+  /// its target set like any other jump's; the caller's return address
+  /// never has a constant set, so real returns stay returns.
+  bool retProbes = false;
+  /// Returns shown not to pop the caller's return address (the resolver:
+  /// the popped slot is not the untouched one at the entry stack pointer)
+  /// whose targets are not all known: they stay unresolved
+  /// mach.jump_indirect instead of becoming returns.
+  std::set<uint64_t> retJumps;
 
   /// Optional outputs for the resolver.
   struct Info {

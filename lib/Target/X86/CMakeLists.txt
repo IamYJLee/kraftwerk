@@ -5,6 +5,7 @@ add_public_tablegen_target(KraftwerkX86SemanticsIncGen)
 
 add_mlir_library(KraftwerkX86
   FoldImageLoads.cpp
+  ImageMemory.cpp
   Lifter.cpp
   MachineState.cpp
   PromoteStack.cpp

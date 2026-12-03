@@ -633,6 +633,10 @@ void SemBuilder::call(Value target) {
   pendingCall = widthOf(target) < 64 ? zext(64, target) : target;
 }
 void SemBuilder::ret(Value extra) {
+  // The popped address: where control goes (the caller, or the next block
+  // of protected code that uses ret as a jump).
+  Value popped = load(mode32 ? 32 : 64, next.gpr[unsigned(Reg::RSP)]);
+  term.target = mode32 ? zext(64, popped) : popped;
   Value sp = add(next.gpr[unsigned(Reg::RSP)], cst(mode32 ? 4 : 8, 64));
   if (extra)
     sp = add(sp, zext(64, extra));

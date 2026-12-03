@@ -45,6 +45,9 @@ if android_jars:
     config.substitutions.append(("%android_jar", android_jars[-1]))
 config.substitutions.append(("%jvm-difftest", os.path.join(os.path.dirname(__file__), "..", "utils", "kraftwerk-jvm-difftest")))
 llvm_config.with_system_environment(["ANDROID_HOME", "ANDROID_SDK_ROOT"])
+# Tests do not read or write the user's proof cache (~/.cache/kraftwerk);
+# test/Lift/proof-cache.test sets its own file.
+config.environment["KRAFTWERK_PROOF_CACHE"] = "off"
 
 # Most tests check lifts against Unicorn (kraftwerk-difftest,
 # kraftwerk-flagcheck); a build without it (-DKRAFTWERK_WITH_UNICORN=OFF, the

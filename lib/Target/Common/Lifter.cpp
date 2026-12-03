@@ -191,7 +191,11 @@ LogicalResult FunctionLifter::discover(uint64_t entry) {
         leaders.insert(in.next());
       }
       bool isJcc = in.flow == Flow::CondJump;
-      bool indirectJmp = in.isIndirectJump();
+      // A return may be a jump (LiftOptions::retProbes): its known targets
+      // are code of this function.
+      bool retJump = in.flow == Flow::Return &&
+                     (opts.retProbes || opts.indirectTargets.count(addr));
+      bool indirectJmp = in.isIndirectJump() || retJump;
       if (opts.info && isJcc)
         opts.info->condBranches.insert(addr);
       if (opts.info && indirectJmp)
@@ -317,6 +321,14 @@ LogicalResult FunctionLifter::emitBlock(uint64_t leader, Block *block) {
       t = Terminator();
       break;
     case FrontEnd::Status::Failed:
+      if (opts.stubUntranslatable && !opts.onUnsupported) {
+        // As without semantics: continue at this instruction, outside what
+        // is lifted (often junk behind an opaque predicate).
+        Value c = arith::ConstantOp::create(
+            b, loc, b.getI64Type(), b.getI64IntegerAttr(int64_t(addr)));
+        mach::JumpIndirectOp::create(b, loc, c, state);
+        return success();
+      }
       if (!opts.onUnsupported)
         return error(addr, "cannot lift '" + in.text + "': " + err);
       opts.onUnsupported(addr, in.mnemonic, in.text, err);
@@ -332,6 +344,40 @@ LogicalResult FunctionLifter::emitBlock(uint64_t leader, Block *block) {
       if (matchPattern(v, m_ConstantInt(&c)))
         return c.getZExtValue();
       return std::nullopt;
+    };
+    // An indirect jump (or a return used as one) over its known targets:
+    // a cf.switch whose default is `fallback`, or none when the set is
+    // complete.
+    auto switchOver = [&](Value target, const std::vector<uint64_t> &targets,
+                          llvm::function_ref<void()> fallback) {
+      Block *other = new Block();
+      block->getParent()->getBlocks().insertAfter(Region::iterator(block),
+                                                  other);
+      SmallVector<APInt> cases;
+      SmallVector<Block *> dests;
+      SmallVector<ValueRange> operands;
+      for (uint64_t c : targets) {
+        Block *dst = blockFor(c);
+        if (!dst || llvm::is_contained(dests, dst))
+          continue;
+        cases.push_back(APInt(64, c));
+        dests.push_back(dst);
+        operands.push_back(args);
+      }
+      if (opts.indirectComplete.count(addr) && !dests.empty() &&
+          dests.size() == targets.size()) {
+        other->erase();
+        Block *last = dests.pop_back_val();
+        cases.pop_back();
+        operands.pop_back();
+        cf::SwitchOp::create(b, loc, target, last, args, cases, dests,
+                             operands);
+        return;
+      }
+      cf::SwitchOp::create(b, loc, target, other, ValueRange{}, cases, dests,
+                           operands);
+      b.setInsertionPointToEnd(other);
+      fallback();
     };
     switch (t.kind) {
     case Terminator::None:
@@ -397,9 +443,41 @@ LogicalResult FunctionLifter::emitBlock(uint64_t leader, Block *block) {
       cf::CondBranchOp::create(b, loc, t.cond, dst, args, fall, args);
       return success();
     }
-    case Terminator::Return:
-      func::ReturnOp::create(b, loc, args);
+    case Terminator::Return: {
+      // A return, or a jump through the popped address (retProbes).
+      auto exit = [&] {
+        if (opts.retProbes && t.target) {
+          auto j = mach::JumpIndirectOp::create(b, loc, t.target, args);
+          j->setAttr("kraftwerk.ret", b.getUnitAttr());
+        } else if (t.target && opts.retJumps.count(addr)) {
+          mach::JumpIndirectOp::create(b, loc, t.target, args);
+        } else {
+          func::ReturnOp::create(b, loc, args);
+          // The popped address is not needed: drop its load (and the
+          // zero extension of a 32-bit one).
+          for (Value v = t.target; v && v.use_empty();) {
+            Operation *d = v.getDefiningOp();
+            if (!d || !isa<mach::LoadOp, arith::ExtUIOp>(d))
+              break;
+            v = isa<arith::ExtUIOp>(d) ? d->getOperand(0) : Value();
+            d->erase();
+          }
+        }
+      };
+      auto known = opts.indirectTargets.find(addr);
+      if (!t.target || known == opts.indirectTargets.end() ||
+          known->second.empty()) {
+        exit();
+        return success();
+      }
+      if (auto target = constTarget(t.target))
+        if (Block *dst = blockFor(*target)) {
+          cf::BranchOp::create(b, loc, dst, args);
+          return success();
+        }
+      switchOver(t.target, known->second, exit);
       return success();
+    }
     case Terminator::Trap:
       mach::TrapOp::create(b, loc);
       return success();

@@ -17,7 +17,19 @@
 
 #include <z3++.h>
 
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
+#include "llvm/Support/SHA256.h"
+#include "llvm/ADT/StringExtras.h"
+
+#include <chrono>
+#include <functional>
+#include <unordered_map>
 #include <cstdlib>
+#include <fstream>
+#include <mutex>
 #include <random>
 #include <set>
 
@@ -77,6 +89,84 @@ bool build(Value root, Cone &c, unsigned maxOps, unsigned maxLeaves,
   };
   return visit(root);
 }
+
+/// KRAFTWERK_PROVE_LOG=FILE: one line per proof request, for measuring how
+/// often the same condition shapes recur (a proof cache keyed on shape):
+///   kind  shape-hash  template-hash  ops  leaves  verdict  usec  location
+/// The shape is the cone in evaluation order: each op with its predicate,
+/// result width and operands (earlier ops, leaves by first use, constants);
+/// the template hash blanks out the constant values.
+struct ProofLog {
+  std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+  static std::ofstream *file() {
+    static std::ofstream *f = [] () -> std::ofstream * {
+      const char *path = getenv("KRAFTWERK_PROVE_LOG");
+      return path ? new std::ofstream(path, std::ios::app) : nullptr;
+    }();
+    return f;
+  }
+  static std::string shape(const Cone &c, llvm::ArrayRef<Value> roots,
+                           bool constants) {
+    llvm::DenseMap<Value, unsigned> opIdx, leafIdx;
+    for (unsigned i = 0; i < c.leaves.size(); ++i)
+      leafIdx[c.leaves[i]] = i;
+    std::string out;
+    llvm::raw_string_ostream os(out);
+    auto ref = [&](Value v) {
+      APInt k;
+      if (matchPattern(v, m_ConstantInt(&k))) {
+        os << "#";
+        if (constants)
+          os << k.getZExtValue();
+        os << ":" << k.getBitWidth();
+      } else if (auto it = opIdx.find(v); it != opIdx.end()) {
+        os << "o" << it->second;
+      } else if (auto it = leafIdx.find(v); it != leafIdx.end()) {
+        os << "l" << it->second << ":" << widthOf(v);
+      } else {
+        os << "?";
+      }
+    };
+    for (Operation *op : c.ops) {
+      os << op->getName().stripDialect();
+      if (auto cmp = dyn_cast<arith::CmpIOp>(op))
+        os << "." << arith::stringifyCmpIPredicate(cmp.getPredicate());
+      os << ":" << widthOf(op->getResult(0)) << "(";
+      for (Value o : op->getOperands()) {
+        ref(o);
+        os << ",";
+      }
+      os << ");";
+      opIdx[op->getResult(0)] = opIdx.size();
+    }
+    os << "->";
+    for (Value r : roots) {
+      ref(r);
+      os << ",";
+    }
+    return out;
+  }
+  void write(const char *kind, const Cone &c, llvm::ArrayRef<Value> roots,
+             llvm::StringRef extra, const char *verdict) {
+    std::ofstream *f = file();
+    if (!f || roots.empty())
+      return;
+    auto usec = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - start)
+                    .count();
+    std::string at;
+    llvm::raw_string_ostream os(at);
+    roots[0].getLoc().print(os);
+    size_t h1 = std::hash<std::string>()(shape(c, roots, true) + extra.str());
+    size_t h2 = std::hash<std::string>()(shape(c, roots, false) + extra.str());
+    static std::mutex mu;
+    std::lock_guard<std::mutex> g(mu);
+    *f << kind << "\t" << std::hex << h1 << "\t" << h2 << std::dec << "\t"
+       << c.ops.size() << "\t" << c.leaves.size() << "\t" << verdict << "\t"
+       << usec << "\t" << at << "\n";
+    f->flush();
+  }
+};
 
 std::optional<APInt> constOf(Value v) {
   APInt k;
@@ -158,9 +248,14 @@ std::optional<APInt> evaluate(const Cone &c, Value root,
   return val[root];
 }
 
+/// Constants are encoded as their values, or by `constHook` when it returns
+/// a term (the proof cache's generalization treats them as variables).
+using ConstHook = std::function<std::optional<z3::expr>(Value)>;
+
 std::optional<std::vector<z3::expr>>
 encodeRoots(z3::context &z, const Cone &c, llvm::ArrayRef<Value> roots,
-            const std::vector<z3::expr> &vars);
+            const std::vector<z3::expr> &vars,
+            const ConstHook &constHook = nullptr);
 
 std::optional<z3::expr> encode(z3::context &z, const Cone &c, Value root,
                                const std::vector<z3::expr> &vars) {
@@ -172,7 +267,7 @@ std::optional<z3::expr> encode(z3::context &z, const Cone &c, Value root,
 
 std::optional<std::vector<z3::expr>>
 encodeRoots(z3::context &z, const Cone &c, llvm::ArrayRef<Value> roots,
-            const std::vector<z3::expr> &vars) {
+            const std::vector<z3::expr> &vars, const ConstHook &constHook) {
   llvm::DenseMap<Value, unsigned> idx;
   std::vector<z3::expr> terms;
   for (unsigned k = 0; k < c.leaves.size(); ++k) {
@@ -180,6 +275,9 @@ encodeRoots(z3::context &z, const Cone &c, llvm::ArrayRef<Value> roots,
     terms.push_back(vars[k]);
   }
   auto get = [&](Value v) -> std::optional<z3::expr> {
+    if (constHook)
+      if (auto t = constHook(v))
+        return t;
     if (auto k = constOf(v)) {
       llvm::SmallString<64> s;
       k->toStringUnsigned(s, 10);
@@ -289,6 +387,347 @@ std::vector<std::vector<APInt>> samples(const std::vector<unsigned> &widths) {
 
 } // namespace
 
+//===----------------------------------------------------------------------===//
+// Proof cache
+//
+// Obfuscators instantiate a small set of predicate templates thousands of
+// times, and the same obfuscator protects many programs: most proof requests
+// repeat (measured on protected binaries: 91-99% of the requests in a lift
+// have a shape seen before in it). Requests are keyed on their canonical
+// form: the cone's operations in evaluation order with predicates, widths,
+// leaves numbered by first use, and the constants. Two layers:
+//
+// - Exact entries (E): the same formula (same constants), any verdict. Sound
+//   by construction.
+// - General entries (G), for opaque predicates proven constant: the
+//   template (constants as placeholders) plus, per constant, the known bits
+//   (mask, value) the proof needs; an entry answers any request whose
+//   constants it covers. Made in training (KRAFTWERK_PROOF_TRAIN=1): Z3
+//   relaxes each constant as far as the proof still holds for every value
+//   it covers (all values, only some low bits, or the exact value). Divisors
+//   and shift amounts stay exact. This is the "best local transformer as a
+//   lookup table" construction of Kennedy et al., "A Fistful of Abstract
+//   Values" (POPL 2027), for known bits of constants.
+//
+// Files (lines "E kind key verdict" / "G kind template n masks verdict"):
+// - share/kraftwerk/proofs-v1.tsv next to the executable (or data/ in the
+//   source tree): the pre-trained cache shipped with a release, read-only;
+// - the user cache, KRAFTWERK_PROOF_CACHE or <cache dir>/kraftwerk/
+//   proofs-v1.tsv, read and appended; KRAFTWERK_PROOF_CACHE=off disables
+//   both files (the in-process cache stays).
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+constexpr const char *kCacheVersion = "kraftwerk-proofs-v1";
+
+/// A request in canonical form.
+struct ProofKey {
+  std::string tmpl;            // constants as placeholders #k:w
+  std::vector<Value> consts;   // the constant Values, by placeholder
+  std::vector<APInt> values;   // their values
+  std::vector<bool> exactOnly; // divisor or shift amount: never generalized
+  std::string exactHash, tmplHash;
+};
+
+std::string hash128(llvm::StringRef s) {
+  llvm::SHA256 h;
+  h.update(kCacheVersion);
+  h.update(s);
+  auto d = h.final();
+  return llvm::toHex(llvm::ArrayRef<uint8_t>(d.data(), 16), true);
+}
+
+ProofKey canonicalKey(const Cone &c, llvm::ArrayRef<Value> roots,
+                      llvm::StringRef kind, llvm::StringRef extra) {
+  ProofKey k;
+  llvm::DenseMap<Value, unsigned> opIdx, leafIdx, constIdx;
+  for (unsigned i = 0; i < c.leaves.size(); ++i)
+    leafIdx[c.leaves[i]] = i;
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << kind << "|" << extra << "|";
+  auto ref = [&](Value v, bool exactUse) {
+    APInt x;
+    if (matchPattern(v, m_ConstantInt(&x))) {
+      auto [it, fresh] = constIdx.try_emplace(v, k.consts.size());
+      if (fresh) {
+        k.consts.push_back(v);
+        k.values.push_back(x);
+        k.exactOnly.push_back(false);
+      }
+      if (exactUse)
+        k.exactOnly[it->second] = true;
+      os << "#" << it->second << ":" << x.getBitWidth();
+    } else if (auto it = opIdx.find(v); it != opIdx.end()) {
+      os << "o" << it->second;
+    } else if (auto it = leafIdx.find(v); it != leafIdx.end()) {
+      os << "l" << it->second << ":" << widthOf(v);
+    } else {
+      os << "?";
+    }
+  };
+  for (Operation *op : c.ops) {
+    os << op->getName().stripDialect();
+    if (auto cmp = dyn_cast<arith::CmpIOp>(op))
+      os << "." << arith::stringifyCmpIPredicate(cmp.getPredicate());
+    os << ":" << widthOf(op->getResult(0)) << "(";
+    bool exactSecond = isa<arith::DivSIOp, arith::RemSIOp, arith::ShLIOp,
+                           arith::ShRUIOp, arith::ShRSIOp>(op);
+    for (auto [i, o] : llvm::enumerate(op->getOperands())) {
+      ref(o, exactSecond && i == 1);
+      os << ",";
+    }
+    os << ");";
+    opIdx[op->getResult(0)] = opIdx.size();
+  }
+  os << "->";
+  for (Value r : roots) {
+    ref(r, false);
+    os << ",";
+  }
+  k.tmpl = out;
+  std::string exact = out + "|=";
+  for (const APInt &v : k.values)
+    exact += llvm::toString(v, 16, false) + ",";
+  k.exactHash = hash128(exact);
+  k.tmplHash = hash128(out);
+  return k;
+}
+
+struct General {
+  std::vector<APInt> mask, value; // per constant: known bits
+  char verdict;
+};
+
+class ProofCache {
+public:
+  static ProofCache &get() {
+    static ProofCache c;
+    return c;
+  }
+
+  std::optional<char> lookup(llvm::StringRef kind, const ProofKey &k) {
+    std::lock_guard<std::mutex> g(mu);
+    if (auto it = exact.find(key(kind, k.exactHash)); it != exact.end())
+      return it->second;
+    auto it = general.find(key(kind, k.tmplHash));
+    if (it == general.end())
+      return std::nullopt;
+    for (const General &e : it->second) {
+      if (e.mask.size() != k.values.size())
+        continue;
+      bool covers = true;
+      for (unsigned i = 0; i < k.values.size() && covers; ++i)
+        covers = e.mask[i].getBitWidth() == k.values[i].getBitWidth() &&
+                 (k.values[i] & e.mask[i]) == e.value[i];
+      if (covers)
+        return e.verdict;
+    }
+    return std::nullopt;
+  }
+
+  void storeExact(llvm::StringRef kind, const ProofKey &k, char verdict) {
+    std::lock_guard<std::mutex> g(mu);
+    if (!exact.try_emplace(key(kind, k.exactHash), verdict).second)
+      return;
+    append(llvm::formatv("E\t{0}\t{1}\t{2}\n", kind, k.exactHash, verdict).str());
+  }
+
+  void storeGeneral(llvm::StringRef kind, const ProofKey &k, General e) {
+    std::string masks;
+    for (unsigned i = 0; i < e.mask.size(); ++i)
+      masks += llvm::formatv("{0}{1}/{2}:{3}", i ? "," : "",
+                             e.mask[i].getBitWidth(),
+                             llvm::toString(e.mask[i], 16, false),
+                             llvm::toString(e.value[i], 16, false))
+                   .str();
+    std::lock_guard<std::mutex> g(mu);
+    auto &list = general[key(kind, k.tmplHash)];
+    for (const General &o : list)
+      if (o.mask == e.mask && o.value == e.value)
+        return;
+    list.push_back(e);
+    append(llvm::formatv("G\t{0}\t{1}\t{2}\t{3}\t{4}\n", kind, k.tmplHash,
+                         e.mask.size(), masks, e.verdict)
+               .str());
+  }
+
+  bool training() const { return train; }
+
+private:
+  std::mutex mu;
+  std::unordered_map<std::string, char> exact;
+  std::unordered_map<std::string, std::vector<General>> general;
+  std::string userPath;
+  bool train = false;
+
+  static std::string key(llvm::StringRef kind, llvm::StringRef h) {
+    return (kind + ":" + h).str();
+  }
+
+  ProofCache() {
+    train = getenv("KRAFTWERK_PROOF_TRAIN") != nullptr;
+    const char *env = getenv("KRAFTWERK_PROOF_CACHE");
+    if (env && llvm::StringRef(env) == "off")
+      return;
+    // The pre-trained cache: share/kraftwerk next to the executable, else
+    // the source tree's data/ (a development build).
+    std::string exe = llvm::sys::fs::getMainExecutable(
+        nullptr, reinterpret_cast<void *>(&kraftwerk::mba::proveConstantCondition));
+    llvm::SmallString<256> shipped(llvm::sys::path::parent_path(exe));
+    llvm::sys::path::append(shipped, "..", "share", "kraftwerk", "proofs-v1.tsv");
+    if (llvm::sys::fs::exists(shipped))
+      load(shipped);
+#ifdef KRAFTWERK_DATA_DIR
+    else
+      load(KRAFTWERK_DATA_DIR "/proofs-v1.tsv");
+#endif
+    if (env) {
+      userPath = env;
+    } else {
+      llvm::SmallString<256> dir;
+      if (llvm::sys::path::cache_directory(dir)) {
+        llvm::sys::path::append(dir, "kraftwerk", "proofs-v1.tsv");
+        userPath = std::string(dir);
+      }
+    }
+    if (!userPath.empty())
+      load(userPath);
+  }
+
+  void load(llvm::StringRef path) {
+    auto buf = llvm::MemoryBuffer::getFile(path);
+    if (!buf)
+      return;
+    llvm::SmallVector<llvm::StringRef> lines, f, parts, mv;
+    (*buf)->getBuffer().split(lines, '\n', -1, false);
+    for (llvm::StringRef line : lines) {
+      f.clear();
+      line.split(f, '\t');
+      if (f.size() == 4 && f[0] == "E" && f[3].size() == 1) {
+        exact.try_emplace(key(f[1], f[2]), f[3][0]);
+      } else if (f.size() == 6 && f[0] == "G" && f[5].size() == 1) {
+        General e;
+        e.verdict = f[5][0];
+        unsigned n = 0;
+        if (f[3].getAsInteger(10, n))
+          continue;
+        parts.clear();
+        if (n)
+          f[4].split(parts, ',');
+        if (parts.size() != n)
+          continue;
+        bool ok = true;
+        for (llvm::StringRef p : parts) {
+          auto [w, rest] = p.split('/');
+          auto [m, v] = rest.split(':');
+          unsigned width;
+          if (w.getAsInteger(10, width) || !width) {
+            ok = false;
+            break;
+          }
+          e.mask.push_back(APInt(width, m, 16));
+          e.value.push_back(APInt(width, v, 16));
+        }
+        if (ok)
+          general[key(f[1], f[2])].push_back(std::move(e));
+      }
+    }
+  }
+
+  void append(const std::string &line) {
+    if (userPath.empty())
+      return;
+    static bool dirMade = false;
+    if (!dirMade) {
+      llvm::sys::fs::create_directories(llvm::sys::path::parent_path(userPath));
+      dirMade = true;
+    }
+    std::ofstream out(userPath, std::ios::app);
+    out << line;
+  }
+};
+
+/// Training: the most general known bits of the constants under which
+/// `cond` is still `value` for every input (Z3, a few queries per entry).
+std::optional<General> generalize(const Cone &c, Value cond, bool value,
+                                  const ProofKey &k) {
+  unsigned n = k.consts.size();
+  z3::context z;
+  std::vector<z3::expr> leaves, cvars;
+  for (unsigned i = 0; i < c.leaves.size(); ++i)
+    leaves.push_back(z.bv_const(("l" + std::to_string(i)).c_str(), widthOf(c.leaves[i])));
+  llvm::DenseMap<Value, unsigned> idx;
+  for (unsigned i = 0; i < n; ++i) {
+    idx[k.consts[i]] = i;
+    cvars.push_back(z.bv_const(("k" + std::to_string(i)).c_str(), k.values[i].getBitWidth()));
+  }
+  ConstHook hook = [&](Value v) -> std::optional<z3::expr> {
+    if (auto it = idx.find(v); it != idx.end())
+      return cvars[it->second];
+    return std::nullopt;
+  };
+  auto e = encodeRoots(z, c, {cond}, leaves, hook);
+  if (!e)
+    return std::nullopt;
+  auto bv = [&](const APInt &x) {
+    llvm::SmallString<64> s;
+    x.toStringUnsigned(s, 10);
+    return z.bv_val(s.c_str(), x.getBitWidth());
+  };
+  // Does the proof hold for every constant value the masks cover?
+  auto holds = [&](const std::vector<APInt> &mask) {
+    z3::solver s(z);
+    z3::params p(z);
+    p.set("timeout", 1000u);
+    s.set(p);
+    for (unsigned i = 0; i < n; ++i)
+      if (!mask[i].isZero())
+        s.add((cvars[i] & bv(mask[i])) == bv(k.values[i] & mask[i]));
+    s.add((*e)[0] != z.bv_val(value ? 1 : 0, 1));
+    return s.check() == z3::unsat;
+  };
+  std::vector<APInt> mask;
+  for (unsigned i = 0; i < n; ++i)
+    mask.push_back(APInt::getAllOnes(k.values[i].getBitWidth()));
+  // Everything that may be generalized at once, then constant by constant:
+  // unknown, else the fewest known low bits (monotone: more known bits only
+  // shrink the set), else exact.
+  std::vector<APInt> all = mask;
+  for (unsigned i = 0; i < n; ++i)
+    if (!k.exactOnly[i])
+      all[i] = APInt(mask[i].getBitWidth(), 0);
+  if (holds(all)) {
+    mask = all;
+  } else {
+    for (unsigned i = 0; i < n; ++i) {
+      if (k.exactOnly[i])
+        continue;
+      unsigned w = mask[i].getBitWidth();
+      unsigned lo = 0, hi = w; // holds with hi low bits known (exact)
+      while (lo < hi) {
+        unsigned mid = (lo + hi) / 2;
+        std::vector<APInt> m = mask;
+        m[i] = APInt::getLowBitsSet(w, mid);
+        if (holds(m))
+          hi = mid;
+        else
+          lo = mid + 1;
+      }
+      mask[i] = APInt::getLowBitsSet(w, hi);
+    }
+  }
+  General g;
+  g.mask = mask;
+  for (unsigned i = 0; i < n; ++i)
+    g.value.push_back(k.values[i] & mask[i]);
+  g.verdict = value ? 'T' : 'F';
+  return g;
+}
+
+} // namespace
+
 std::optional<int64_t> kraftwerk::mba::proveStackOffset(
     Value v, const std::function<int(Value, int64_t &)> &leafKind,
     int64_t spBias) {
@@ -380,8 +819,21 @@ std::optional<bool> kraftwerk::mba::proveConstantCondition(Value cond) {
   static unsigned maxLeaves = getenv("KRAFTWERK_PROVE_LEAVES")
                                   ? unsigned(atoi(getenv("KRAFTWERK_PROVE_LEAVES")))
                                   : 8;
-  if (!build(cond, c, maxOps, maxLeaves) || c.ops.size() < 2 || c.leaves.empty())
+  ProofLog plog;
+  if (!build(cond, c, maxOps, maxLeaves)) {
+    plog.write("const", c, {cond}, "", "too-big");
     return std::nullopt;
+  }
+  if (c.ops.size() < 2 || c.leaves.empty())
+    return std::nullopt;
+  ProofCache &cache = ProofCache::get();
+  ProofKey key = canonicalKey(c, {cond}, "const", "");
+  if (auto hit = cache.lookup("const", key)) {
+    plog.write("const", c, {cond}, "", "cache-hit");
+    if (*hit == 'T' || *hit == 'F')
+      return *hit == 'T';
+    return std::nullopt;
+  }
   std::vector<unsigned> widths;
   for (Value l : c.leaves)
     widths.push_back(widthOf(l));
@@ -410,9 +862,12 @@ std::optional<bool> kraftwerk::mba::proveConstantCondition(Value cond) {
   for (auto &in : samples(widths)) {
     auto v = evaluate(c, cond, in);
     if (!v)
-      return report("evaluation failed"), std::nullopt;
+      return plog.write("const", c, {cond}, "", "eval-failed"),
+             report("evaluation failed"), std::nullopt;
     if (value && *value != v->getBoolValue())
-      return report("differs"), std::nullopt;
+      return cache.storeExact("const", key, 'N'),
+             plog.write("const", c, {cond}, "", "differs"),
+             report("differs"), std::nullopt;
     value = v->getBoolValue();
   }
   report("same on all samples");
@@ -422,14 +877,25 @@ std::optional<bool> kraftwerk::mba::proveConstantCondition(Value cond) {
     vars.push_back(z.bv_const(("c" + std::to_string(k)).c_str(), widths[k]));
   auto e = encode(z, c, cond, vars);
   if (!e)
-    return std::nullopt;
+    return plog.write("const", c, {cond}, "", "not-encodable"), std::nullopt;
   z3::solver s(z);
   z3::params p(z);
   p.set("timeout", 2000u);
   s.set(p);
   s.add(*e != z.bv_val(*value ? 1 : 0, 1));
-  if (s.check() != z3::unsat)
+  z3::check_result r = s.check();
+  if (r != z3::unsat) {
+    if (r == z3::sat)
+      cache.storeExact("const", key, 'N');
+    plog.write("const", c, {cond}, "",
+               r == z3::unknown ? "z3-timeout" : "z3-not-constant");
     return std::nullopt;
+  }
+  plog.write("const", c, {cond}, "", *value ? "proven-true" : "proven-false");
+  cache.storeExact("const", key, *value ? 'T' : 'F');
+  if (cache.training())
+    if (auto g = generalize(c, cond, *value, key))
+      cache.storeGeneral("const", key, std::move(*g));
   return value;
 }
 
@@ -476,9 +942,25 @@ kraftwerk::mba::PathValue kraftwerk::mba::proveConditionUnder(
         llvm::errs() << " : " << l.getType() << "\n";
       }
   };
+  ProofLog plog;
+  std::string factBits = "|";
+  for (auto &[v, b] : facts)
+    factBits += b ? "1" : "0";
   for (Value r : roots)
     if (!build(r, c, 3000, 96, &seen))
-      return report("cone too big"), PathValue::Unknown;
+      return plog.write("under", c, roots, factBits, "too-big"),
+             report("cone too big"), PathValue::Unknown;
+  ProofCache &cache = ProofCache::get();
+  ProofKey key = canonicalKey(c, roots, "under", factBits);
+  if (auto hit = cache.lookup("under", key)) {
+    plog.write("under", c, roots, factBits, "cache-hit");
+    switch (*hit) {
+    case 'T': return PathValue::True;
+    case 'F': return PathValue::False;
+    case 'I': return PathValue::Infeasible;
+    default: return PathValue::Unknown;
+    }
+  }
   std::vector<unsigned> widths;
   for (Value l : c.leaves)
     widths.push_back(widthOf(l));
@@ -506,16 +988,30 @@ kraftwerk::mba::PathValue kraftwerk::mba::proveConditionUnder(
     return report("not encodable"), PathValue::Unknown;
   z3::check_result one = check(1);
   if (one == z3::unknown)
-    return report("timeout (1)"), PathValue::Unknown;
+    return plog.write("under", c, roots, factBits, "z3-timeout"),
+           report("timeout (1)"), PathValue::Unknown;
   z3::check_result zero = check(0);
   report(one == z3::sat && zero == z3::sat ? "both possible"
          : zero == z3::unknown             ? "timeout (0)"
                                            : "decided");
+  PathValue result = PathValue::Unknown;
   if (one == z3::unsat && zero == z3::unsat)
-    return PathValue::Infeasible;
-  if (one == z3::unsat && zero == z3::sat)
-    return PathValue::False;
-  if (zero == z3::unsat && one == z3::sat)
-    return PathValue::True;
-  return PathValue::Unknown;
+    result = PathValue::Infeasible;
+  else if (one == z3::unsat && zero == z3::sat)
+    result = PathValue::False;
+  else if (zero == z3::unsat && one == z3::sat)
+    result = PathValue::True;
+  if (zero != z3::unknown)
+    cache.storeExact("under", key,
+                     result == PathValue::Infeasible ? 'I'
+                     : result == PathValue::False    ? 'F'
+                     : result == PathValue::True     ? 'T'
+                                                     : 'B');
+  plog.write("under", c, roots, factBits,
+             result == PathValue::Infeasible ? "infeasible"
+             : result == PathValue::False    ? "proven-false"
+             : result == PathValue::True     ? "proven-true"
+             : zero == z3::unknown           ? "z3-timeout"
+                                             : "both-possible");
+  return result;
 }

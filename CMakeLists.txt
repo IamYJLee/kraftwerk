@@ -58,3 +58,8 @@ install(TARGETS kraftwerk-server kraftwerk-lift kraftwerk-dex
         RUNTIME DESTINATION bin COMPONENT kraftwerk)
 install(DIRECTORY ${KRAFTWERK_SOURCE_DIR}/web/dist/
         DESTINATION share/kraftwerk/web COMPONENT kraftwerk OPTIONAL)
+# The pre-trained proof cache (scripts/train-proof-cache.sh).
+if(EXISTS ${KRAFTWERK_SOURCE_DIR}/data/proofs-v1.tsv)
+  install(FILES ${KRAFTWERK_SOURCE_DIR}/data/proofs-v1.tsv
+          DESTINATION share/kraftwerk COMPONENT kraftwerk)
+endif()

@@ -125,6 +125,18 @@ public:
   bool protectionsMayChange() const { return mayProtect; }
   void setProtectionsMayChange(bool v) { mayProtect = v; }
 
+  /// A memory snapshot (a dump of the running program, or an image whose
+  /// data the code is known not to change): memory a function does not
+  /// write itself keeps the bytes the image has, writable or not. Protected
+  /// code keeps its keys and jump bases in such data. An assumption the
+  /// user makes (kraftwerk-lift --snapshot); FoldImageLoads then folds a
+  /// load whose memory chain has no store that may write it.
+  bool isSnapshot() const { return snapshot; }
+  void setSnapshot(bool v) { snapshot = v; }
+  /// `size` mapped bytes at `addr` in one segment, outside import slots,
+  /// whatever the protection (for snapshots).
+  llvm::ArrayRef<uint8_t> mappedBytes(uint64_t addr, size_t size) const;
+
   /// C++ virtual function tables found in the image (MSVC: through the
   /// RTTI complete object locator before each table and ??_7 symbols;
   /// Itanium: _ZTV symbols): slot i -> the functions some table has there
@@ -179,6 +191,7 @@ private:
   void nameThunk(uint64_t a, const std::string &imp);
   std::vector<Export> exportList;
   bool mayProtect = false;
+  bool snapshot = false;
   uint64_t entry = 0;
 
   const Segment *segmentFor(uint64_t addr) const;

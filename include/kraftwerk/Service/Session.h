@@ -132,13 +132,17 @@ public:
                  const std::set<uint64_t> &deps, const std::string &json);
   void clearLifts();
   /// 0: the image as loaded, 1: after the loader emulation (kept apart in
-  /// summaries and stored lifts).
+  /// summaries and stored lifts); +2 when opened as a memory snapshot.
   int stateOfImage() const {
     std::lock_guard<std::mutex> g(mu);
-    return imageState;
+    return imageState + (snapshotOpen ? 2 : 0);
   }
+  /// Sessions opened from now on treat their image as a memory snapshot
+  /// (BinaryImage::setSnapshot; kraftwerk-server --snapshot).
+  static void setOpenAsSnapshot(bool v);
 
 private:
+  bool snapshotOpen = false;
   void renameInLifts(uint64_t addr, const std::string &from,
                      const std::string &to);
 

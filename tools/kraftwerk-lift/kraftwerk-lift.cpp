@@ -82,6 +82,11 @@ static cl::opt<bool> survey(
 static cl::opt<bool> surveyFollow(
     "survey-follow", cl::init(true),
     cl::desc("in --survey, also lift the targets of direct calls"));
+static cl::opt<bool> snapshot(
+    "snapshot",
+    cl::desc("treat the binary as a memory snapshot (a dump): memory a "
+             "function does not write keeps the image's bytes, writable or "
+             "not (protected code keeps keys and jump bases there)"));
 static cl::opt<bool> emulateLoader(
     "emulate-loader",
     cl::desc("run the image's loader stub (PE) in Unicorn first and lift "
@@ -532,6 +537,7 @@ int main(int argc, char **argv) {
       return 1;
     }
     image = std::move(*loaded);
+    image->setSnapshot(snapshot);
     if (emulateLoader) {
       kraftwerk::EmulateOptions eo;
       eo.stopAt = stopAt;

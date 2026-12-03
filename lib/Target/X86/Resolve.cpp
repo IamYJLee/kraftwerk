@@ -22,6 +22,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "kraftwerk/Target/X86/Resolve.h"
+#include "kraftwerk/Target/X86/ImageMemory.h"
 #include "kraftwerk/Target/AArch64/Lifter.h"
 #ifdef KRAFTWERK_HAVE_ARM
 #include "kraftwerk/Target/ARM/Lifter.h"
@@ -69,6 +70,110 @@ std::optional<uint64_t> addrOf(Location loc) {
   if (n.getAsInteger(16, a))
     return std::nullopt;
   return a;
+}
+
+/// The offsets from the entry stack pointer that `v` can be (adds and
+/// subtractions of constants, merges through block arguments); nullopt if
+/// it is not such an address.
+std::optional<std::set<int64_t>> stackOffsets(Value v, unsigned spIdx,
+                                              llvm::DenseSet<Value> &seen) {
+  int64_t off = 0;
+  for (unsigned depth = 0; depth < 64; ++depth) {
+    APInt k;
+    if (auto add = v.getDefiningOp<arith::AddIOp>()) {
+      if (matchPattern(add.getRhs(), m_ConstantInt(&k)))
+        v = add.getLhs();
+      else if (matchPattern(add.getLhs(), m_ConstantInt(&k)))
+        v = add.getRhs();
+      else
+        return std::nullopt;
+      off += k.getSExtValue();
+      continue;
+    }
+    if (auto sub = v.getDefiningOp<arith::SubIOp>()) {
+      if (!matchPattern(sub.getRhs(), m_ConstantInt(&k)))
+        return std::nullopt;
+      off -= k.getSExtValue();
+      v = sub.getLhs();
+      continue;
+    }
+    auto arg = dyn_cast<BlockArgument>(v);
+    if (!arg)
+      return std::nullopt;
+    Block *blk = arg.getOwner();
+    if (blk->isEntryBlock()) {
+      if (arg.getArgNumber() != spIdx)
+        return std::nullopt;
+      return std::set<int64_t>{off};
+    }
+    if (!seen.insert(v).second)
+      return std::set<int64_t>{}; // a cycle adds no other offset
+    if (blk->hasNoPredecessors())
+      return std::nullopt;
+    std::set<int64_t> out;
+    for (auto it = blk->pred_begin(); it != blk->pred_end(); ++it) {
+      auto br = dyn_cast<BranchOpInterface>((*it)->getTerminator());
+      if (!br)
+        return std::nullopt;
+      Value in = br.getSuccessorOperands(it.getSuccessorIndex())[arg.getArgNumber()];
+      if (!in)
+        return std::nullopt;
+      auto sub = stackOffsets(in, spIdx, seen);
+      if (!sub)
+        return std::nullopt;
+      for (int64_t o : *sub)
+        out.insert(o + off);
+    }
+    return out;
+  }
+  return std::nullopt;
+}
+
+/// Does `v` depend on what a call (or a system call) produced?
+bool dependsOnCall(Value v) {
+  llvm::DenseSet<Value> seen;
+  SmallVector<Value> work{v};
+  while (!work.empty()) {
+    Value x = work.pop_back_val();
+    if (!seen.insert(x).second || seen.size() > 2000)
+      continue;
+    if (auto arg = dyn_cast<BlockArgument>(x)) {
+      Block *blk = arg.getOwner();
+      if (blk->isEntryBlock())
+        continue;
+      for (auto it = blk->pred_begin(); it != blk->pred_end(); ++it)
+        if (auto br = dyn_cast<BranchOpInterface>((*it)->getTerminator()))
+          if (Value in = br.getSuccessorOperands(it.getSuccessorIndex())
+                             [arg.getArgNumber()])
+            work.push_back(in);
+      continue;
+    }
+    Operation *d = x.getDefiningOp();
+    if (!d)
+      continue;
+    if (isa<mach::CallOp, mach::SyscallOp>(d))
+      return true;
+    for (Value o : d->getOperands())
+      work.push_back(o);
+  }
+  return false;
+}
+
+/// A return (not a jump through `ret`): it pops the caller's return address
+/// from the untouched slot at the entry stack pointer, or, where the stack
+/// pointer is not known (after a call in an exact lift), may do so. A
+/// computed target, a slot at another stack offset or a table entry is a
+/// jump.
+bool popsCallerSlot(Value target, unsigned spIdx) {
+  if (auto ext = target.getDefiningOp<arith::ExtUIOp>()) // 32-bit
+    target = ext.getIn();
+  auto ld = target.getDefiningOp<mach::LoadOp>();
+  if (!ld)
+    return false;
+  llvm::DenseSet<Value> seen;
+  if (auto offs = stackOffsets(ld.getAddr(), spIdx, seen))
+    return *offs == std::set<int64_t>{0};
+  return dependsOnCall(ld.getAddr());
 }
 
 std::optional<int64_t> constOf(Value v) {
@@ -324,9 +429,13 @@ private:
         (r.getUnsignedMax() - r.getUnsignedMin()).ugt(4096))
       return full;
     ConstantRange out = ConstantRange::getEmpty(w);
+    std::optional<ChainWrites> writes;
+    if (image.isSnapshot())
+      writes = writesOn(ld.getMem());
     for (uint64_t i = r.getUnsignedMin().getZExtValue();
          i <= r.getUnsignedMax().getZExtValue(); ++i) {
-      ArrayRef<uint8_t> bytes = image.readOnlyBytes(
+      ArrayRef<uint8_t> bytes = imageBytes(
+          image, writes ? &*writes : nullptr,
           uint64_t(a.c) + i * uint64_t(a.terms[0].second), w / 8);
       if (bytes.empty())
         return full;
@@ -767,8 +876,12 @@ public:
             add(out, k);
         return out.size() <= maxValues;
       }
+      std::optional<ChainWrites> writes;
+      if (image.isSnapshot())
+        writes = writesOn(ld.getMem());
       for (const APInt &a : get(ld.getAddr())) {
-        ArrayRef<uint8_t> bytes = image.readOnlyBytes(a.getZExtValue(), w / 8);
+        ArrayRef<uint8_t> bytes = imageBytes(
+            image, writes ? &*writes : nullptr, a.getZExtValue(), w / 8);
         if ((bytes.size() != w / 8 || w % 8) && partial)
           continue;
         if (bytes.size() != w / 8 || w % 8)
@@ -992,9 +1105,13 @@ public:
     auto [idx, scale] = a.terms[0];
     if (scale <= 0)
       return {};
+    std::optional<ChainWrites> writes;
+    if (image.isSnapshot())
+      writes = writesOn(ld.getMem());
     auto tableEntry = [&](uint64_t i) -> std::optional<uint64_t> {
       uint64_t addr = uint64_t(a.c) + i * uint64_t(scale);
-      ArrayRef<uint8_t> bytes = image.readOnlyBytes(addr, ew / 8);
+      ArrayRef<uint8_t> bytes =
+          imageBytes(image, writes ? &*writes : nullptr, addr, ew / 8);
       if (bytes.empty())
         return std::nullopt;
       uint64_t e = 0;
@@ -1587,8 +1704,10 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
     LiftOptions::Info info;
     opts.info = &info;
     opts.keepProvenStubs = true;
+    opts.retProbes = true; // returns as jumps until shown otherwise
     auto fn = liftForArch(*scratch, image, entry, name, opts);
     opts.keepProvenStubs = false;
+    opts.retProbes = false;
     opts.info = nullptr;
     if (failed(fn))
       return failure();
@@ -1618,8 +1737,13 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
     }
     llvm::DenseSet<Block *> live = reachable(*fn, forced);
     leftReachable = 0;
+    // (A return probe left unresolved is a return in the final lift.)
+    auto isRetProbe = [](Operation *op) {
+      return op->hasAttr("kraftwerk.ret");
+    };
     for (Block *blk : live)
-      if (isa<mach::JumpIndirectOp>(blk->getTerminator()))
+      if (isa<mach::JumpIndirectOp>(blk->getTerminator()) &&
+          !isRetProbe(blk->getTerminator()))
         ++leftReachable;
     RangeAnalysis ra(*fn, image);
     ValueSets vs(image);
@@ -1630,6 +1754,9 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
     }
     static const bool usePartial = !getenv("KRAFTWERK_NO_PARTIAL_VSA");
     std::set<uint64_t> completeNow;
+    // Returns that are jumps on this lift (decided per lift like complete
+    // target sets: an early lift may not know a call's stack effect yet).
+    std::set<uint64_t> retJumpsNow;
     for (Block *blk : live) {
       Operation *term = blk->getTerminator();
       auto at = addrOf(term->getLoc());
@@ -1680,8 +1807,32 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
               targets.push_back(t);
           isTable = !targets.empty();
         }
-      if (targets.empty())
+      // A return probe without a complete target set: a real return pops
+      // the untouched slot at the entry stack pointer (stack promotion
+      // forwards any store to it); anything else is a jump whose other
+      // targets are unknown, and stays one.
+      if (isRetProbe(jmp) && !isComplete) {
+        bool callerReturn = false;
+        if (const common::ArchInfo *ai = common::archOf(*fn))
+          callerReturn = popsCallerSlot(jmp.getTarget(), ai->spIdx);
+        if (getenv("KRAFTWERK_RESOLVE_TARGETS"))
+          llvm::errs() << "ret 0x" << llvm::utohexstr(*at)
+                       << (callerReturn ? ": returns to the caller\n"
+                                        : ": a jump\n");
+        if (!callerReturn) {
+          retJumpsNow.insert(*at);
+          ++leftReachable;
+        }
+      }
+      if (targets.empty()) {
+        if (getenv("KRAFTWERK_RESOLVE_TARGETS")) {
+          llvm::errs() << "unresolved " << (isRetProbe(jmp) ? "ret" : "jump")
+                       << " 0x" << llvm::utohexstr(*at) << ": ";
+          jmp.getTarget().print(llvm::errs());
+          llvm::errs() << "\n";
+        }
         continue;
+      }
       if (getenv("KRAFTWERK_RESOLVE_TARGETS")) {
         llvm::errs() << "targets 0x" << llvm::utohexstr(*at)
                      << (isComplete ? " complete" : isTable ? " table" : "")
@@ -1692,7 +1843,8 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
       }
       if (isComplete) {
         completeNow.insert(*at);
-        --leftReachable; // its default goes away in the final lift
+        if (!isRetProbe(jmp))
+          --leftReachable; // its default goes away in the final lift
       }
       auto &known = opts.indirectTargets[*at];
       bool added = false;
@@ -1730,6 +1882,7 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
           d(tAnalyze, std::chrono::steady_clock::now()));
     }
     complete = std::move(completeNow);
+    opts.retJumps = std::move(retJumpsNow); // only the final lift uses it
     // Opaque predicates: conditions that do not fold but are constant for
     // all inputs. The prover sees a copy with mach ops expanded into arith;
     // the copy keeps the block structure (no region simplification), so its

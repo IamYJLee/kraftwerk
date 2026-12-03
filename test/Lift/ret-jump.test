@@ -1,0 +1,33 @@
+# `ret` used as a jump (LiftOptions::retProbes, Resolve.cpp popsCallerSlot):
+# with --resolve, a ret whose popped address is computed continues there;
+# a real return stays a return; a jump through writable data resolves only
+# with --snapshot (BinaryImage::isSnapshot), and stays an explicit
+# unresolved jump (never a return) without it.
+# RUN: clang -c %S/../Inputs/ret-jump.s -o %t.o
+# RUN: ld.lld -static -e 0 %t.o -o %t
+
+# RUN: kraftwerk-lift %t --func=retchain --resolve --resolve-stats --abi=sysv --emit=llvm 2>&1 >/dev/null | FileCheck %s --check-prefix=CHAIN
+# CHAIN: 0 unresolved jumps
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --trials=100 --func=retchain --func=plain | FileCheck %s --check-prefix=DIFF
+# DIFF: PASS retchain
+# DIFF: PASS plain
+
+# RUN: kraftwerk-lift %t --func=retchain --resolve --abi=sysv --emit=llvm | FileCheck %s --check-prefix=CHAINIR
+# CHAINIR: define {{.*}}@retchain(
+# CHAINIR-NOT: switch
+# CHAINIR: %[[D:.*]] = add i64 %[[X:.*]], %[[X]]
+# CHAINIR: add i64 %[[D]], 1
+
+# RUN: kraftwerk-lift %t --func=snapjump --resolve --resolve-stats --abi=sysv --emit=llvm 2>&1 >/dev/null | FileCheck %s --check-prefix=NOSNAPSTATS
+# NOSNAPSTATS: 1 unresolved jumps
+# RUN: kraftwerk-lift %t --func=snapjump --resolve --abi=sysv --emit=mach -O | FileCheck %s --check-prefix=NOSNAP
+# NOSNAP: mach.jump_indirect
+# NOSNAP-NOT: return
+# RUN: kraftwerk-lift %t --snapshot --func=snapjump --resolve --resolve-stats --abi=sysv --emit=llvm 2>&1 >/dev/null | FileCheck %s --check-prefix=SNAPSTATS
+# SNAPSTATS: 0 unresolved jumps
+# RUN: kraftwerk-lift %t --snapshot --func=snapjump --resolve --abi=sysv --emit=llvm | FileCheck %s --check-prefix=SNAP
+# SNAP: add i64 %{{.*}}, 7
+
+# RUN: kraftwerk-lift %t --func=plain --resolve --abi=sysv --emit=mach -O | FileCheck %s --check-prefix=PLAIN
+# PLAIN-NOT: jump_indirect
+# PLAIN: return

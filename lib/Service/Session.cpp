@@ -1,6 +1,7 @@
 //===- Session.cpp - A loaded binary for the UI and the agent -------------===//
 
 #include "kraftwerk/Service/Session.h"
+#include <atomic>
 #include "llvm/Support/FileSystem.h"
 #include "kraftwerk/Service/Prototypes.h"
 #include "kraftwerk/Target/X86/Lifter.h"
@@ -48,6 +49,9 @@ unsigned win32ImportPops(llvm::StringRef import) {
 }
 } // namespace
 
+static std::atomic<bool> openAsSnapshot{false};
+void Session::setOpenAsSnapshot(bool v) { openAsSnapshot = v; }
+
 llvm::Expected<std::unique_ptr<Session>>
 Session::open(const std::string &path) {
   static std::once_flag popsOnce;
@@ -64,6 +68,8 @@ Session::open(const std::string &path) {
         "only x86-64, i386 and AArch64 binaries are supported");
   std::unique_ptr<Session> s(new Session());
   s->filePath = path;
+  s->snapshotOpen = openAsSnapshot;
+  img->setSnapshot(openAsSnapshot);
   if (auto buf = llvm::MemoryBuffer::getFile(path, /*IsText=*/false,
                                              /*RequiresNullTerminator=*/false))
     s->pe = (*buf)->getBufferSize() > 2 && (*buf)->getBuffer().starts_with("MZ");

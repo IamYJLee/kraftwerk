@@ -74,6 +74,11 @@ static llvm::cl::opt<std::string> oneToolArgs(
 static llvm::cl::opt<std::string> oneCfg(
     "cfg", llvm::cl::desc("print the graph view's basic blocks of this "
                           "function (address or name) as JSON and exit"));
+static llvm::cl::opt<bool> snapshotOpt(
+    "snapshot",
+    llvm::cl::desc("treat binaries as memory snapshots (dumps): memory a "
+                   "function does not write keeps the image's bytes, "
+                   "writable or not"));
 static llvm::cl::opt<bool> oneCfgResolve(
     "cfg-resolve", llvm::cl::desc("with --cfg: lift with resolution first "
                                   "and include its decisions"));
@@ -2861,6 +2866,7 @@ int main(int argc, char **argv) {
   llvm::cl::ParseCommandLineOptions(
       argc, argv, kraftwerk::withCopyright("Kraftwerk Studio server\n").c_str());
   initializeLiftPipeline();
+  service::Session::setOpenAsSnapshot(snapshotOpt);
   state.agent.endpoint = llmEndpoint;
   state.agent.model = llmModel;
 

@@ -1,0 +1,38 @@
+# REQUIRES: simba
+# The proof cache (lib/MBA/ProveCondition.cpp): training on opaque.c writes
+# exact entries and generalized ones (x*(x+K) is even for odd K; x*x !=
+# K*y*y - L for K = 3, L = 1 mod 4); a second lift answers from the cache;
+# variants with other constants are answered when an entry covers them and
+# proven by Z3 otherwise; and the lifts that used cached verdicts still run
+# like the native code.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/opaque.c -o %t
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/opaque-variants.c -o %t.var
+# RUN: rm -f %t.tsv %t.log %t.miss.log
+
+# Training.
+# RUN: env KRAFTWERK_PROOF_CACHE=%t.tsv KRAFTWERK_PROOF_TRAIN=1 kraftwerk-lift %t --func=opaque_even --resolve --mba --abi=sysv --emit=llvm > /dev/null
+# RUN: env KRAFTWERK_PROOF_CACHE=%t.tsv KRAFTWERK_PROOF_TRAIN=1 kraftwerk-lift %t --func=opaque_square --resolve --mba --abi=sysv --emit=llvm > /dev/null
+# RUN: FileCheck %s --check-prefix=TRAINED < %t.tsv
+# TRAINED-DAG: E	const	{{[0-9a-f]+}}	F
+# TRAINED-DAG: G	const	{{[0-9a-f]+}}	3	64/1:1,{{.*}}	F
+# TRAINED-DAG: G	const	{{[0-9a-f]+}}	2	64/3:3,64/3:1	F
+
+# Answered from the cache: the same functions, and the covered variants.
+# RUN: env KRAFTWERK_PROOF_CACHE=%t.tsv KRAFTWERK_PROVE_LOG=%t.log kraftwerk-lift %t --func=opaque_even --resolve --mba --abi=sysv --emit=llvm > /dev/null
+# RUN: env KRAFTWERK_PROOF_CACHE=%t.tsv KRAFTWERK_PROVE_LOG=%t.log kraftwerk-lift %t.var --func=opaque_even3 --resolve --mba --abi=sysv --emit=llvm > /dev/null
+# RUN: env KRAFTWERK_PROOF_CACHE=%t.tsv KRAFTWERK_PROVE_LOG=%t.log kraftwerk-lift %t.var --func=opaque_square11 --resolve --mba --abi=sysv --emit=llvm > /dev/null
+# RUN: env KRAFTWERK_PROOF_CACHE=%t.tsv KRAFTWERK_PROVE_LOG=%t.miss.log kraftwerk-lift %t.var --func=not_opaque_even2 --resolve --mba --abi=sysv --emit=llvm > /dev/null
+# RUN: cut -f1,6 %t.log | FileCheck %s --check-prefix=HITS
+# RUN: cut -f1,6 %t.miss.log | FileCheck %s --check-prefix=MISS
+# Every request of the first three lifts is a hit (opaque_even and
+# opaque_even3 share one site address, opaque_square11 its own).
+# HITS-NOT: {{differs|proven|z3}}
+# HITS: const	cache-hit
+# HITS-NOT: {{differs|proven|z3}}
+# MISS-NOT: cache-hit
+# MISS: const	differs
+
+# RUN: env KRAFTWERK_PROOF_CACHE=%t.tsv kraftwerk-difftest %t.var --abi=sysv --resolve --mba --trials=200 --func=opaque_even3 --func=opaque_square11 --func=not_opaque_even2 | FileCheck %s --check-prefix=DIFF
+# DIFF: PASS opaque_even3
+# DIFF: PASS opaque_square11
+# DIFF: PASS not_opaque_even2

@@ -997,6 +997,16 @@ ArrayRef<uint8_t> BinaryImage::readOnlyBytes(uint64_t addr,
   return ArrayRef<uint8_t>(s->bytes).slice(addr - s->addr, size);
 }
 
+ArrayRef<uint8_t> BinaryImage::mappedBytes(uint64_t addr, size_t size) const {
+  const Segment *s = segmentFor(addr);
+  if (!s || addr - s->addr + size > s->bytes.size())
+    return {};
+  auto it = imports.upper_bound(addr + size - 1);
+  if (it != imports.begin() && std::prev(it)->first + 8 > addr)
+    return {};
+  return ArrayRef<uint8_t>(s->bytes).slice(addr - s->addr, size);
+}
+
 void BinaryImage::writeBytes(uint64_t addr, ArrayRef<uint8_t> bytes) {
   for (Segment &s : segs) {
     uint64_t lo = std::max(addr, s.addr);
