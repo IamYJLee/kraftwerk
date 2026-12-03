@@ -18,6 +18,10 @@ if(NOT zydis_FOUND)
   FetchContent_MakeAvailable(zydis)
   set_target_properties(Zydis Zycore PROPERTIES POSITION_INDEPENDENT_CODE ON)
   add_library(Zydis::Zydis ALIAS Zydis)
+  # add_mlir_library builds obj.* targets that do not inherit
+  # INTERFACE_COMPILE_DEFINITIONS from LINK_LIBS; tell Windows headers Zydis
+  # is linked statically so symbols are not marked dllimport.
+  add_compile_definitions(ZYDIS_STATIC_BUILD ZYCORE_STATIC_BUILD)
 endif()
 
 # Unicorn and SQLite: pkg-config where there is one (Linux); otherwise

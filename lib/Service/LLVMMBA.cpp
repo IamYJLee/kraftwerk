@@ -608,7 +608,7 @@ std::optional<Form> fit(const Cone &c, llvm::Instruction *root) {
     auto fz = f(z);
     if (!fz)
       return std::nullopt;
-    Form form{Form::LinearN, APInt(), APInt(), APInt(), *fz};
+    Form form{Form::LinearN, APInt(), APInt(), APInt(), *fz, ""};
     std::string text;
     for (unsigned k = 0; k < n; ++k) {
       std::vector<APInt> e = z;

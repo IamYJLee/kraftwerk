@@ -9,6 +9,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <chrono>
 #include <mutex>
 #include <unordered_map>
 #include "kraftwerk/MBA/MBA.h"
@@ -20,6 +21,7 @@
 #include "mlir/Pass/Pass.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/Support/FormatVariadic.h"
 
 #include "simba/Core.h"
 
@@ -329,14 +331,39 @@ struct SimplifyMBAPass
                         (opts.requireProof ? "p:" : "s:") + e.str();
       simba::Result r;
       if (!cachedResult(key, r)) {
+        // KRAFTWERK_MBA_SLOW=MS: report expressions that take longer than
+        // MS milliseconds, with the time of each step.
+        static const long slowMs = [] {
+          const char *v = getenv("KRAFTWERK_MBA_SLOW");
+          return v ? std::atol(v) : -1L;
+        }();
+        using Clock = std::chrono::steady_clock;
+        auto t0 = Clock::now();
+        auto ms = [](Clock::time_point a, Clock::time_point b) {
+          return std::chrono::duration<double, std::milli>(b - a).count();
+        };
         // Linear MBAs come back exact by construction; anything else is
         // proven with Z3 before it is used.
         r = simba::simplify(e);
+        auto t1 = Clock::now(), t2 = t1, t3 = t1;
         if (r.status == simba::Status::Simplified &&
             r.guarantee == simba::Guarantee::Sampled && opts.requireProof) {
-          simba::Options prove;
-          prove.prove = true;
-          r = simba::simplify(e, prove);
+          // Linear MBAs with constants inside the bitwise parts are decided
+          // exactly without a solver (simba::decideLinearEquivalence); the
+          // rest is proven by simplifying again with Z3.
+          if (auto same = simba::decideLinearEquivalence(e, r.expr)) {
+            if (*same) {
+              r.guarantee = simba::Guarantee::Proven;
+            } else {
+              r.status = simba::Status::Invalid;
+              r.guarantee = simba::Guarantee::None;
+            }
+          } else {
+            simba::Options prove;
+            prove.prove = true;
+            r = simba::simplify(e, prove);
+          }
+          t2 = Clock::now();
         }
         // SiMBA's general route works up to 16 bits. For wider slices,
         // simplify at 16 bits and keep the candidate only if it is proven
@@ -352,6 +379,20 @@ struct SimplifyMBAPass
               r.expr = wide;
             }
           }
+          t3 = Clock::now();
+        }
+        if (slowMs >= 0 && ms(t0, Clock::now()) >= double(slowMs)) {
+          std::string at;
+          llvm::raw_string_ostream os(at);
+          op->getLoc().print(os);
+          llvm::errs() << llvm::formatv(
+              "mba slow {0:f1} ms (simplify {1:f1}, prove {2:f1}, 16-bit "
+              "route {3:f1}) {4} i{5} {6} nodes, {7}: {8}\n",
+              ms(t0, Clock::now()), ms(t0, t1),
+              t2 > t1 ? ms(t1, t2) : 0.0, t3 > t1 ? ms(std::max(t1, t2), t3) : 0.0,
+              at, t.getWidth(), before,
+              r.status == simba::Status::Simplified ? "simplified" : "not simplified",
+              e.str().substr(0, 300));
         }
         storeResult(key, r);
       }
@@ -433,6 +474,34 @@ struct SimplifyMBAPass
   SimplifyStats *stats = nullptr;
 };
 
+/// Tests decideLinearEquivalence: for each function returning two integers
+/// of one type, a remark "linear: equal", "linear: different" or "linear:
+/// undecided" on its return.
+struct TestLinearMBAPass
+    : PassWrapper<TestLinearMBAPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(TestLinearMBAPass)
+  StringRef getArgument() const override { return "test-linear-mba"; }
+  StringRef getDescription() const override {
+    return "Decide whether a function's two results are equal linear MBAs";
+  }
+  void runOnOperation() override {
+    getOperation().walk([](func::ReturnOp ret) {
+      if (ret.getNumOperands() != 2 ||
+          ret.getOperand(0).getType() != ret.getOperand(1).getType())
+        return;
+      auto t = dyn_cast<IntegerType>(ret.getOperand(0).getType());
+      if (!t)
+        return;
+      Converter conv(t.getWidth(), 1000);
+      simba::Expr a = conv.convert(ret.getOperand(0));
+      simba::Expr b = conv.convert(ret.getOperand(1));
+      auto v = simba::decideLinearEquivalence(a, b);
+      ret.emitRemark() << "linear: "
+                       << (!v ? "undecided" : *v ? "equal" : "different");
+    });
+  }
+};
+
 } // namespace
 
 std::unique_ptr<Pass>
@@ -441,4 +510,7 @@ kraftwerk::mba::createSimplifyMBAPass(const SimplifyOptions &options,
   return std::make_unique<SimplifyMBAPass>(options, stats);
 }
 
-void kraftwerk::mba::registerMBAPasses() { PassRegistration<SimplifyMBAPass>(); }
+void kraftwerk::mba::registerMBAPasses() {
+  PassRegistration<SimplifyMBAPass>();
+  PassRegistration<TestLinearMBAPass>();
+}

@@ -74,6 +74,46 @@
   --danger: #c00000; --ok: #008000; --warn: #a06000;
 }
 
+/* Starfield: deep indigo terminal with a twinkling star field, lavender
+   types, gold numbers, teal addresses, pink accents (decor at the end). */
+[data-theme='starfield'] {
+  --bg: #110c1c; --bg2: #1a1326; --bg3: #241a33; --bg-input: #0e0a17;
+  --fg: #ecdcec; --fg-dim: #8c7fa0; --border: #3a2c4c; --accent: #f2668f;
+  --sel: #3a2550; --cur: #1f1630; --hl: rgba(232, 192, 112, 0.18);
+  --addr: #5cc8c4; --bytes: #6e6280; --mnemonic: #c49cf0; --jump: #f2668f;
+  --call: #f0a0d8; --reg: #ecdcec; --num: #e8c070; --str: #a6e3c8;
+  --comment: #7c6f93; --label: #e8c070; --keyword: #c49cf0; --type: #c49cf0;
+  --op: #c49cf0; --func: #f0d8f0; --value: #ecdcec; --punct: #a898bc;
+  --danger: #ff5c7a; --ok: #5cc8c4; --warn: #e8c070;
+}
+/* Cyberpunk: salmon-red UI text on near black, cyan data, yellow accents,
+   chamfered corners and faint scanlines (decor at the end). */
+[data-theme='cyberpunk'] {
+  --bg: #0b0c10; --bg2: #12131a; --bg3: #1b1d27; --bg-input: #07080b;
+  --fg: #ff7a6e; --fg-dim: #9a4a45; --border: #5c2228; --accent: #fcee0a;
+  --sel: #0f3d44; --cur: #1a1216; --hl: rgba(252, 238, 10, 0.16);
+  --addr: #5ef6ff; --bytes: #7a4a48; --mnemonic: #5ef6ff; --jump: #fcee0a;
+  --call: #ff4fd8; --reg: #ffb0a8; --num: #fcee0a; --str: #37f2a0;
+  --comment: #7a5552; --label: #fcee0a; --keyword: #5ef6ff; --type: #5ef6ff;
+  --op: #5ef6ff; --func: #f8f2e0; --value: #ff7a6e; --punct: #b05a54;
+  --danger: #ff003c; --ok: #37f2a0; --warn: #fcee0a;
+}
+/* SoftICE: a DOS text-mode debugger, the 16 VGA colors on black, square
+   and flat, monospace everywhere, the cursor line in blue (decor at the
+   end). */
+[data-theme='softice'] {
+  --bg: #000000; --bg2: #000000; --bg3: #0000aa; --bg-input: #000000;
+  --fg: #aaaaaa; --fg-dim: #7a7a7a; --border: #00aaaa; --accent: #ffff55;
+  --sel: #0000aa; --cur: #000055; --hl: rgba(0, 170, 170, 0.35);
+  --addr: #55ffff; --bytes: #aaaaaa; --mnemonic: #ffffff; --jump: #ffff55;
+  --call: #ff55ff; --reg: #55ff55; --num: #55ffff; --str: #ffff55;
+  --comment: #00aa00; --label: #ffff55; --keyword: #ffffff; --type: #55ffff;
+  --op: #ffffff; --func: #55ff55; --value: #aaaaaa; --punct: #aaaaaa;
+  --danger: #ff5555; --ok: #55ff55; --warn: #ffff55;
+  --font-mono: 'Px437 IBM VGA 8x16', 'Perfect DOS VGA 437', 'Fixedsys Excelsior',
+    'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+}
+
 * { box-sizing: border-box; }
 html, body, #root { height: 100%; margin: 0; }
 body {
@@ -381,3 +421,140 @@ input[type='checkbox'] { accent-color: var(--accent); }
 .imp-proto { color: var(--type, var(--fg-dim)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .imp-name.imp-cxx { max-width: none; white-space: nowrap; }
 .lift-opts { color: var(--accent); font-size: 11px; margin-left: 10px; border: 1px solid var(--border); border-radius: 3px; padding: 0 5px; }
+
+/* ===== Theme decor beyond colors ===== */
+
+/* Starfield */
+[data-theme='starfield'] body { font-family: var(--font-mono); font-size: 12.5px; }
+[data-theme='starfield'] .toolbar {
+  border-bottom: 2px solid transparent;
+  border-image: repeating-linear-gradient(90deg,
+    #f2668f 0 38px, transparent 38px 46px, #e8c070 46px 66px, transparent 66px 74px,
+    #5cc8c4 74px 116px, transparent 116px 124px, #c49cf0 124px 146px, transparent 146px 154px) 2;
+}
+[data-theme='starfield'] .splash,
+[data-theme='starfield'] .welcome {
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(1.5px 1.5px at 17px 23px, rgba(236, 220, 236, 0.75), transparent 70%),
+    radial-gradient(1px 1px at 91px 71px, rgba(236, 220, 236, 0.60), transparent 70%),
+    radial-gradient(1.5px 1.5px at 143px 13px, rgba(236, 220, 236, 0.65), transparent 70%),
+    radial-gradient(1px 1px at 41px 137px, rgba(236, 220, 236, 0.55), transparent 70%),
+    radial-gradient(2px 2px at 203px 157px, rgba(236, 220, 236, 0.70), transparent 70%),
+    radial-gradient(1px 1px at 113px 199px, rgba(236, 220, 236, 0.60), transparent 70%);
+  background-size: 229px 211px;
+}
+/* The graph's sky: two tiled star layers drifting left at different speeds
+   (parallax), each one tile wider than the view and moved by exactly one
+   tile per cycle, so the loop is seamless. Transforms only: the compositor
+   moves them without repainting the graph. The far layer carries the
+   colored sparkles, which also twinkle. */
+[data-theme='starfield'] .graph-host { background: var(--bg); }
+[data-theme='starfield'] .graph-host::before,
+[data-theme='starfield'] .graph-host::after {
+  content: ''; position: absolute; top: 0; bottom: 0; left: 0;
+  pointer-events: none; z-index: 0; will-change: transform;
+}
+[data-theme='starfield'] .graph-host::before {
+  right: -460px;
+  background-image:
+    radial-gradient(1px 1px at 31px 57px, rgba(236, 220, 236, 0.40), transparent 70%),
+    radial-gradient(1px 1px at 157px 211px, rgba(236, 220, 236, 0.35), transparent 70%),
+    radial-gradient(1px 1px at 293px 89px, rgba(236, 220, 236, 0.40), transparent 70%),
+    radial-gradient(1px 1px at 401px 331px, rgba(236, 220, 236, 0.35), transparent 70%),
+    radial-gradient(1px 1px at 223px 389px, rgba(236, 220, 236, 0.30), transparent 70%),
+    radial-gradient(3px 3px at 61px 97px, #5cc8c4, transparent 70%),
+    radial-gradient(3px 3px at 331px 173px, #f2668f, transparent 70%),
+    radial-gradient(3px 3px at 173px 331px, #e8c070, transparent 70%),
+    radial-gradient(3px 3px at 409px 359px, #c49cf0, transparent 70%),
+    radial-gradient(3px 3px at 251px 37px, #e8c070, transparent 70%);
+  background-size: 460px 423px;
+  animation: kw-drift-far 80s linear infinite, kw-twinkle 4.5s ease-in-out infinite alternate;
+}
+[data-theme='starfield'] .graph-host::after {
+  right: -229px;
+  background-image:
+    radial-gradient(1.5px 1.5px at 17px 23px, rgba(236, 220, 236, 0.75), transparent 70%),
+    radial-gradient(1px 1px at 91px 71px, rgba(236, 220, 236, 0.60), transparent 70%),
+    radial-gradient(1.5px 1.5px at 143px 13px, rgba(236, 220, 236, 0.65), transparent 70%),
+    radial-gradient(1px 1px at 41px 137px, rgba(236, 220, 236, 0.55), transparent 70%),
+    radial-gradient(2px 2px at 203px 157px, rgba(236, 220, 236, 0.70), transparent 70%),
+    radial-gradient(1px 1px at 113px 199px, rgba(236, 220, 236, 0.60), transparent 70%),
+    radial-gradient(1px 1px at 181px 97px, rgba(236, 220, 236, 0.50), transparent 70%),
+    radial-gradient(1.5px 1.5px at 67px 181px, rgba(236, 220, 236, 0.60), transparent 70%);
+  background-size: 229px 211px;
+  animation: kw-drift-near 18s linear infinite;
+}
+[data-theme='starfield'] .graph-host > svg { position: relative; z-index: 1; }
+@keyframes kw-drift-far { to { transform: translateX(-460px); } }
+@keyframes kw-drift-near { to { transform: translateX(-229px); } }
+@keyframes kw-twinkle { 0% { opacity: 0.35; } 50% { opacity: 1; } 100% { opacity: 0.55; } }
+@media (prefers-reduced-motion: reduce) {
+  [data-theme='starfield'] .graph-host::before,
+  [data-theme='starfield'] .graph-host::after { animation: none; }
+}
+[data-theme='starfield'] .gnode { background: rgba(26, 19, 38, 0.92); border-radius: 2px; }
+[data-theme='starfield'] .gnode .ghead { color: var(--fg-dim); font-weight: 400; }
+[data-theme='starfield'] .gnode.current {
+  border-color: var(--label); box-shadow: 0 0 0 1px var(--label), 0 0 14px rgba(232, 192, 112, 0.25);
+}
+[data-theme='starfield'] .gnode.current .ghead { color: var(--label); }
+[data-theme='starfield'] .statusbar { color: var(--fg-dim); }
+
+/* Cyberpunk */
+[data-theme='cyberpunk'] body { letter-spacing: 0.02em; }
+[data-theme='cyberpunk'] body::after {
+  content: ''; position: fixed; inset: 0; pointer-events: none; z-index: 10000;
+  background: repeating-linear-gradient(0deg, rgba(0, 0, 0, 0.22) 0 1px, transparent 1px 3px);
+}
+[data-theme='cyberpunk'] .toolbar {
+  border-bottom: 1px solid var(--accent); box-shadow: 0 1px 8px rgba(252, 238, 10, 0.18);
+}
+[data-theme='cyberpunk'] .pane-header,
+[data-theme='cyberpunk'] .dockview-theme-kw .dv-tab,
+[data-theme='cyberpunk'] .xhead { text-transform: uppercase; letter-spacing: 0.08em; }
+[data-theme='cyberpunk'] .dockview-theme-kw .dv-tab.dv-active-tab {
+  box-shadow: inset 0 -2px 0 var(--accent); color: var(--accent);
+}
+[data-theme='cyberpunk'] .btn,
+[data-theme='cyberpunk'] .gnode,
+[data-theme='cyberpunk'] .modal,
+[data-theme='cyberpunk'] .toolcard,
+[data-theme='cyberpunk'] .msg.user {
+  border-radius: 0;
+  clip-path: polygon(0 0, calc(100% - 9px) 0, 100% 9px, 100% 100%, 9px 100%, 0 calc(100% - 9px));
+}
+[data-theme='cyberpunk'] .btn.primary { color: #0b0c10; }
+[data-theme='cyberpunk'] .graph-host {
+  background-color: var(--bg);
+  background-image:
+    linear-gradient(rgba(255, 122, 110, 0.06) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 122, 110, 0.06) 1px, transparent 1px);
+  background-size: 40px 40px;
+}
+[data-theme='cyberpunk'] .gnode { border-color: var(--border); }
+[data-theme='cyberpunk'] .gnode .ghead { color: var(--addr); text-shadow: 0 0 6px rgba(94, 246, 255, 0.45); }
+[data-theme='cyberpunk'] .gnode.current { border-color: var(--accent); box-shadow: none; background: #17160a; }
+[data-theme='cyberpunk'] .d-mn { text-shadow: 0 0 5px rgba(94, 246, 255, 0.35); }
+[data-theme='cyberpunk'] .splash-name,
+[data-theme='cyberpunk'] .toolbar .brand { color: var(--accent); text-shadow: 0 0 10px rgba(252, 238, 10, 0.4); }
+
+/* SoftICE */
+[data-theme='softice'] body { font-family: var(--font-mono); font-size: 13px; }
+[data-theme='softice'] *,
+[data-theme='softice'] *::before,
+[data-theme='softice'] *::after { border-radius: 0 !important; box-shadow: none !important; text-shadow: none !important; }
+[data-theme='softice'] .toolbar { background: #000000; border-bottom: 1px solid var(--border); }
+[data-theme='softice'] .statusbar { background: #00aaaa; color: #000000; }
+[data-theme='softice'] .statusbar .copyright,
+[data-theme='softice'] .statusbar .addr-link { color: #000000; }
+[data-theme='softice'] .pane-header { background: #000000; border-bottom: 1px dashed var(--border); }
+[data-theme='softice'] .dockview-theme-kw .dv-tab.dv-active-tab { background: #aaaaaa; color: #000000; }
+[data-theme='softice'] .vrow.cursor,
+[data-theme='softice'] .gnode .gline.cursor { background: #0000aa; color: #ffffff; }
+[data-theme='softice'] .btn { background: #000000; border-color: #aaaaaa; }
+[data-theme='softice'] .btn.primary { background: #00aaaa; color: #000000; border-color: #00aaaa; }
+[data-theme='softice'] .gnode { background: #000000; border-color: #aaaaaa; }
+[data-theme='softice'] .gnode .ghead { color: #55ffff; font-weight: 400; }
+[data-theme='softice'] .gnode.current { border-color: #ffff55; }
+[data-theme='softice'] .cm-host .cm-gutters { background: #000000; border-right: 1px solid var(--border); }

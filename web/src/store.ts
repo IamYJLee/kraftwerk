@@ -9,7 +9,8 @@ import {
 import { loadDexSession, refreshDexAnnotations } from './components/DexPanes';
 
 export type ThemeName =
-  | 'dark' | 'light' | 'solarized-dark' | 'solarized-light' | 'nord' | 'monokai' | 'classic';
+  | 'dark' | 'light' | 'solarized-dark' | 'solarized-light' | 'nord' | 'monokai' | 'classic'
+  | 'starfield' | 'cyberpunk' | 'softice';
 
 export const THEMES: { id: ThemeName; label: string }[] = [
   { id: 'dark', label: 'Dark' },
@@ -19,6 +20,9 @@ export const THEMES: { id: ThemeName; label: string }[] = [
   { id: 'nord', label: 'Nord' },
   { id: 'monokai', label: 'Monokai' },
   { id: 'classic', label: 'Classic light' },
+  { id: 'starfield', label: 'Starfield' },
+  { id: 'cyberpunk', label: 'Cyberpunk' },
+  { id: 'softice', label: 'SoftICE' },
 ];
 
 export interface ChatMessage {

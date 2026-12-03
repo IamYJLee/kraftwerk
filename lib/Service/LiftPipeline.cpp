@@ -2654,7 +2654,6 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
             calls.push_back(c);
   unsigned rewritten = 0;
   llvm::LLVMContext &ctx = m.getContext();
-  llvm::Type *i64 = llvm::Type::getInt64Ty(ctx);
   for (llvm::CallInst *c : calls) {
     bool ok = c->getType()->isStructTy();
     for (llvm::User *u : c->users())

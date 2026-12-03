@@ -3,7 +3,7 @@ import { useEffect, useRef } from 'react';
 import { DockviewReact, type DockviewApi, type DockviewReadyEvent, type IDockviewPanelProps } from 'dockview';
 import { api, big, hex } from './api';
 import {
-  applyTheme, getState, goBack, goForward, liftCurrent, loadSession, setPaneFocus, setState, useStore, displayName, pollAnalysis, openFunction, setLiftOptions,
+  THEMES, type ThemeName, applyTheme, getState, goBack, goForward, liftCurrent, loadSession, setPaneFocus, setState, useStore, displayName, pollAnalysis, openFunction, setLiftOptions,
 } from './store';
 import { Toolbar } from './components/Toolbar';
 import { FunctionsPane } from './components/FunctionsPane';
@@ -99,7 +99,7 @@ function defaultLayout(a: DockviewApi) {
 /** Deep links: ?fn=ADDR opens a function (and lifts it); view=c|mach|llvm|
  *  llvmOpt|asm picks the output tab, graph=1 shows the graph, show=ID,ID
  *  brings panes to the front (patch, jobs, xrefs, ...); abi=, resolve=,
- *  mba= set the lift options first. */
+ *  mba= set the lift options first. theme=ID is applied at startup. */
 function openDeepLink() {
   const q = new URLSearchParams(location.search);
   const opts: Record<string, unknown> = {};
@@ -127,7 +127,9 @@ export function App() {
   const theme = useStore((s) => s.theme);
 
   useEffect(() => {
-    applyTheme(theme);
+    // ?theme=ID picks a theme (and remembers it, like the toolbar does).
+    const linked = new URLSearchParams(location.search).get('theme');
+    applyTheme(THEMES.some((t) => t.id === linked) ? (linked as ThemeName) : theme);
     api.state().then(async (r) => {
       setState({ agent: r.agent });
       if (r.session) { await loadSession(r.session); pollAnalysis(); openDeepLink(); }
