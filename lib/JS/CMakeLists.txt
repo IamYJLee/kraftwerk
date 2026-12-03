@@ -1,6 +1,7 @@
 set(LLVM_LINK_COMPONENTS Support)
 add_llvm_library(KraftwerkJS PARTIAL_SOURCES_INTENDED
   AST.cpp
+  Bundles.cpp
   Parser.cpp
   Scope.cpp
   Printer.cpp
@@ -21,6 +22,8 @@ if(KRAFTWERK_HAVE_SIMBA)
 endif()
 add_llvm_library(KraftwerkJSDeobfuscate PARTIAL_SOURCES_INTENDED
   Deobfuscate.cpp
+  SSA.cpp
+  VMDevirt.cpp
 
   DEPENDS
   MLIRJSOpsIncGen
@@ -28,7 +31,9 @@ add_llvm_library(KraftwerkJSDeobfuscate PARTIAL_SOURCES_INTENDED
   LINK_LIBS
   KraftwerkJS
   KraftwerkJSDialect
+  KraftwerkVMDialect
   MLIRArithDialect
+  MLIRControlFlowDialect
   MLIRIR
   MLIRFuncDialect
   MLIRPass

@@ -2754,6 +2754,17 @@ void addRoutes(httplib::Server &svr) {
       arr.push_back(json::Object{{"value", u8(s.value)}, {"line", int64_t(s.line)}});
     sendJson(res, std::move(arr));
   });
+  svr.Get("/api/js/libraries", [](const httplib::Request &req, httplib::Response &res) {
+    auto j = state.currentJs();
+    if (!j)
+      return sendError(res, "no JavaScript file is open", 409);
+    if (req.has_param("deobf"))
+      j->setDeobfuscated(req.get_param_value("deobf") == "1");
+    json::Array arr;
+    for (const auto &m : j->libraries())
+      arr.push_back(json::Object{{"kind", u8(m.kind)}, {"name", u8(m.name)}, {"detail", u8(m.detail)}});
+    sendJson(res, std::move(arr));
+  });
   svr.Post("/api/js/comment", [](const httplib::Request &req, httplib::Response &res) {
     auto j = state.currentJs();
     if (!j)

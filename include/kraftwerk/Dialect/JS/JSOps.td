@@ -101,4 +101,86 @@ def JS_ConditionalOp : JS_Op<"conditional"> {
   let hasFolder = 1;
 }
 
+def JS_ToBoolOp : JS_Op<"to_bool", [Pure]> {
+  let summary = "ECMAScript ToBoolean (!js.value -> i1) for cf.cond_br";
+  let arguments = (ins JS_Value:$value);
+  let results = (outs I1:$result);
+  let assemblyFormat = "$value attr-dict";
+  let hasFolder = 1;
+}
+
+def JS_EnvGetOp : JS_Op<"env_get"> {
+  let summary = "read a captured or global variable from the environment";
+  let arguments = (ins StrAttr:$name);
+  let results = (outs JS_Value:$result);
+  let assemblyFormat = "$name attr-dict";
+}
+
+def JS_EnvSetOp : JS_Op<"env_set"> {
+  let summary = "write a captured or global variable in the environment";
+  let arguments = (ins StrAttr:$name, JS_Value:$value);
+  let assemblyFormat = "$name `,` $value attr-dict";
+}
+
+def JS_GetPropOp : JS_Op<"get_prop"> {
+  let summary = "property read object[key]";
+  let arguments = (ins JS_Value:$object, JS_Value:$key);
+  let results = (outs JS_Value:$result);
+  let assemblyFormat = "$object `[` $key `]` attr-dict";
+}
+
+def JS_SetPropOp : JS_Op<"set_prop"> {
+  let summary = "property write object[key] = value";
+  let arguments = (ins JS_Value:$object, JS_Value:$key, JS_Value:$value);
+  let assemblyFormat = "$object `[` $key `]` `=` $value attr-dict";
+}
+
+def JS_DeletePropOp : JS_Op<"delete_prop"> {
+  let summary = "delete object[key]";
+  let arguments = (ins JS_Value:$object, JS_Value:$key);
+  let results = (outs JS_Value:$result);
+  let assemblyFormat = "$object `[` $key `]` attr-dict";
+}
+
+def JS_ObjectOp : JS_Op<"object", [Pure]> {
+  let summary = "fresh object literal from alternating key/value operands";
+  let arguments = (ins Variadic<JS_Value>:$kv);
+  let results = (outs JS_Value:$result);
+  let assemblyFormat = "`(` $kv `)` attr-dict";
+}
+
+def JS_ArrayOp : JS_Op<"array", [Pure]> {
+  let summary = "fresh array literal";
+  let arguments = (ins Variadic<JS_Value>:$elements);
+  let results = (outs JS_Value:$result);
+  let assemblyFormat = "`(` $elements `)` attr-dict";
+}
+
+def JS_ClosureOp : JS_Op<"closure", [Pure]> {
+  let summary = "closure referencing a function";
+  let arguments = (ins StrAttr:$name);
+  let results = (outs JS_Value:$result);
+  let assemblyFormat = "$name attr-dict";
+}
+
+def JS_CallOp : JS_Op<"call"> {
+  let summary = "function or method call";
+  let arguments = (ins JS_Value:$callee, JS_Value:$thisVal, Variadic<JS_Value>:$args);
+  let results = (outs JS_Value:$result);
+  let assemblyFormat = "$callee `(` $thisVal (`,` $args^)? `)` attr-dict";
+}
+
+def JS_NewOp : JS_Op<"new"> {
+  let summary = "constructor call new callee(args...)";
+  let arguments = (ins JS_Value:$callee, Variadic<JS_Value>:$args);
+  let results = (outs JS_Value:$result);
+  let assemblyFormat = "$callee `(` $args `)` attr-dict";
+}
+
+def JS_ThrowOp : JS_Op<"throw", [Terminator]> {
+  let summary = "throw a JavaScript exception";
+  let arguments = (ins JS_Value:$value);
+  let assemblyFormat = "$value attr-dict";
+}
+
 #endif

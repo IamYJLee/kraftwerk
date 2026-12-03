@@ -341,6 +341,21 @@ const std::vector<JsTool> &jsTools() {
                      throw Err{toString(r.takeError())};
                    return *r + "\n";
                  }});
+    t.push_back({"libraries",
+                 "Identify recognized bundler wrappers (webpack, Browserify, UMD, Parcel), compiler helpers, "
+                 "cryptographic/hash constants (SHA-256, SHA-1, MD5, AES, CRC32, FNV-1a, Base64), and libraries.",
+                 schema({{"deobfuscate", prop("boolean", "switch to deobfuscated (true) or original (false) view")}}, {}),
+                 [](JsToolContext &c, const json::Object &a) {
+                   if (auto d = a.getBoolean("deobfuscate"))
+                     c.session.setDeobfuscated(*d);
+                   auto libs = c.session.libraries();
+                   if (libs.empty())
+                     return std::string("; no recognized bundles, helpers, or libraries\n");
+                   std::string out;
+                   for (const auto &m : libs)
+                     out += formatv("{0,-8} {1,-24} {2}\n", m.kind, m.name, m.detail).str();
+                   return out + formatv("; {0} matches\n", libs.size()).str();
+                 }});
     t.push_back({"read_result", "Read more of an earlier tool result that was cut (result#N).",
                  schema({{"id", prop("integer", "the N of result#N")},
                          {"offset", prop("integer", "character offset, default 0")},

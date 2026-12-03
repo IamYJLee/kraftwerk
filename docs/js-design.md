@@ -1,20 +1,24 @@
 # Kraftwerk for JavaScript: deobfuscation on MLIR (plan)
 
-Status (2026-12-03): J1 done (parser, scopes, printer, Studio session,
-agent tools, naming job). J2 step 1 done: value semantics, the `js`
-dialect for expression trees with exact folding, `kraftwerk-js
---deobfuscate`. J3 done: sandboxed interpreter (with prototypes, safe
-RegExp and built-ins), string-array decoding (including self-defending
-base64/RC4 decoders), proxy objects (including empty-object property
-assignments and aliases), unflattening, dead branches, self-defending and
-debug-protection recognisers (all low/medium/high presets), `eval` /
-`new Function` / `setTimeout` unpacking, and Studio's deobfuscated view,
-`js IR` tab, Strings pane and agent tools (`deobfuscate`, `comment`,
-`strings`, `xrefs`, `evaluate`). J4 done: int32 bridge to `arith` for
-SiMBA MBA simplification and Z3 opaque predicates. See "Implementation
-status" at the end. Read with `docs/design.md`,
-`docs/dex-design.md` (the closest precedent: a second front end with its own
-dialect, passes and Studio session) and `docs/webui.md`.
+Status (2026-12-03): All milestones J1–J5 complete. J1: parser, scopes,
+printer, Studio session, agent tools, naming job. J2: exact value semantics,
+the full `js` dialect (expressions, properties, objects, arrays, calls,
+environments, `to_bool` + `cf` control flow, `--emit=jsir` and
+`--emit=jsir-ssa`), SSA constant/copy propagation. J3: sandboxed interpreter
+(prototypes, safe RegExp, built-ins), string-array decoding (including
+self-defending base64/RC4), proxy objects (literals, empty-object property
+assignments, aliases), switch-dispatch and state-variable unflattening
+(diamonds and `while` loops), dead branches, self-defending / debug-protection
+/ domain-lock / opt-in console-disable recognisers, `eval` / `new Function` /
+`setTimeout` / JSFuck unpacking, HTML `<script>` extraction, and Studio's
+deobfuscated view, `js IR` tab, Strings pane and agent tools. J4: int32 bridge
+to `arith` (SiMBA MBA & Z3 opaque predicates) and bundle/library/crypto
+fingerprinting (`--emit=libraries`, `libraries` tool). J5: JavaScript VM
+devirtualisation via the `vm` dialect (`--emit=vmir`, stack/encrypted/
+handler-table/branching-register VMs). See "Implementation status" at the end.
+Read with `docs/design.md`, `docs/dex-design.md` (the closest precedent: a
+second front end with its own dialect, passes and Studio session) and
+`docs/webui.md`.
 
 ## Goal
 
@@ -491,7 +495,36 @@ unflattening.
     `evaluate` (sandboxed expression evaluation).
   - Test: `test/JS/studio-deobf.test`.
 
-**J4 (2026-12-03): int32 bridge to `arith` (SiMBA & Z3).**
+**J2 step 2 & J3 step 4 (2026-12-03): full `js` SSA IR, state-variable unflattening, JSFuck, domain-lock, HTML.**
+- **Full `js` dialect & function-level SSA** (`include/kraftwerk/Dialect/JS/JSOps.td`,
+  `lib/JS/SSA.cpp`):
+  - Added `js.to_bool` (with folder for constants and fresh objects/closures),
+    `js.env_get`/`js.env_set`, `js.get_prop`/`js.set_prop`/`js.delete_prop`,
+    `js.object`, `js.array`, `js.closure`, `js.call`, `js.new`, `js.throw`.
+  - `emitFunctionJSIR` (`kraftwerk-js --emit=jsir-ssa`) lowers functions to
+    `func.func` with SSA block-argument phis for uncaptured locals, `cf`
+    branches/loops, and `js.env_get`/`env_set` for captured/global variables,
+    and optimizes with MLIR canonicalization and CSE.
+  - `propagateSSAConstants` propagates single-assignment uncaptured obfuscator
+    locals with shadowing checks.
+  - Test: `test/JS/jsir-ssa.test`.
+- **State-variable unflattening** (`StateUnflattener` in `lib/JS/Deobfuscate.cpp`):
+  - Reconstructs numeric and string state-variable `while`/`switch` dispatch
+    loops into straight-line code, `if`/`else` diamonds (earliest common
+    merge), and `while` loops.
+  - Test: `test/JS/state-unflatten.test`.
+- **JSFuck, domain-lock, console-disable, HTML**:
+  - `Unpacker` handles constructor-chain calls (`[]["flat"]["constructor"](...)()`
+    and raw JSFuck expressions evaluated via the sandboxed interpreter).
+  - `ProtectionRemover` disarms `DomainLockTemplate` and (opt-in via
+    `--remove-console-disable`) `ConsoleOutputDisableTemplate`.
+  - `extractHTMLScripts` lets `kraftwerk-js` and `JsSession` open `.html`/`.htm`
+    files directly (extracting inline JS `<script>` tags, skipping external
+    `src=` and non-JS `type=`).
+  - `kraftwerk-js` added to `install(TARGETS ...)` in `CMakeLists.txt`.
+  - Test: `test/JS/jsfuck-domain.test`.
+
+**J4 (2026-12-03): int32 bridge to `arith` (SiMBA & Z3) and bundle/library recognition.**
 - `Int32Bridge` in `lib/JS/Deobfuscate.cpp` (built when `KRAFTWERK_HAVE_SIMBA`
   is enabled):
   - Lowers exact int32/uint32 JavaScript subexpressions (bitwise operators,
@@ -504,6 +537,27 @@ unflattening.
     `if` tests to fold opaque predicates and eliminate dead branches.
   - Test: `test/JS/mba.test` (difftested in node over strings, floats,
     `NaN`, `undefined`, and `INT32` boundaries).
+- **Bundle & library recognition** (`lib/JS/Bundles.cpp`):
+  - Identifies webpack (v4/v5, module counts), Browserify, UMD, Parcel,
+    Babel/TypeScript/regenerator helpers, cryptographic/hash constants
+    (SHA-256, SHA-1, MD5, AES S-box, CRC32, FNV-1a, ChaCha20, Base64), and
+    well-known libraries.
+  - Exposed via `kraftwerk-js --emit=libraries`, `JsSession::libraries()`,
+    `/api/js/libraries`, and the `libraries` agent tool.
+  - Test: `test/JS/bundles.test`.
 
-**Remaining (future):** J5 (JavaScript VMs via the `vm` dialect) and HTML
-inline-script extraction.
+**J5 (2026-12-03): JavaScript VM devirtualisation via the `vm` dialect.**
+- `lib/JS/VMDevirt.cpp` (`include/kraftwerk/JS/VMDevirt.h`):
+  - Recognises JavaScript bytecode interpreters (stack VMs, rolling-key
+    encrypted bytecode VMs, handler-table VMs, and branching register VMs)
+    invoked with constant bytecode arrays and symbolic user inputs.
+  - Symbolically partially-evaluates the interpreter with concrete
+    bytecode/pc/key/stack/registers and symbolic `!js.value` inputs, emitting
+    `vm.enter`, `vm.insn` (per fetched virtual instruction), `js.*` ops, and
+    `vm.exit`, forking acyclic symbolic branches into `js.conditional`.
+  - Runs MLIR canonicalization + CSE, optionally prints the `vm` + `js` IR
+    (`kraftwerk-js --emit=vmir`), raises the recovered expression back into
+    JavaScript (never duplicating side-effectful call arguments), and prunes
+    unused interpreter functions and bytecode arrays.
+  - Test: `test/JS/vm-devirt.test` (all 4 VM styles verified via `--emit=vmir`
+    and node difftest).

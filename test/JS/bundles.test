@@ -1,0 +1,17 @@
+# Bundle, helper, and cryptographic primitive fingerprinting (J4):
+# kraftwerk-js --emit=libraries and Studio's `libraries` agent tool.
+# RUN: kraftwerk-js %s.js --emit=libraries | FileCheck %s --check-prefix=CLI
+# RUN: rm -rf %t && mkdir -p %t && cp %s.js %t/b.js
+# RUN: kraftwerk-server %t/b.js --tool=libraries | FileCheck %s --check-prefix=TOOL
+#
+# CLI-DAG: bundle	webpack	{{.*}}	2 bundled modules
+# CLI-DAG: helper	Babel _classCallCheck
+# CLI-DAG: crypto	AES S-box
+# CLI-DAG: crypto	SHA-256
+# CLI-DAG: crypto	CRC32
+# CLI-DAG: crypto	FNV-1a (32-bit)
+#
+# TOOL-DAG: bundle   webpack
+# TOOL-DAG: crypto   SHA-256
+# TOOL-DAG: crypto   AES S-box
+# TOOL-DAG: crypto   FNV-1a (32-bit)

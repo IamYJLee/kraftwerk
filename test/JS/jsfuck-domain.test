@@ -1,0 +1,16 @@
+# JSFuck constructor-chain unpacking, domain-lock removal, opt-in
+# console-disable removal, and HTML inline <script> extraction (J3).
+# REQUIRES: node
+# RUN: kraftwerk-js %s.js --deobfuscate --remove-console-disable --deobfuscate-stats 2> %t.stats > %t.out.js
+# RUN: FileCheck %s --check-prefix=JS < %t.out.js
+# RUN: FileCheck %s --check-prefix=STATS < %t.stats
+# RUN: kraftwerk-js %s.html --deobfuscate | FileCheck %s --check-prefix=HTML
+#
+# STATS: 2 protections disarmed, 1 unpacked
+# JS-NOT: 116, 5, 101
+# JS-NOT: exception
+# JS: console.log(42);
+#
+# HTML-NOT: ignored
+# HTML: console.log(42);
+# HTML: console.log('inline');

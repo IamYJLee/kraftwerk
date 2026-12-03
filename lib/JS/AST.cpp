@@ -1,6 +1,7 @@
 //===- AST.cpp - ESTree mapping, canonical form, number formatting -------===//
 
 #include "kraftwerk/JS/AST.h"
+#include "kraftwerk/JS/Parser.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/ConvertUTF.h"
@@ -570,6 +571,79 @@ void kraftwerk::js::writeESTree(raw_ostream &os, const Node *n, bool positions) 
 void kraftwerk::js::writeCanonical(raw_ostream &os, const Node *n) {
   canonNode(os, n, 0);
   os << '\n';
+}
+
+std::string kraftwerk::js::extractHTMLScripts(StringRef html) {
+  std::string out;
+  std::string lower = html.lower();
+  size_t pos = 0;
+  while (pos < html.size()) {
+    size_t open = lower.find("<script", pos);
+    if (open == std::string::npos)
+      break;
+    if (open + 7 < lower.size()) {
+      char nxt = lower[open + 7];
+      if (nxt != '>' && nxt != '/' && !std::isspace((unsigned char)nxt)) {
+        pos = open + 7;
+        continue;
+      }
+    }
+    size_t gt = lower.find('>', open + 7);
+    if (gt == std::string::npos)
+      break;
+    StringRef attrs = StringRef(lower).slice(open + 7, gt);
+    size_t close = lower.find("</script", gt + 1);
+    if (close == std::string::npos)
+      break;
+    size_t closeEnd = lower.find('>', close + 8);
+    pos = closeEnd == std::string::npos ? html.size() : closeEnd + 1;
+
+    auto getAttr = [&](StringRef name) -> std::optional<StringRef> {
+      size_t p = 0;
+      while ((p = attrs.find(name, p)) != StringRef::npos) {
+        if (p > 0 && (std::isalnum((unsigned char)attrs[p - 1]) || attrs[p - 1] == '-' || attrs[p - 1] == '_')) {
+          p += name.size();
+          continue;
+        }
+        size_t q = p + name.size();
+        while (q < attrs.size() && std::isspace((unsigned char)attrs[q]))
+          ++q;
+        if (q >= attrs.size() || attrs[q] != '=') {
+          p += name.size();
+          continue;
+        }
+        ++q;
+        while (q < attrs.size() && std::isspace((unsigned char)attrs[q]))
+          ++q;
+        if (q < attrs.size() && (attrs[q] == '"' || attrs[q] == '\'')) {
+          char quote = attrs[q++];
+          size_t e = attrs.find(quote, q);
+          return e == StringRef::npos ? attrs.drop_front(q) : attrs.slice(q, e);
+        }
+        size_t e = q;
+        while (e < attrs.size() && !std::isspace((unsigned char)attrs[e]))
+          ++e;
+        return attrs.slice(q, e);
+      }
+      return std::nullopt;
+    };
+    if (getAttr("src"))
+      continue;
+    if (auto ty = getAttr("type")) {
+      StringRef t = ty->trim();
+      if (!t.empty() && t != "text/javascript" && t != "application/javascript" && t != "module" &&
+          t != "text/ecmascript" && t != "application/ecmascript")
+        continue;
+    }
+    StringRef body = html.slice(gt + 1, close).trim();
+    if (!body.empty()) {
+      if (!out.empty())
+        out += "\n";
+      out += body.str();
+      out += "\n";
+    }
+  }
+  return out;
 }
 
 void kraftwerk::js::forEachChild(const Node *n, function_ref<void(Node *)> fn) {

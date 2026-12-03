@@ -13,6 +13,7 @@
 #define KRAFTWERK_SERVICE_JSSESSION_H
 
 #include "kraftwerk/JS/AST.h"
+#include "kraftwerk/JS/Bundles.h"
 #include "kraftwerk/JS/Deobfuscate.h"
 #include "kraftwerk/JS/Printer.h"
 #include "kraftwerk/JS/Scope.h"
@@ -72,6 +73,9 @@ public:
     std::string snippet;
   };
   std::vector<Xref> xrefs(llvm::StringRef name);
+
+  /// Recognized bundlers, compiler helpers, cryptographic constants, and libraries.
+  std::vector<js::LibraryMatch> libraries();
 
   /// Evaluates a self-contained JavaScript expression in the sandboxed
   /// interpreter (no host access, tight budgets).

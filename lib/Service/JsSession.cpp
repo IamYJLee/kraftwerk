@@ -23,7 +23,8 @@ using namespace kraftwerk::js;
 
 bool JsSession::looksLikeJs(StringRef path) {
   StringRef ext = sys::path::extension(path);
-  return ext.equals_insensitive(".js") || ext.equals_insensitive(".mjs") || ext.equals_insensitive(".cjs");
+  return ext.equals_insensitive(".js") || ext.equals_insensitive(".mjs") || ext.equals_insensitive(".cjs") ||
+         ext.equals_insensitive(".html") || ext.equals_insensitive(".htm");
 }
 
 Expected<std::unique_ptr<JsSession>> JsSession::open(const std::string &path) {
@@ -32,7 +33,13 @@ Expected<std::unique_ptr<JsSession>> JsSession::open(const std::string &path) {
     return createStringError(buf.getError(), "cannot read " + path);
   std::unique_ptr<JsSession> s(new JsSession());
   s->filePath = path;
-  StringRef src = (*buf)->getBuffer();
+  StringRef rawSrc = (*buf)->getBuffer();
+  std::string extractedHtml;
+  StringRef ext = sys::path::extension(path);
+  bool isHtml = ext.equals_insensitive(".html") || ext.equals_insensitive(".htm");
+  if (isHtml)
+    extractedHtml = extractHTMLScripts(rawSrc);
+  StringRef src = isHtml ? StringRef(extractedHtml) : rawSrc;
   ParseOptions po;
   po.module = sys::path::extension(path).equals_insensitive(".mjs") || looksLikeModule(src);
   Expected<std::unique_ptr<AST>> parsed = createStringError("not parsed");
@@ -187,6 +194,9 @@ std::string JsSession::deobfSummary() {
     parts.push_back(std::to_string(stats.mbaSimplified) + " MBA simplified");
   if (stats.opaqueProved)
     parts.push_back(std::to_string(stats.opaqueProved) + " opaque predicates");
+  if (stats.vmDevirtualized)
+    parts.push_back(std::to_string(stats.vmDevirtualized) + " VMs devirtualised (" + std::to_string(stats.vmInsns) +
+                    " insns)");
   if (stats.deadBranches)
     parts.push_back(std::to_string(stats.deadBranches) + " dead branches");
   if (stats.folded)
@@ -408,6 +418,12 @@ std::vector<JsSession::Xref> JsSession::xrefs(StringRef query) {
     return a.line != b.line ? a.line < b.line : a.kind < b.kind;
   });
   return out;
+}
+
+std::vector<LibraryMatch> JsSession::libraries() {
+  std::lock_guard<std::mutex> g(mu);
+  ViewState &vs = active();
+  return identifyLibraries(*vs.tree, *vs.scopeInfo);
 }
 
 Expected<std::string> JsSession::evaluateExpression(StringRef exprSource) {

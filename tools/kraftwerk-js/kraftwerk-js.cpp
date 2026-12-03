@@ -12,9 +12,11 @@
 //===----------------------------------------------------------------------===//
 
 #include "kraftwerk/JS/AST.h"
+#include "kraftwerk/JS/Bundles.h"
 #include "kraftwerk/JS/Deobfuscate.h"
 #include "kraftwerk/JS/Parser.h"
 #include "kraftwerk/JS/Printer.h"
+#include "kraftwerk/JS/SSA.h"
 #include "kraftwerk/JS/Scope.h"
 #include "kraftwerk/Support/Copyright.h"
 
@@ -34,7 +36,8 @@ static cl::opt<bool> moduleOpt("module", cl::desc("parse as an ES module"));
 static cl::opt<bool> scriptOpt("script", cl::desc("parse as a script"));
 static cl::opt<std::string> emitOpt("emit", cl::desc("js | canonical | estree | estree-pos | scopes | roundtrip"),
                                     cl::init("js"));
-static cl::opt<bool> deobfuscateOpt("deobfuscate", cl::desc("fold constant expressions and print literals plainly"));
+static cl::opt<bool> deobfuscateOpt("deobfuscate", cl::desc("deobfuscate (strings, proxies, unflattening, protections, unpacking, MBA, VM)"));
+static cl::opt<bool> removeConsoleDisableOpt("remove-console-disable", cl::desc("with --deobfuscate: also remove disableConsoleOutput wrappers"));
 static cl::opt<bool> statsOpt("deobfuscate-stats", cl::desc("with --deobfuscate: what changed, on stderr"));
 static cl::list<std::string> renameOpt("rename", cl::desc("LINE:COL=NAME: rename the binding at that position"));
 
@@ -59,7 +62,12 @@ int main(int argc, char **argv) {
     errs() << inputFile << ": " << buf.getError().message() << "\n";
     return 1;
   }
-  StringRef src = (*buf)->getBuffer();
+  StringRef rawSrc = (*buf)->getBuffer();
+  std::string extractedHtml;
+  bool isHtml = StringRef(inputFile).ends_with_insensitive(".html") || StringRef(inputFile).ends_with_insensitive(".htm");
+  if (isHtml)
+    extractedHtml = extractHTMLScripts(rawSrc);
+  StringRef src = isHtml ? StringRef(extractedHtml) : rawSrc;
   ParseOptions po;
   po.module = moduleOpt || (!scriptOpt && looksLikeModule(src));
   int rc = 0;
@@ -72,9 +80,12 @@ int main(int argc, char **argv) {
     }
     AST &a = **ast;
     auto scopes = analyzeScopes(a);
-    std::string ir;
-    if (deobfuscateOpt || emitOpt == "jsir") {
-      DeobfuscateStats st = deobfuscate(a, {}, emitOpt == "jsir" ? &ir : nullptr);
+    std::string ir, vmIR;
+    if (deobfuscateOpt || emitOpt == "jsir" || emitOpt == "vmir") {
+      DeobfuscateOptions dopts;
+      dopts.removeConsoleDisable = removeConsoleDisableOpt;
+      DeobfuscateStats st =
+          deobfuscate(a, dopts, emitOpt == "jsir" ? &ir : nullptr, emitOpt == "vmir" ? &vmIR : nullptr);
       if (statsOpt) {
         if (st.decoders)
           errs() << st.decoders << " string-array functions, " << st.decoded << " calls decoded"
@@ -84,15 +95,23 @@ int main(int argc, char **argv) {
         if (st.proxyUses || st.unflattened || st.proxyObjects)
           errs() << st.proxyUses << " proxy uses inlined, " << st.proxyObjects << " proxy objects removed, "
                  << st.unflattened << " dispatch loops undone\n";
-        if (st.protections || st.unpacked || st.mbaSimplified || st.opaqueProved)
+        if (st.protections || st.unpacked || st.mbaSimplified || st.opaqueProved || st.vmDevirtualized)
           errs() << st.protections << " protections disarmed, " << st.unpacked << " unpacked, "
-                 << st.mbaSimplified << " MBA simplified, " << st.opaqueProved << " opaque predicates proved\n";
+                 << st.mbaSimplified << " MBA simplified, " << st.opaqueProved << " opaque predicates proved"
+                 << (st.vmDevirtualized ? (", " + std::to_string(st.vmDevirtualized) + " VMs devirtualised (" +
+                                           std::to_string(st.vmInsns) + " insns)")
+                                        : "")
+                 << "\n";
         errs() << st.expressions << " expressions, " << st.folded << " folded, " << st.literals
                << " literals printed plainly, " << st.deadBranches << " dead branches removed\n";
       }
       scopes = analyzeScopes(a); // the tree changed
       if (emitOpt == "jsir") {
         outs() << ir;
+        return;
+      }
+      if (emitOpt == "vmir") {
+        outs() << vmIR;
         return;
       }
     }
@@ -176,6 +195,18 @@ int main(int argc, char **argv) {
       outs() << "same tree\n";
     } else if (emitOpt == "canonical") {
       writeCanonical(outs(), (*ast)->root);
+    } else if (emitOpt == "jsir-ssa") {
+      outs() << emitFunctionJSIR(a, *scopes, /*optimize=*/deobfuscateOpt);
+    } else if (emitOpt == "libraries") {
+      auto libs = identifyLibraries(a, *scopes);
+      if (libs.empty()) {
+        outs() << "; no recognized bundles, helpers, or libraries\n";
+      } else {
+        for (const auto &m : libs) {
+          auto [line, col] = a.lineColumn(m.offset);
+          outs() << m.kind << "\t" << m.name << "\tline " << line << "\t" << m.detail << "\n";
+        }
+      }
     } else if (emitOpt == "estree" || emitOpt == "estree-pos") {
       writeESTree(outs(), (*ast)->root, emitOpt == "estree-pos");
       outs() << "\n";

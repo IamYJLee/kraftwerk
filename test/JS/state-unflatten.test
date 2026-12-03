@@ -1,0 +1,25 @@
+# State-variable control-flow unflattening (J3): numeric and string state
+# machines reconstruct straight-line code, if/else diamonds, and while loops.
+# REQUIRES: node
+# RUN: kraftwerk-js %s.js --deobfuscate --deobfuscate-stats 2> %t.stats > %t.out.js
+# RUN: FileCheck %s < %t.out.js
+# RUN: FileCheck %s --check-prefix=STATS < %t.stats
+# RUN: node %S/../../utils/js-run.js %s.js > %t.before
+# RUN: node %S/../../utils/js-run.js %t.out.js > %t.after
+# RUN: diff %t.before %t.after
+#
+# STATS: 2 dispatch loops undone
+# CHECK-NOT: switch (
+# CHECK: function classify(x) {
+# CHECK:   if (x > 0) {
+# CHECK:     out += 'pos';
+# CHECK:   } else {
+# CHECK:     out += 'nonpos';
+# CHECK:   }
+# CHECK:   out += '!';
+# CHECK: function sumTo(n) {
+# CHECK:   i = 1;
+# CHECK:   while (i <= n) {
+# CHECK:     acc += i;
+# CHECK:     i++;
+# CHECK:   }

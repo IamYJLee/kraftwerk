@@ -1,0 +1,37 @@
+# JavaScript VM devirtualisation via the `vm` dialect (J5):
+# stack VM, rolling-key encrypted bytecode VM, handler-table VM, and branching
+# register VM emit vm.enter / vm.insn / vm.exit + js IR, raise back to clean
+# straight-line / conditional JavaScript, prune dead VM machinery, and match
+# the original interpreters in node.
+# REQUIRES: node
+# RUN: kraftwerk-js %s.js --emit=vmir | FileCheck %s --check-prefix=VMIR
+# RUN: kraftwerk-js %s.js --deobfuscate --deobfuscate-stats 2> %t.stats > %t.out.js
+# RUN: FileCheck %s --check-prefix=JS < %t.out.js
+# RUN: FileCheck %s --check-prefix=STATS < %t.stats
+# RUN: node %S/../../utils/js-run.js %s.js > %t.before
+# RUN: node %S/../../utils/js-run.js %t.out.js > %t.after
+# RUN: diff %t.before %t.after
+#
+# VMIR: vm.enter
+# VMIR: vm.insn {dispatch = {{[0-9]+}} : i64, handler = {{[0-9]+}} : i64, opcode = 1 : i64, vip = 0 : i64}
+# VMIR: js.binary "*"
+# VMIR: js.binary "+"
+# VMIR: js.binary "^"
+# VMIR: vm.exit {insns = 8 : i64}
+#
+# STATS: 4 VMs devirtualised
+# JS-NOT: function vmStack
+# JS-NOT: function vmKeyed
+# JS-NOT: function vmReg
+# JS-NOT: function vmTable
+# JS-NOT: mixCode
+# JS-NOT: keyedCode
+# JS-NOT: diffCode
+# JS: function vmMix(x, y) {
+# JS-NEXT: return x * 3 + y ^ 85;
+# JS: function vmEncrypted(x, y) {
+# JS-NEXT: return (x - y << 4 ^ x * y) + 1;
+# JS: function vmAbsDiff(x, y) {
+# JS-NEXT: return !(x > y) ? y - x : x - y;
+# JS: function vmViaTable(x, y) {
+# JS-NEXT: return (x + y) * 2;

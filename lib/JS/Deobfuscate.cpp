@@ -13,8 +13,10 @@
 #include "kraftwerk/JS/Interpreter.h"
 #include "kraftwerk/JS/Parser.h"
 #include "kraftwerk/JS/Printer.h"
+#include "kraftwerk/JS/SSA.h"
 #include "kraftwerk/JS/Scope.h"
 #include "kraftwerk/JS/Semantics.h"
+#include "kraftwerk/JS/VMDevirt.h"
 #ifdef KRAFTWERK_HAVE_SIMBA
 #include "kraftwerk/MBA/MBA.h"
 #endif
@@ -1585,6 +1587,10 @@ public:
     return changed;
   }
 
+  /// break/continue in a case body that leave the case (not inside a
+  /// nested loop, switch or function), other than the trailing continue.
+  static bool escapes(const Node *n, bool inLoop, bool inSwitch, std::set<std::string> &labels);
+
 private:
   AST &ast;
   DeobfuscateStats &stats;
@@ -1627,7 +1633,7 @@ private:
 
   /// break/continue in a case body that leave the case (not inside a
   /// nested loop, switch or function), other than the trailing continue.
-  static bool escapes(const Node *n, bool inLoop, bool inSwitch, std::set<std::string> &labels) {
+  static bool escapesImpl(const Node *n, bool inLoop, bool inSwitch, std::set<std::string> &labels) {
     switch (n->type) {
     case NodeType::FunctionDeclaration:
     case NodeType::FunctionExpression:
@@ -1790,6 +1796,515 @@ private:
   }
 };
 
+bool Unflattener::escapes(const Node *n, bool inLoop, bool inSwitch, std::set<std::string> &labels) {
+  return escapesImpl(n, inLoop, inSwitch, labels);
+}
+
+/// Undoes state-variable switch-dispatch flattening:
+///   let s = 0;
+///   while (s !== 99) { // or while (true) / for (;;)
+///     switch (s) {
+///       case 0: A(); s = cond ? 1 : 2; break;
+///       case 1: B(); s = 3; break;
+///       case 2: C(); s = 3; break;
+///       case 3: D(); s = 99; break;
+///     }
+///   }
+/// Reconstructs straight-line sequences, if/else diamonds, and while loops.
+class StateUnflattener {
+public:
+  StateUnflattener(AST &ast, DeobfuscateStats &stats) : ast(ast), stats(stats) {}
+
+  bool run() {
+    scopes = analyzeScopes(ast);
+    changed = false;
+    runWithLargeStack([&] { visit(ast.root); });
+    if (!deadDecls.empty())
+      prune();
+    return changed;
+  }
+
+private:
+  AST &ast;
+  DeobfuscateStats &stats;
+  std::unique_ptr<ScopeInfo> scopes;
+  bool changed = false;
+  std::set<const Node *> deadDecls;
+
+  struct StateKey {
+    bool isStr = false;
+    double num = 0;
+    std::u16string str;
+    bool operator==(const StateKey &o) const {
+      return isStr == o.isStr && (isStr ? str == o.str : num == o.num);
+    }
+    bool operator!=(const StateKey &o) const { return !(*this == o); }
+    bool operator<(const StateKey &o) const {
+      if (isStr != o.isStr)
+        return isStr < o.isStr;
+      return isStr ? str < o.str : num < o.num;
+    }
+  };
+
+  static std::optional<StateKey> keyOf(const Node *n) {
+    if (!n)
+      return std::nullopt;
+    if (n->is(NodeType::Literal)) {
+      if (n->literalKind() == LiteralKind::Number && std::isfinite(n->num))
+        return StateKey{false, n->num, {}};
+      if (n->literalKind() == LiteralKind::String)
+        return StateKey{true, 0, n->ustr};
+    }
+    if (n->is(NodeType::UnaryExpression) && n->str == "-" && n->a->is(NodeType::Literal) &&
+        n->a->literalKind() == LiteralKind::Number && std::isfinite(n->a->num))
+      return StateKey{false, -n->a->num, {}};
+    return std::nullopt;
+  }
+
+  struct CaseInfo {
+    std::vector<Node *> body;
+    enum Trans { Exit, Goto, Branch } trans = Exit;
+    StateKey tTarget, fTarget;
+    Node *cond = nullptr;
+    std::vector<Node *> tStmts, fStmts;
+  };
+
+  void visit(Node *n) {
+    forEachChild(n, [&](Node *c) { visit(c); });
+    if (n->is(NodeType::Program) || n->is(NodeType::BlockStatement) || n->is(NodeType::SwitchCase) ||
+        n->is(NodeType::StaticBlock)) {
+      for (size_t i = 0; i < n->list.size(); ++i) {
+        if (auto seq = tryUnflatten(n, i)) {
+          n->list.erase(n->list.begin() + long(i));
+          n->list.insert(n->list.begin() + long(i), seq->begin(), seq->end());
+          i += seq->size() - 1;
+          ++stats.unflattened;
+          changed = true;
+        }
+      }
+    }
+  }
+
+  bool refsState(const Node *n, const Binding *stateVar) const {
+    bool found = false;
+    std::function<void(const Node *)> walk = [&](const Node *x) {
+      if (found || !x)
+        return;
+      if (x->is(NodeType::Identifier) && scopes->bindingOf(x) == stateVar) {
+        found = true;
+        return;
+      }
+      forEachChild(x, [&](Node *c) { walk(c); });
+    };
+    walk(n);
+    return found;
+  }
+
+  /// Parses `S = <key>;` from an ExpressionStatement.
+  std::optional<StateKey> parseStateAssign(const Node *stmt, const Binding *stateVar, unsigned &countedRefs) const {
+    if (!stmt || !stmt->is(NodeType::ExpressionStatement))
+      return std::nullopt;
+    const Node *e = stmt->a;
+    if (!e->is(NodeType::AssignmentExpression) || e->str != "=" || !e->a->is(NodeType::Identifier) ||
+        scopes->bindingOf(e->a) != stateVar)
+      return std::nullopt;
+    auto k = keyOf(e->b);
+    if (!k)
+      return std::nullopt;
+    ++countedRefs;
+    return k;
+  }
+
+  /// Parses a case arm into CaseInfo.
+  bool parseCase(const Node *c, const Binding *stateVar, const std::optional<StateKey> &endKey, CaseInfo &ci,
+                 unsigned &countedRefs) const {
+    if (c->list.empty())
+      return false;
+    std::vector<Node *> stmts = c->list;
+    bool endsWithBreak = false;
+    if (stmts.back()->is(NodeType::BreakStatement) && !stmts.back()->a) {
+      endsWithBreak = true;
+      stmts.pop_back();
+    } else if (stmts.back()->is(NodeType::ContinueStatement) && !stmts.back()->a) {
+      endsWithBreak = true;
+      stmts.pop_back();
+    }
+    if (stmts.empty())
+      return false;
+
+    // Check for escaping control flow or illegal decls in every statement
+    std::set<std::string> labels;
+    for (const Node *s : stmts) {
+      if (s->is(NodeType::FunctionDeclaration) || s->is(NodeType::ClassDeclaration))
+        return false;
+      if (Unflattener::escapes(s, false, false, labels))
+        return false;
+    }
+
+    // 1. Ends in return or throw -> Exit
+    Node *last = stmts.back();
+    if (!endsWithBreak && (last->is(NodeType::ReturnStatement) || last->is(NodeType::ThrowStatement))) {
+      for (const Node *s : stmts)
+        if (refsState(s, stateVar))
+          return false;
+      ci.body = std::move(stmts);
+      ci.trans = CaseInfo::Exit;
+      return true;
+    }
+    if (!endsWithBreak)
+      return false;
+
+    // 2. Ends in `S = NEXT;`
+    if (auto next = parseStateAssign(last, stateVar, countedRefs)) {
+      stmts.pop_back();
+      for (const Node *s : stmts)
+        if (refsState(s, stateVar))
+          return false;
+      ci.body = std::move(stmts);
+      if (endKey && *next == *endKey) {
+        ci.trans = CaseInfo::Exit;
+      } else {
+        ci.trans = CaseInfo::Goto;
+        ci.tTarget = *next;
+      }
+      return true;
+    }
+
+    // 3. Ends in `S = cond ? T : F;`
+    if (last->is(NodeType::ExpressionStatement) && last->a->is(NodeType::AssignmentExpression) && last->a->str == "=" &&
+        last->a->a->is(NodeType::Identifier) && scopes->bindingOf(last->a->a) == stateVar &&
+        last->a->b->is(NodeType::ConditionalExpression)) {
+      const Node *cond = last->a->b;
+      auto tk = keyOf(cond->b), fk = keyOf(cond->c);
+      if (!tk || !fk || refsState(cond->a, stateVar))
+        return false;
+      ++countedRefs;
+      stmts.pop_back();
+      for (const Node *s : stmts)
+        if (refsState(s, stateVar))
+          return false;
+      ci.body = std::move(stmts);
+      ci.trans = CaseInfo::Branch;
+      ci.cond = cond->a;
+      ci.tTarget = *tk;
+      ci.fTarget = *fk;
+      return true;
+    }
+
+    // 4. Ends in `if (cond) { ...; S = T; } else { ...; S = F; }`
+    if (last->is(NodeType::IfStatement) && last->b && last->c && !refsState(last->a, stateVar)) {
+      auto parseArm = [&](Node *arm, std::vector<Node *> &armStmts, StateKey &target) -> bool {
+        std::vector<Node *> list;
+        if (arm->is(NodeType::BlockStatement))
+          list = arm->list;
+        else
+          list.push_back(arm);
+        if (list.empty())
+          return false;
+        auto k = parseStateAssign(list.back(), stateVar, countedRefs);
+        if (!k)
+          return false;
+        list.pop_back();
+        for (const Node *s : list)
+          if (refsState(s, stateVar))
+            return false;
+        armStmts = std::move(list);
+        target = *k;
+        return true;
+      };
+      std::vector<Node *> ts, fs;
+      StateKey tk, fk;
+      unsigned savedRefs = countedRefs;
+      if (parseArm(last->b, ts, tk) && parseArm(last->c, fs, fk)) {
+        stmts.pop_back();
+        for (const Node *s : stmts)
+          if (refsState(s, stateVar))
+            return false;
+        ci.body = std::move(stmts);
+        ci.trans = CaseInfo::Branch;
+        ci.cond = last->a;
+        ci.tTarget = tk;
+        ci.fTarget = fk;
+        ci.tStmts = std::move(ts);
+        ci.fStmts = std::move(fs);
+        return true;
+      }
+      countedRefs = savedRefs;
+    }
+    return false;
+  }
+
+  std::optional<std::vector<Node *>> tryUnflatten(Node *block, size_t loopIdx) {
+    Node *loop = block->list[loopIdx];
+    const Node *sw = nullptr;
+    const Binding *stateVar = nullptr;
+    std::optional<StateKey> endKey;
+    unsigned expectedRefs = 0;
+
+    auto extractSwitch = [](const Node *body) -> const Node * {
+      if (!body)
+        return nullptr;
+      if (body->is(NodeType::SwitchStatement))
+        return body;
+      if (body->is(NodeType::BlockStatement) && body->list.size() == 1 && body->list[0]->is(NodeType::SwitchStatement))
+        return body->list[0];
+      return nullptr;
+    };
+
+    if (loop->is(NodeType::WhileStatement)) {
+      if (loop->a->is(NodeType::Literal) && loop->a->literalKind() == LiteralKind::Boolean && loop->a->num != 0) {
+        sw = extractSwitch(loop->d);
+      } else if (loop->a->is(NodeType::BinaryExpression) && (loop->a->str == "!==" || loop->a->str == "!=")) {
+        if (loop->a->a->is(NodeType::Identifier)) {
+          stateVar = scopes->bindingOf(loop->a->a);
+          endKey = keyOf(loop->a->b);
+        } else if (loop->a->b->is(NodeType::Identifier)) {
+          stateVar = scopes->bindingOf(loop->a->b);
+          endKey = keyOf(loop->a->a);
+        }
+        if (stateVar && endKey) {
+          sw = extractSwitch(loop->d);
+          expectedRefs = 1; // loop condition ref
+        }
+      }
+    } else if (loop->is(NodeType::ForStatement) && !loop->a && !loop->b && !loop->c) {
+      sw = extractSwitch(loop->d);
+    }
+    if (!sw || !sw->a->is(NodeType::Identifier))
+      return std::nullopt;
+    const Binding *disc = scopes->bindingOf(sw->a);
+    if (!disc || (stateVar && stateVar != disc))
+      return std::nullopt;
+    stateVar = disc;
+    expectedRefs += 1; // switch discriminant ref
+    if (stateVar->decls.size() != 1 || stateVar->dynamic || stateVar->global)
+      return std::nullopt;
+
+    // Find the state variable declarator in this block before the loop (`let s = INIT;`)
+    const Node *stateDecl = nullptr;
+    std::optional<StateKey> initKey;
+    for (size_t i = 0; i < loopIdx; ++i) {
+      const Node *s = block->list[i];
+      if (!s || !s->is(NodeType::VariableDeclaration))
+        continue;
+      for (const Node *d : s->list)
+        if (d->a == stateVar->decls.front() && d->b) {
+          stateDecl = d;
+          initKey = keyOf(d->b);
+        }
+    }
+    if (!stateDecl || !initKey)
+      return std::nullopt;
+
+    // Check switch scope declarations do not clash with enclosing block
+    const Scope *swScope = nullptr, *blockScope = nullptr;
+    for (const Scope &sc : scopes->scopes) {
+      if (sc.node == sw && sc.kind == Scope::Block)
+        swScope = &sc;
+      if (sc.node == block)
+        blockScope = &sc;
+    }
+    if (!blockScope)
+      for (const Scope &sc : scopes->scopes)
+        if (sc.node && sc.kind == Scope::Function && sc.node->d == block)
+          blockScope = &sc;
+    if (swScope && !swScope->bindings.empty()) {
+      if (!blockScope)
+        return std::nullopt;
+      for (const auto &[name, b] : swScope->bindings)
+        if (blockScope->bindings.count(name))
+          return std::nullopt;
+    }
+
+    // Parse all cases
+    std::map<StateKey, CaseInfo> cases;
+    for (const Node *c : sw->list) {
+      if (!c->a)
+        return std::nullopt; // default case: refuse
+      auto k = keyOf(c->a);
+      if (!k || cases.count(*k))
+        return std::nullopt;
+      CaseInfo ci;
+      if (!parseCase(c, stateVar, endKey, ci, expectedRefs))
+        return std::nullopt;
+      cases[*k] = std::move(ci);
+    }
+    if (cases.size() < 2 || !cases.count(*initKey))
+      return std::nullopt;
+    // Every single reference to `stateVar` in the program must be accounted for!
+    if (stateVar->refs.size() != expectedRefs)
+      return std::nullopt;
+
+    // Graph helpers: reachability and earliest common merge point
+    auto isEnd = [&](const StateKey &k) { return (endKey && k == *endKey) || !cases.count(k); };
+    auto canReach = [&](const StateKey &from, const StateKey &target, const std::optional<StateKey> &stop) -> bool {
+      std::set<StateKey> vis;
+      std::vector<StateKey> wl;
+      if (!isEnd(from))
+        wl.push_back(from);
+      while (!wl.empty()) {
+        StateKey k = wl.back();
+        wl.pop_back();
+        if (k == target)
+          return true;
+        if ((stop && k == *stop) || isEnd(k) || !vis.insert(k).second)
+          continue;
+        const CaseInfo &ci = cases[k];
+        if (ci.trans == CaseInfo::Goto)
+          wl.push_back(ci.tTarget);
+        else if (ci.trans == CaseInfo::Branch) {
+          wl.push_back(ci.tTarget);
+          wl.push_back(ci.fTarget);
+        }
+      }
+      return false;
+    };
+    // BFS distance from `from` (for picking earliest common post-dominator merge)
+    auto bfsDist = [&](const StateKey &from, const std::optional<StateKey> &stop) -> std::map<StateKey, unsigned> {
+      std::map<StateKey, unsigned> dist;
+      std::vector<StateKey> q;
+      if (!isEnd(from) && (!stop || from != *stop)) {
+        dist[from] = 0;
+        q.push_back(from);
+      }
+      for (size_t qi = 0; qi < q.size(); ++qi) {
+        StateKey k = q[qi];
+        unsigned d = dist[k];
+        const CaseInfo &ci = cases[k];
+        auto push = [&](const StateKey &nxt) {
+          if (!isEnd(nxt) && (!stop || nxt != *stop) && !dist.count(nxt)) {
+            dist[nxt] = d + 1;
+            q.push_back(nxt);
+          }
+        };
+        if (ci.trans == CaseInfo::Goto)
+          push(ci.tTarget);
+        else if (ci.trans == CaseInfo::Branch) {
+          push(ci.tTarget);
+          push(ci.fTarget);
+        }
+      }
+      return dist;
+    };
+
+    auto makeBlock = [&](std::vector<Node *> stmts, uint32_t pos) {
+      Node *blk = ast.make(NodeType::BlockStatement, pos);
+      blk->list = std::move(stmts);
+      blk->end = pos;
+      return blk;
+    };
+    auto negateCond = [&](Node *cond) {
+      Node *u = ast.make(NodeType::UnaryExpression, cond->start);
+      u->str = "!";
+      u->flags |= kPrefix;
+      u->a = cond;
+      u->end = cond->end;
+      return u;
+    };
+
+    bool ok = true;
+    unsigned budget = 256;
+    std::function<std::vector<Node *>(StateKey, std::optional<StateKey>, std::set<StateKey> &, unsigned)> build =
+        [&](StateKey cur, std::optional<StateKey> stop, std::set<StateKey> &active, unsigned depth) -> std::vector<Node *> {
+      std::vector<Node *> out;
+      while (ok && !isEnd(cur) && (!stop || cur != *stop)) {
+        if (--budget == 0 || depth > 32) {
+          ok = false;
+          return {};
+        }
+        if (active.count(cur)) {
+          ok = false;
+          return {};
+        }
+        const CaseInfo &ci = cases[cur];
+        // Detect natural while-loop header at `cur` (Branch where one arm loops back to `cur` and the other exits)
+        if (ci.trans == CaseInfo::Branch && ci.body.empty() && ci.tStmts.empty() && ci.fStmts.empty()) {
+          bool tLoops = canReach(ci.tTarget, cur, stop);
+          bool fLoops = canReach(ci.fTarget, cur, stop);
+          if (tLoops != fLoops) {
+            StateKey bodyStart = tLoops ? ci.tTarget : ci.fTarget;
+            StateKey exitStart = tLoops ? ci.fTarget : ci.tTarget;
+            Node *loopCond = tLoops ? ci.cond : negateCond(ci.cond);
+            active.insert(cur);
+            std::vector<Node *> bodyStmts = build(bodyStart, cur, active, depth + 1);
+            active.erase(cur);
+            if (!ok)
+              return {};
+            Node *wh = ast.make(NodeType::WhileStatement, loop->start);
+            wh->a = loopCond;
+            wh->d = makeBlock(std::move(bodyStmts), loop->start);
+            wh->end = loop->end;
+            out.push_back(wh);
+            cur = exitStart;
+            continue;
+          }
+        }
+        out.insert(out.end(), ci.body.begin(), ci.body.end());
+        if (ci.trans == CaseInfo::Exit)
+          break;
+        if (ci.trans == CaseInfo::Goto) {
+          active.insert(cur);
+          cur = ci.tTarget;
+          continue;
+        }
+        // Branch (if / else)
+        auto dT = bfsDist(ci.tTarget, stop);
+        auto dF = bfsDist(ci.fTarget, stop);
+        std::optional<StateKey> merge;
+        unsigned best = ~0u;
+        for (auto &[k, dt] : dT) {
+          if (auto it = dF.find(k); it != dF.end() && dt + it->second < best) {
+            best = dt + it->second;
+            merge = k;
+          }
+        }
+        std::optional<StateKey> armStop = merge ? merge : stop;
+        active.insert(cur);
+        std::set<StateKey> actT = active, actF = active;
+        std::vector<Node *> thenStmts = ci.tStmts;
+        auto tTail = build(ci.tTarget, armStop, actT, depth + 1);
+        thenStmts.insert(thenStmts.end(), tTail.begin(), tTail.end());
+        std::vector<Node *> elseStmts = ci.fStmts;
+        auto fTail = build(ci.fTarget, armStop, actF, depth + 1);
+        elseStmts.insert(elseStmts.end(), fTail.begin(), fTail.end());
+        if (!ok)
+          return {};
+        Node *iff = ast.make(NodeType::IfStatement, ci.cond->start);
+        iff->a = ci.cond;
+        iff->b = makeBlock(std::move(thenStmts), ci.cond->start);
+        if (!elseStmts.empty())
+          iff->c = makeBlock(std::move(elseStmts), ci.cond->start);
+        iff->end = loop->end;
+        out.push_back(iff);
+        if (!merge)
+          break;
+        cur = *merge;
+      }
+      return out;
+    };
+
+    std::set<StateKey> active;
+    std::vector<Node *> rebuilt = build(*initKey, std::nullopt, active, 0);
+    if (!ok || rebuilt.empty())
+      return std::nullopt;
+    deadDecls.insert(stateDecl);
+    return rebuilt;
+  }
+
+  void prune() {
+    std::function<void(Node *)> walk = [&](Node *n) {
+      if (n->is(NodeType::VariableDeclaration))
+        llvm::erase_if(n->list, [&](Node *d) { return deadDecls.count(d) > 0; });
+      forEachChild(n, [&](Node *c) { walk(c); });
+      if (n->is(NodeType::Program) || n->is(NodeType::BlockStatement) || n->is(NodeType::SwitchCase) ||
+          n->is(NodeType::StaticBlock))
+        llvm::erase_if(n->list, [](Node *s) { return s && s->is(NodeType::VariableDeclaration) && s->list.empty(); });
+    };
+    runWithLargeStack([&] { walk(ast.root); });
+    deadDecls.clear();
+  }
+};
+
 } // namespace
 
 //===----------------------------------------------------------------------===//
@@ -1800,12 +2315,13 @@ namespace {
 
 class ProtectionRemover {
 public:
-  ProtectionRemover(AST &ast, DeobfuscateStats &stats) : ast(ast), stats(stats) {}
+  ProtectionRemover(AST &ast, const DeobfuscateOptions &opts, DeobfuscateStats &stats)
+      : ast(ast), opts(opts), stats(stats) {}
 
   bool run() {
     bool any = false;
-    // Two passes: first disarm self-defending and debug-protection calls/intervals,
-    // then remove unused debug-protection functions and single-call controllers.
+    // Two passes: first disarm self-defending, debug-protection, domain-lock
+    // (and opt-in console-disable) wrappers, then remove unused helpers.
     for (int iter = 0; iter < 4; ++iter) {
       if (!step())
         break;
@@ -1816,6 +2332,7 @@ public:
 
 private:
   AST &ast;
+  const DeobfuscateOptions &opts;
   DeobfuscateStats &stats;
 
   static const Scope *scopeOfFn(const ScopeInfo &scopes, const Node *fn) {
@@ -1938,6 +2455,85 @@ private:
     };
     check(cb->d);
     return pure;
+  }
+
+  /// DomainLockTemplate: `const fn = ctrl(this, function() { ... isName(d, 8, [7, 116, 5, 101, 3, 117, 0, 100]) ... }); fn();`
+  static bool isDomainLockCallback(const Node *cb, const Binding *fnBinding, const ScopeInfo &scopes) {
+    if (!cb || (!cb->is(NodeType::FunctionExpression) && !cb->is(NodeType::ArrowFunctionExpression)))
+      return false;
+    if (!cb->list.empty() || cb->has(kAsync) || cb->has(kGenerator))
+      return false;
+    const Scope *own = scopeOfFn(scopes, cb);
+    std::set<const Binding *> bs;
+    std::set<std::string> gs;
+    freeRefsOf(scopes, cb, own, bs, gs);
+    bs.erase(fnBinding);
+    if (!bs.empty())
+      return false;
+    for (const std::string &g : gs)
+      if (!Interpreter::isBuiltinGlobal(g) && g != "Function" && g != "window" && g != "global" && g != "process" &&
+          g != "require")
+        return false;
+    // Fingerprint: `[7, 116, 5, 101, 3, 117, 0, 100]` ("document" char-code pairs) + for..in + new RegExp
+    bool hasDocSig = false, hasForIn = false, hasRegExp = false;
+    std::function<void(const Node *)> walk = [&](const Node *n) {
+      if (!n)
+        return;
+      if (n->is(NodeType::ForInStatement))
+        hasForIn = true;
+      if (n->is(NodeType::NewExpression) && n->a->is(NodeType::Identifier) && n->a->str == "RegExp")
+        hasRegExp = true;
+      if (n->is(NodeType::ArrayExpression) && n->list.size() == 8) {
+        static const double expected[8] = {7, 116, 5, 101, 3, 117, 0, 100};
+        bool match = true;
+        for (size_t i = 0; i < 8; ++i)
+          if (!n->list[i] || !n->list[i]->is(NodeType::Literal) ||
+              n->list[i]->literalKind() != LiteralKind::Number || n->list[i]->num != expected[i])
+            match = false;
+        if (match)
+          hasDocSig = true;
+      }
+      forEachChild(n, [&](Node *c) { walk(c); });
+    };
+    walk(cb->d);
+    return hasDocSig && hasForIn && hasRegExp;
+  }
+
+  /// ConsoleOutputDisableTemplate (opt-in): overwrites console.{log,warn,info,error,exception,table,trace}
+  static bool isConsoleDisableCallback(const Node *cb, const Binding *ctrlBinding, const ScopeInfo &scopes) {
+    if (!cb || (!cb->is(NodeType::FunctionExpression) && !cb->is(NodeType::ArrowFunctionExpression)))
+      return false;
+    if (!cb->list.empty() || cb->has(kAsync) || cb->has(kGenerator))
+      return false;
+    const Scope *own = scopeOfFn(scopes, cb);
+    std::set<const Binding *> bs;
+    std::set<std::string> gs;
+    freeRefsOf(scopes, cb, own, bs, gs);
+    bs.erase(ctrlBinding);
+    if (!bs.empty())
+      return false;
+    for (const std::string &g : gs)
+      if (!Interpreter::isBuiltinGlobal(g) && g != "Function" && g != "window" && g != "global" && g != "process" &&
+          g != "require")
+        return false;
+    bool hasMethods = false;
+    std::function<void(const Node *)> walk = [&](const Node *n) {
+      if (!n || hasMethods)
+        return;
+      if (n->is(NodeType::ArrayExpression) && n->list.size() == 7) {
+        static const char *names[7] = {"log", "warn", "info", "error", "exception", "table", "trace"};
+        bool match = true;
+        for (size_t i = 0; i < 7; ++i)
+          if (!n->list[i] || !n->list[i]->is(NodeType::Literal) ||
+              n->list[i]->literalKind() != LiteralKind::String || toUTF8(n->list[i]->ustr) != names[i])
+            match = false;
+        if (match)
+          hasMethods = true;
+      }
+      forEachChild(n, [&](Node *c) { walk(c); });
+    };
+    walk(cb->d);
+    return hasMethods && hasString(cb->d, "return (function() {}.constructor(\"return this\")( ));");
   }
 
   /// DebugProtectionFunctionTemplate:
@@ -2153,10 +2749,13 @@ private:
       if (written.count(b) || !d->b || !d->b->is(NodeType::CallExpression) || d->b->list.size() != 2)
         continue;
       const Node *call = d->b;
-      if (!call->a->is(NodeType::Identifier) || !controllers.count(scopes->bindingOf(call->a)))
+      const Binding *ctrl = scopes->bindingOf(call->a);
+      if (!call->a->is(NodeType::Identifier) || !controllers.count(ctrl))
         continue;
       const Node *cb = call->list[1];
-      if (!isSelfDefendingCallback(cb, b, *scopes))
+      bool matched = isSelfDefendingCallback(cb, b, *scopes) || isDomainLockCallback(cb, b, *scopes) ||
+                     (opts.removeConsoleDisable && isConsoleDisableCallback(cb, ctrl, *scopes));
+      if (!matched)
         continue;
       // Check every reference to `b` outside `cb`: must be discarded `b()`
       bool ok = true;
@@ -2930,14 +3529,86 @@ private:
     return importTree(ast, root, base);
   }
 
+  /// Whether `callee` is a Function constructor expression:
+  ///   - global `Function`
+  ///   - `(function(){}).constructor` / `(()=>{}).constructor`
+  ///   - `[]["filter"]["constructor"]` / `[]["flat"]["constructor"]` / etc. (JSFuck)
+  ///   - `""["constructor"]["constructor"]` / `[]['constructor']['constructor']` / etc.
+  bool isFunctionConstructor(const Node *callee) {
+    if (!callee)
+      return false;
+    if (callee->is(NodeType::Identifier) && callee->str == "Function" && !scopes->bindingOf(callee))
+      return true;
+    if (!callee->is(NodeType::MemberExpression) || callee->has(kOptional))
+      return false;
+    auto keyIs = [&](const Node *m, StringRef want) -> bool {
+      if (!m->has(kComputed))
+        return m->b->is(NodeType::Identifier) && m->b->str == want;
+      if (auto s = evalToString(m->b))
+        return *s == want;
+      return false;
+    };
+    if (!keyIs(callee, "constructor"))
+      return false;
+    const Node *obj = callee->a;
+    if (obj->is(NodeType::FunctionExpression) || obj->is(NodeType::ArrowFunctionExpression))
+      return true;
+    if (obj->is(NodeType::MemberExpression) && !obj->has(kOptional)) {
+      if (keyIs(obj, "constructor")) {
+        // e.g. ""["constructor"]["constructor"], []["constructor"]["constructor"], (0)["constructor"]["constructor"]
+        const Node *base = obj->a;
+        return base->is(NodeType::Literal) || base->is(NodeType::ArrayExpression) ||
+               base->is(NodeType::ObjectExpression) || isSelfContained(base);
+      }
+      // e.g. []["filter"]["constructor"], []["flat"]["constructor"], ""["trim"]["constructor"]
+      std::optional<std::string> meth = !obj->has(kComputed) && obj->b->is(NodeType::Identifier)
+                                            ? std::optional<std::string>(obj->b->str)
+                                            : evalToString(obj->b);
+      if (meth && !meth->empty()) {
+        const Node *base = obj->a;
+        if (base->is(NodeType::ArrayExpression) || base->is(NodeType::ObjectExpression) ||
+            (base->is(NodeType::Literal) && base->literalKind() != LiteralKind::Null)) {
+          // Verify the property is a known prototype method name
+          static const std::set<std::string> knownMethods = {
+              "filter", "flat", "fill", "find", "map", "sort", "slice", "splice", "join", "concat", "push", "pop",
+              "shift", "unshift", "entries", "indexOf", "includes", "forEach", "reverse", "toString", "valueOf",
+              "trim", "split", "replace", "charAt", "charCodeAt", "substr", "substring", "italics", "fontcolor",
+              "bold", "link", "sub", "sup", "big", "small", "strike", "fixed", "blink"};
+          if (knownMethods.count(*meth))
+            return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /// Whether `callee` is `(function() { return eval; })()` (JSFuck indirect eval).
+  bool isEvalReturnIIFE(const Node *n) const {
+    if (!n || !n->is(NodeType::CallExpression) || !n->list.empty())
+      return false;
+    const Node *fn = n->a;
+    if (!fn->is(NodeType::FunctionExpression) && !fn->is(NodeType::ArrowFunctionExpression))
+      return false;
+    if (!fn->list.empty())
+      return false;
+    const Node *ret = nullptr;
+    if (fn->has(kExpression))
+      ret = fn->d;
+    else if (fn->d->list.size() == 1 && fn->d->list[0]->is(NodeType::ReturnStatement))
+      ret = fn->d->list[0]->a;
+    return ret && ret->is(NodeType::Identifier) && ret->str == "eval" && !scopes->bindingOf(ret);
+  }
+
   Node *visitStmt(Node *n, const Scope *scope, bool strict) {
     if (!n)
       return nullptr;
     if (n->is(NodeType::ExpressionStatement) && !n->has(kDirective)) {
-      // Direct `eval(expr);` in statement position
-      if (n->a->is(NodeType::CallExpression) && !n->a->has(kOptional) && n->a->a->is(NodeType::Identifier) &&
-          n->a->a->str == "eval" && !scopes->bindingOf(n->a->a) && n->a->list.size() == 1 &&
-          !n->a->list[0]->is(NodeType::SpreadElement)) {
+      // Direct `eval(expr);` or `(function(){ return eval; })()(expr);` in statement position
+      bool isDirectEval = n->a->is(NodeType::CallExpression) && !n->a->has(kOptional) && n->a->list.size() == 1 &&
+                          !n->a->list[0]->is(NodeType::SpreadElement) &&
+                          ((n->a->a->is(NodeType::Identifier) && n->a->a->str == "eval" && !scopes->bindingOf(n->a->a)) ||
+                           isEvalReturnIIFE(n->a->a));
+      if (isDirectEval) {
         if (auto code = evalToString(n->a->list[0])) {
           if (code->size() <= (4u << 20)) {
             ParseOptions po;
@@ -2948,8 +3619,6 @@ private:
               Node *block = ast.make(NodeType::BlockStatement, prog->start);
               block->end = prog->end;
               block->list = std::move(prog->list);
-              // Splicing into enclosing block is safe if there are no top-level
-              // lexical declarations (let/const/class) or strict directive mismatch.
               if (!Folder::declaresLexically(block) && !isStrictBody(block->list))
                 block->flags |= kSynthetic;
               ++stats.unpacked;
@@ -2957,6 +3626,48 @@ private:
               return block;
             }
             llvm::consumeError(parsed.takeError());
+          }
+        }
+      }
+      // JSFuck IIFE: `[]["filter"]["constructor"](code)()` directly in statement position
+      if (n->a->is(NodeType::CallExpression) && !n->a->has(kOptional) && n->a->list.empty() &&
+          n->a->a->is(NodeType::CallExpression) && !n->a->a->has(kOptional) &&
+          isFunctionConstructor(n->a->a->a) && n->a->a->list.size() == 1 &&
+          !n->a->a->list[0]->is(NodeType::SpreadElement)) {
+        if (auto code = evalToString(n->a->a->list[0])) {
+          if (code->find("return this") == std::string::npos && code->size() <= (4u << 20)) {
+            ParseOptions po;
+            po.module = false;
+            auto parsed = parse(*code, po);
+            if (parsed) {
+              auto subScopes = analyzeScopes(**parsed);
+              // Only splice directly if there is no top-level `return` statement
+              bool hasTopReturn = false;
+              std::function<void(const Node *)> findRet = [&](const Node *x) {
+                if (!x || hasTopReturn || x->is(NodeType::FunctionDeclaration) ||
+                    x->is(NodeType::FunctionExpression) || x->is(NodeType::ArrowFunctionExpression))
+                  return;
+                if (x->is(NodeType::ReturnStatement)) {
+                  hasTopReturn = true;
+                  return;
+                }
+                forEachChild(x, [&](Node *c) { findRet(c); });
+              };
+              findRet((*parsed)->root);
+              if (!hasTopReturn && !shadowedIn(*subScopes, scope) && !(strict && hasTopLevelThis((*parsed)->root))) {
+                Node *prog = appendAndImport(**parsed, (*parsed)->root);
+                Node *block = ast.make(NodeType::BlockStatement, prog->start);
+                block->end = prog->end;
+                block->list = std::move(prog->list);
+                if (!Folder::declaresLexically(block) && !isStrictBody(block->list))
+                  block->flags |= kSynthetic;
+                ++stats.unpacked;
+                changed = true;
+                return block;
+              }
+            } else {
+              llvm::consumeError(parsed.takeError());
+            }
           }
         }
       }
@@ -3023,9 +3734,9 @@ private:
       }
     }
 
-    // 2. `new Function(p1, ..., body)` or `Function(p1, ..., body)`
+    // 2. `new Function(p1, ..., body)` / `Function(...)` / JSFuck `[]["filter"]["constructor"](...)`
     if ((n->is(NodeType::NewExpression) || (n->is(NodeType::CallExpression) && !n->has(kOptional))) &&
-        n->a->is(NodeType::Identifier) && n->a->str == "Function" && !scopes->bindingOf(n->a) && !n->list.empty() &&
+        isFunctionConstructor(n->a) && !n->list.empty() &&
         llvm::none_of(n->list, [](const Node *a) { return a->is(NodeType::SpreadElement); })) {
       std::vector<std::string> parts;
       bool allStr = true;
@@ -3106,7 +3817,8 @@ private:
 
 } // namespace
 
-DeobfuscateStats kraftwerk::js::deobfuscate(AST &ast, const DeobfuscateOptions &opts, std::string *irDump) {
+DeobfuscateStats kraftwerk::js::deobfuscate(AST &ast, const DeobfuscateOptions &opts, std::string *irDump,
+                                            std::string *vmIRDump) {
   DeobfuscateStats stats;
   bool dumpedIR = false;
   for (int unpackRound = 0; unpackRound < 6; ++unpackRound) {
@@ -3144,10 +3856,16 @@ DeobfuscateStats kraftwerk::js::deobfuscate(AST &ast, const DeobfuscateOptions &
       }
       if (opts.proxies)
         changed |= ProxyInliner(ast, stats).run();
-      if (opts.unflatten)
+      if (opts.fold)
+        changed |= propagateSSAConstants(ast, stats);
+      if (opts.unflatten) {
         changed |= Unflattener(ast, stats).run();
+        changed |= StateUnflattener(ast, stats).run();
+      }
       if (opts.protections)
-        changed |= ProtectionRemover(ast, stats).run();
+        changed |= ProtectionRemover(ast, opts, stats).run();
+      if (opts.devirtualize)
+        changed |= devirtualizeJSVMs(ast, stats, vmIRDump);
 #ifdef KRAFTWERK_HAVE_SIMBA
       if (opts.mba)
         changed |= Int32Bridge(ast, stats).run();

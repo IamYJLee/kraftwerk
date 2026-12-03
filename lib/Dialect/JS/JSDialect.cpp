@@ -69,11 +69,15 @@ Operation *JSDialect::materializeConstant(OpBuilder &builder, Attribute value, T
   return ConstantOp::create(builder, loc, type, value);
 }
 
-/// What is known about an operand without a constant: the kind of a leaf
-/// ("object", "function"), else "".
+/// What is known about an operand without a constant: "object", "function",
+/// else "".
 static StringRef leafKind(Value v) {
   if (auto leaf = v.getDefiningOp<LeafOp>())
     return leaf.getKind();
+  if (v.getDefiningOp<ObjectOp>() || v.getDefiningOp<ArrayOp>())
+    return "object";
+  if (v.getDefiningOp<ClosureOp>())
+    return "function";
   return "";
 }
 
@@ -130,5 +134,13 @@ OpFoldResult ConditionalOp::fold(FoldAdaptor adaptor) {
     return js::toBoolean(*t) ? getConsequent() : getAlternate();
   if (StringRef k = leafKind(getTest()); k == "object" || k == "function")
     return getConsequent();
+  return {};
+}
+
+OpFoldResult ToBoolOp::fold(FoldAdaptor adaptor) {
+  if (auto a = valueOf(adaptor.getValue()))
+    return BoolAttr::get(getContext(), js::toBoolean(*a));
+  if (StringRef k = leafKind(getValue()); k == "object" || k == "function")
+    return BoolAttr::get(getContext(), true);
   return {};
 }

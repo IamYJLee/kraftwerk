@@ -1,0 +1,28 @@
+# Function-level js dialect SSA IR and constant/copy propagation (J2):
+# uncaptured locals become SSA values with cf.cond_br folded on constants,
+# captured/global vars stay in js.env_get/env_set, and obfuscated single-
+# assignment temps propagate cleanly without breaking shadowing.
+# REQUIRES: node
+# RUN: kraftwerk-js %s.js --deobfuscate --emit=jsir-ssa | FileCheck %s --check-prefix=IR
+# RUN: kraftwerk-js %s.js --deobfuscate > %t.out.js
+# RUN: FileCheck %s --check-prefix=JS < %t.out.js
+# RUN: node %S/../../utils/js-run.js %s.js > %t.before
+# RUN: node %S/../../utils/js-run.js %t.out.js > %t.after
+# RUN: diff %t.before %t.after
+#
+# IR: func.func @compute(%arg0: !js.value, %arg1: !js.value) -> !js.value {
+# IR:   %0 = js.constant "k"
+# IR:   %1 = js.get_prop %arg1[%0]
+# IR:   %2 = js.binary "+" %arg0, %1
+# IR:   return %2 : !js.value
+# IR: func.func @usesGlobal(%arg0: !js.value) -> !js.value {
+# IR:   js.env_get "G"
+#
+# JS: function compute(x, obj) {
+# JS-NOT: _0x1a
+# JS-NOT: _0x2b
+# JS:   acc = x + obj.k;
+# JS: function shadowedCopy(x) {
+# JS:   const _0x99 = x;
+# JS:   const x = 99;
+# JS:   return _0x99 + x;

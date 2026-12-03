@@ -391,6 +391,14 @@ struct Interpreter::Impl {
     if (obj.isNullish())
       throwError("TypeError", "Cannot read properties of " + std::string(obj.p.kind == JsValue::Null ? "null" : "undefined"));
     if (!obj.isObj()) {
+      if (k == u"constructor") {
+        if (obj.p.kind == JsValue::String)
+          return globals[u"String"];
+        if (obj.p.kind == JsValue::Number)
+          return globals[u"Number"];
+        if (obj.p.kind == JsValue::Boolean)
+          return globals[u"Boolean"];
+      }
       if (obj.p.kind == JsValue::String) {
         const std::u16string &s = obj.p.string;
         if (k == u"length")
@@ -431,12 +439,17 @@ struct Interpreter::Impl {
       if (!seen)
         seen = p;
     }
-    if (o->kind == Object::Array)
+    if (o->kind == Object::Array) {
+      if (k == u"constructor")
+        return globals[u"Array"];
       return arrayMethod(k);
+    }
     if (o->kind == Object::Function || o->kind == Object::NativeFn)
       return functionMethod(k);
     if (o->kind == Object::RegExp)
       return regexpProperty(o, k);
+    if (k == u"constructor" && o->kind == Object::Plain)
+      return globals[u"Object"];
     if (k == u"hasOwnProperty")
       return method("object.hasOwnProperty", [this](const Value &self, std::vector<Value> &a) {
         if (!self.isObj())
@@ -938,6 +951,10 @@ struct Interpreter::Impl {
             r->elems.push_back(o->elems[i]);
         }
         return name == "forEach" ? Value() : Value::obj(r);
+      });
+    if (name == "flat" || name == "fill" || name == "find" || name == "entries" || name == "sort")
+      return method("array." + name, [=](const Value &, V &) -> Value {
+        throw Unsupported{"Array.prototype." + name};
       });
     return Value();
   }

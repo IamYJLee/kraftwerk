@@ -44,6 +44,10 @@ llvm::Expected<std::unique_ptr<AST>> parse(llvm::StringRef source, const ParseOp
 /// quick scan; the parse decides).
 bool looksLikeModule(llvm::StringRef source);
 
+/// Extracts inline JavaScript `<script>` blocks from an HTML document
+/// (skipping external `src=` tags and non-JavaScript `type=` attributes).
+std::string extractHTMLScripts(llvm::StringRef html);
+
 } // namespace kraftwerk::js
 
 #endif
