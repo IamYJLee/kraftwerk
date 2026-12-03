@@ -1,0 +1,226 @@
+# Kraftwerk for JavaScript: deobfuscation on MLIR (plan)
+
+Status: plan (2026-12-03), nothing implemented. Read with `docs/design.md`,
+`docs/dex-design.md` (the closest precedent: a second front end with its own
+dialect, passes and Studio session) and `docs/webui.md`.
+
+## Goal
+
+Open a JavaScript file (a script, an ES module, a bundle, the inline scripts
+of an HTML page) and show readable, deobfuscated JavaScript in Kraftwerk
+Studio, with the agent's tools. The result must be **equivalent** to the
+input: every rewrite comes from exact evaluation or a proof, never a guess.
+What cannot be decided stays as it was.
+
+Outputs:
+
+1. **Deobfuscated JavaScript** that still runs (the main output).
+2. **A beautified view** with scope-aware renaming (works from day one, even
+   before deobfuscation).
+3. The `js` IR for inspection and for the agent.
+
+Non-goals for v1: TypeScript and JSX input (compiled JavaScript only),
+WebAssembly (could later go through the native lifter), running code in a
+browser engine, minified-name recovery beyond the agent's suggestions.
+
+## Is it possible?
+
+Yes. JavaScript obfuscation is a source-to-source problem, and the work done
+for native code and DEX carries over. A survey of what obfuscators do, and
+how each one comes apart:
+
+| Obfuscation (javascript-obfuscator / obfuscator.io and commercial tools) | Undone by |
+| --- | --- |
+| String array: all literals moved to one array, rotated at start-up, read through a decoder (`_0x3a1f(0x1b2)`), optionally base64 or RC4 encoded | The partial evaluator: run the array set-up and the rotation loop, then each decoder call with constant arguments; results become string literals |
+| Hex identifiers (`_0x12ab`) | Scope-aware renaming (by the user, by the agent, by the naming job) |
+| Numeric constants split (`-0x1*0x2a9+0x5d3*0x1+...`) | Constant folding with JS number semantics |
+| Proxy objects and functions (`_0x4f2c['bXk'](a, b)` where `bXk: function(x, y) { return x + y; }`) | Object-literal tracking plus inlining of small pure functions |
+| Control-flow flattening (`'3|1|0|2'.split('|')` and `switch` in `while (true)`) | Unflattening by state propagation: the same resolution idea as native computed jumps and the DEX plan |
+| Dead code and opaque predicates (`if ('abc' === 'abd')`) | Folding, and Z3 proofs for int32 arithmetic (the existing prover) |
+| MBA on integer expressions (`(a ^ b) + 2 * (a & b)`) | SiMBA once the expression is proven int32 (`\| 0`, bitwise ops) |
+| `eval` / `Function` / packers (`eval(function(p,a,c,k,e,d){...})`, `eval(atob(...))`) | Evaluate the argument string, parse it, splice it in |
+| Self-defending code, debug protection, domain locks | Recognisers for the known shapes, removal only when the guarded code is proven not to affect the result |
+| JSFuck and similar encodings | The evaluator (they are constant expressions) |
+| Virtual machines (bytecode plus an interpreter written in JavaScript) | Later: the `vm` dialect work (docs/vm-dialect.md) |
+
+The hard part is not the transformations but JavaScript's semantics: `+` on
+strings, ToNumber and ToInt32, getters and setters, prototypes, `this`,
+closures, hoisting, `with`, direct `eval`. The rule that keeps it sound: the
+evaluator and the passes handle a defined subset exactly and **refuse**
+everything else (the code stays as it was, with a note), as the native
+resolver does.
+
+## Pipeline
+
+```
+.js / .mjs / .html -> tokenizer + parser (C++, ESTree-shaped AST, source positions)
+                   -> scope analysis (bindings, hoisting, captures, direct eval)
+                   -> js dialect (SSA for locals not captured; environments for the rest)
+                   -> js passes (folding, evaluator, inlining, unflattening, MBA, unpacking)
+                   -> JavaScript printer (structured back from the CFG) + beautifier
+```
+
+### Parser
+
+A hand-written recursive-descent parser in C++ for ES2024 scripts and
+modules, producing an ESTree-shaped AST with exact source ranges (Studio maps
+every printed line back to the input, as the native views map lines to
+addresses).
+
+Why not the alternatives:
+- **Babel through node** (available here: node 26, `@babel/parser` in
+  `web/node_modules`): a runtime dependency on node, and Babel is not
+  hardened against hostile input. It serves as the **test oracle** instead:
+  the test corpus is parsed by both, and the ASTs are compared as JSON.
+- **tree-sitter**: the library is installed, but not its JavaScript grammar
+  (downloads are blocked), and tree-sitter trees are concrete syntax, not
+  ESTree.
+
+The parser reads hostile input: bounded recursion (deeply nested
+expressions are an obfuscation technique), every limit checked, and fuzzed
+like the Mach-O loader (docs/security.md).
+
+### Scope analysis
+
+Bindings per scope (`var` hoisted to the function, `let`/`const`/`class` per
+block with the temporal dead zone, function declarations, parameters,
+`arguments`, catch parameters), and for each identifier its binding or
+"global". Captured variables (used by an inner function) and functions with
+a direct `eval` or `with` are marked: their variables stay in environments,
+never become SSA values. This is the analysis renaming needs, so it comes
+first.
+
+### The `js` dialect
+
+The counterpart of `jir`: one value type `!js.value` (any JavaScript value),
+with refinements once known (`!js.number`, `!js.string`, `!js.int32`,
+`!js.bool`). Ops:
+
+- **Values and arithmetic:**
+  - constants: `js.const` (number, string, boolean, null, undefined);
+  - `js.binary`: JavaScript operator semantics, with ToPrimitive, string
+    concatenation and ToNumber;
+  - `js.unary`, `js.typeof`, `js.compare` (strict and loose equality).
+- **Objects and calls:**
+  - properties: `js.get_prop`, `js.set_prop`, `js.delete_prop`;
+  - literals: `js.object`, `js.array`;
+  - functions and calls: `js.closure`, `js.call`, `js.new`.
+- **Environments:** `js.env_get`, `js.env_set` for captured and global
+  variables.
+- **Control flow:** `cf` for branches and loops, plus try/catch/finally,
+  `throw`, generators and `async` (refused at first).
+- **Bridge to `arith`:** where both operands are proven int32 (bitwise
+  operators, `| 0`, `>>> 0` for uint32), operations lower to `arith` on i32.
+  That is where SiMBA, the Z3 path prover and opaque-predicate proofs apply
+  unchanged.
+
+### The evaluator
+
+A partial evaluator over `js`, the JavaScript counterpart of the DEX plan's
+`jir` interpreter and the native FunctionEmulator. Rules:
+
+- **No host execution.** Hostile JavaScript is never run in node or any
+  engine. Node's `vm` module is not a security boundary.
+- **Budgets:** steps, allocations, string length, recursion.
+- **Models for the built-ins decoders use:** `String.fromCharCode`,
+  `charCodeAt`, `charAt`, `split`, `join`, `slice`, `substr`, `indexOf`,
+  `replace` (string patterns), `parseInt`, `parseFloat`, `Number`,
+  `toString(radix)`, `atob`, `btoa`, `decodeURIComponent`,
+  `encodeURIComponent`, `escape`, `unescape`, `Array` push, shift, unshift
+  and splice, `Math`, `JSON.parse`, `RegExp` (a small subset, else refuse).
+- **Anything unmodelled refuses** (environment reads, `Date`, `Math.random`,
+  DOM): the call stays.
+- **Self-defending code** tests `Function.prototype.toString` and regex
+  shapes. The evaluator answers with the original source text, so such
+  checks pass the way they do in a browser.
+
+### Passes
+
+1. Cleanup: constant folding (exact IEEE double and ToInt32 rules), copy
+   propagation, dead code, CSE where pure.
+2. String arrays: find the array, its rotation and the decoder (by shape and
+   by data flow); evaluate them; replace calls with constant arguments by
+   literals; remove the machinery when nothing else uses it.
+3. Proxy inlining: object literals whose properties are never written,
+   holding small pure functions or constants, are inlined at their uses.
+4. Unflattening: dispatch loops over a constant order string or a state
+   variable, decided by folding or proofs, as in the native resolver.
+5. Opaque predicates and MBA: through `arith` and the existing stack.
+6. Unpacking: `eval`, `new Function`, and `setTimeout` with a string whose
+   argument evaluates to a constant are parsed and spliced in, then the
+   pipeline runs again (to a fixpoint, with a depth limit).
+7. Recognisers: debug protection (`debugger` loops on timers), domain locks
+   and self-defending wrappers, removed only when proven not to affect the
+   rest.
+
+### Printer
+
+The IR is structured back into `if`/`while`/`for`/`switch`/`try` (the same
+structuring the DEX pseudo-C uses) and printed as JavaScript, with the
+user's and the agent's names. Original formatting is not kept; source ranges
+are.
+
+## Studio and the agent
+
+- **A new session kind `js`:** open a `.js`, `.mjs` or `.html` file. Panes:
+  - a function list: named functions, methods and anonymous closures,
+    labelled by their position;
+  - views: Original (beautified), Deobfuscated, `js` IR;
+  - a Strings pane listing the decoded string array.
+- **Project database, as for binaries and DEX:** names for bindings
+  (scope-aware: renaming `_0x12ab` renames exactly its binding) and
+  comments.
+- **Agent tools:** `view_function`, `rename` (bindings, the same rules as
+  `rename_variables`), `comment`, `strings`, `evaluate` (the evaluator on an
+  expression, with budgets), `xrefs` (uses of a binding or property name).
+  The naming job ("Name functions…") names functions and variables from the
+  deobfuscated code.
+- **CLI:** `kraftwerk-js` (like `kraftwerk-dex`), for scripts and tests.
+
+## Validation
+
+- **Parser:** the Babel AST as the oracle on a corpus (node is local);
+  fuzzing.
+- **Equivalence (difftest):** run the original and the deobfuscated script on
+  the same inputs in node. This is only for the test corpus, which we write
+  or trust: it executes code, like `kraftwerk-difftest` for native code.
+- **Corpus:** obfuscated fixtures with known plain sources. The obfuscator
+  javascript-obfuscator is not installed and downloads are blocked here. So
+  either the user provides samples or allows installing it, or the first
+  fixtures are hand-written in its styles.
+
+## Milestones
+
+| | Content | Useful on its own |
+| --- | --- | --- |
+| J1 | Parser, scope analysis, beautifier, Studio `js` session with scope-aware rename and comments, agent tools (view, rename), Babel-oracle tests, fuzzing | Yes: reading minified code with names |
+| J2 | `js` dialect, lowering to SSA, folding with JavaScript semantics, the printer from IR, node difftest | Constant splitting and dead code gone |
+| J3 | Evaluator; string arrays, proxy inlining, unflattening, unpacking, recognisers | Typical obfuscator.io output readable |
+| J4 | int32 bridge to `arith`: MBA, opaque predicates with Z3; the naming job for JavaScript; library recognition (known bundle modules by fingerprint) | Commercial-grade arithmetic obfuscation |
+| J5 | JavaScript VMs (interpreter loops) through the `vm` dialect | Virtualised scripts |
+
+J1 is a contained piece: a parser, a scope pass and a printer, plus Studio
+wiring modelled on DEX. J3 is where most of the value and most of the
+semantic care is.
+
+## Risks
+
+- **JavaScript semantics are large.** Mitigation: exact subset, refuse the
+  rest; difftest on every pass.
+- **Big bundles** (webpack, several MB): the parser and scope pass must be
+  linear; the passes run per function on demand, as lifts do.
+- **Dynamic code** (`eval` with runtime strings, `Function` from network
+  data): stays unresolved, marked.
+- **Obfuscators change their output.** Shape recognisers are fragile.
+  Data-flow recognition (an array read only through one decoder) is more
+  robust and comes first.
+
+## Questions for the user
+
+1. Samples: which obfuscators matter (obfuscator.io, Jscrambler, a VM-based
+   protector, packers)? Can you provide samples, or allow installing
+   javascript-obfuscator to generate fixtures?
+2. Must the deobfuscated output stay runnable JavaScript, or is readable
+   pseudo-JavaScript enough? (The plan assumes runnable.)
+3. Is node acceptable as a test-only dependency (parser oracle, difftest)?
+4. Should HTML pages (inline scripts, event handlers) be in v1?
