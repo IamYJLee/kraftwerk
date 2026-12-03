@@ -558,7 +558,13 @@ rename; "Name functions…" names functions and variables and adds comments,
 `runJsNaming`). Not looked at in a browser yet. Samples: the public
 javascript-obfuscator checkout at `/home/adam/javascript-obfuscator`
 needs `yarn install && yarn build` (network) before it can produce
-obfuscated files. Next: J2.
+obfuscated files. J2 step 1: `lib/JS/Semantics.cpp` (exact primitive
+semantics), the `js` dialect (expression trees, folders), `kraftwerk-js
+--deobfuscate` (folding, plain literals and property names); obfuscator
+samples in `test/Inputs/js/obfuscated` (javascript-obfuscator is built at
+`/home/adam/github/javascript-obfuscator`), node equivalence tests
+(`utils/js-run.js`, `utils/js-fold-check.py`, lit feature `node`). Next:
+J3 (evaluator: string arrays, proxies, unflattening, self-defending).
 
 ## Next items (in priority order)
 

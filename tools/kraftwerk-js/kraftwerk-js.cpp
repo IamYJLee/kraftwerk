@@ -1,16 +1,18 @@
 //===- kraftwerk-js.cpp - JavaScript front end driver ---------------------===//
 //
-// kraftwerk-js FILE [--module|--script] [--rename=LINE:COL=NAME ...]
-//              --emit=js|canonical|estree|estree-pos|scopes|roundtrip
+// kraftwerk-js FILE [--module|--script] [--deobfuscate] [--rename=LINE:COL=NAME ...]
+//              --emit=js|canonical|estree|estree-pos|scopes|roundtrip|jsir
 //
 //   js         the program formatted (with the renames)
 //   canonical  the tree in the form the Babel oracle writes (tests)
 //   scopes     every binding: kind, name, scope, declarations, references
 //   roundtrip  checks that printing and parsing again gives the same tree
+//   jsir       the operator trees in the js dialect, before folding
 //
 //===----------------------------------------------------------------------===//
 
 #include "kraftwerk/JS/AST.h"
+#include "kraftwerk/JS/Deobfuscate.h"
 #include "kraftwerk/JS/Parser.h"
 #include "kraftwerk/JS/Printer.h"
 #include "kraftwerk/JS/Scope.h"
@@ -32,6 +34,8 @@ static cl::opt<bool> moduleOpt("module", cl::desc("parse as an ES module"));
 static cl::opt<bool> scriptOpt("script", cl::desc("parse as a script"));
 static cl::opt<std::string> emitOpt("emit", cl::desc("js | canonical | estree | estree-pos | scopes | roundtrip"),
                                     cl::init("js"));
+static cl::opt<bool> deobfuscateOpt("deobfuscate", cl::desc("fold constant expressions and print literals plainly"));
+static cl::opt<bool> statsOpt("deobfuscate-stats", cl::desc("with --deobfuscate: what changed, on stderr"));
 static cl::list<std::string> renameOpt("rename", cl::desc("LINE:COL=NAME: rename the binding at that position"));
 
 /// The byte offset of 1-based line:column (columns in bytes).
@@ -66,8 +70,20 @@ int main(int argc, char **argv) {
       rc = 1;
       return;
     }
-    const AST &a = **ast;
+    AST &a = **ast;
     auto scopes = analyzeScopes(a);
+    std::string ir;
+    if (deobfuscateOpt || emitOpt == "jsir") {
+      DeobfuscateStats st = deobfuscate(a, *scopes, {}, emitOpt == "jsir" ? &ir : nullptr);
+      if (statsOpt)
+        errs() << st.expressions << " expressions, " << st.folded << " folded, " << st.literals
+               << " literals printed plainly\n";
+      scopes = analyzeScopes(a); // the tree changed
+      if (emitOpt == "jsir") {
+        outs() << ir;
+        return;
+      }
+    }
     for (const std::string &r : renameOpt) {
       StringRef pos, name;
       std::tie(pos, name) = StringRef(r).split('=');

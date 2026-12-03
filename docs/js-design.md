@@ -1,9 +1,10 @@
 # Kraftwerk for JavaScript: deobfuscation on MLIR (plan)
 
-Status (2026-12-03): J1 done: parser, scope analysis, printer with renames,
-`kraftwerk-js`, the Studio session and agent tools (docs/webui.md,
-"JavaScript"). Next: the naming job for JavaScript, then J2. See
-"Implementation status" at the end. Read with `docs/design.md`,
+Status (2026-12-03): J1 done (parser, scopes, printer, Studio session,
+agent tools, naming job). J2 step 1 done: value semantics, the `js`
+dialect for expression trees with exact folding, `kraftwerk-js
+--deobfuscate`. Next: J3 (the evaluator), and J2's statement-level SSA when
+J3 needs it. See "Implementation status" at the end. Read with `docs/design.md`,
 `docs/dex-design.md` (the closest precedent: a second front end with its own
 dialect, passes and Studio session) and `docs/webui.md`.
 
@@ -286,4 +287,55 @@ install && yarn build` needs the network). Its 600 test fixtures parse to
 the same trees as Babel's. Its string-array and decoder templates
 (`src/custom-code-helpers`) are the reference for J3's recognisers.
 
-**Next:** J2 (the `js` dialect).
+**Samples generated (2026-12-03):** the obfuscator is built at
+`/home/adam/github/javascript-obfuscator`. `test/Inputs/js/obfuscated`
+holds `programs/features.js` under six option sets (see its README).
+Checked on those and on the obfuscator's sha256 and astring fixtures (10
+option sets each):
+- parse and round trip on all of them;
+- in node, the formatted code behaves like the obfuscated code for every
+  set without self-defending;
+- with self-defending (the low/medium/high presets and the mangled set),
+  the formatted code hangs on purpose: it checks its own formatting with a
+  regex. Disarming it is a J3 recogniser.
+
+**J2 step 1 (2026-12-03):** expression level.
+- **Semantics** (`lib/JS/Semantics.cpp`): ECMAScript's rules for
+  primitives.
+  - Conversions: StringToNumber (whitespace, 0x/0o/0b, Infinity), ToString
+    (Number::toString), ToBoolean, ToInt32/ToUint32.
+  - Operators: all unary ones, and all binary ones except `in` and
+    `instanceof`.
+  - Edge cases: loose equality, string comparison by UTF-16 units, `**`'s
+    NaN and |1|^±∞ cases, `%` as fmod.
+  - Anything needing an object's valueOf/toString or BigInt is not decided.
+- **The `js` dialect** (`include/kraftwerk/Dialect/JS`):
+  - `js.constant`, `js.unary`, `js.binary`, `js.logical`, `js.conditional`
+    with folders on the semantics.
+  - `js.leaf` for unmodelled subexpressions (kind "object" for fresh
+    side-effect-free array/object literals, "function" for function
+    expressions: truthy, typeof known).
+  - Short circuits and `?:` drop an operand only where JavaScript would
+    not evaluate it.
+- **`lib/JS/Deobfuscate.cpp`** (`kraftwerk-js --deobfuscate`,
+  `--emit=jsir`):
+  - every maximal operator tree is lowered to a func.func, folded by the
+    greedy driver and raised back when an operator went away (leaves are
+    the original nodes);
+  - results that have no literal form are written as expressions no local
+    can shadow: NaN `0 / 0`, ±∞ `±1 / 0`, −0 `-0`, undefined `void 0`;
+  - literals with escapes or in hex print plainly;
+  - string member keys and non-computed property keys that are names
+    print as names (`obj['from']` → `obj.from`).
+- **Checks:**
+  - `test/JS/fold.test`;
+  - `fold-semantics.test`: 4000 random constant expressions over tricky
+    values, the same type and exact value in node before and after
+    folding;
+  - `deobfuscate.test`: the six samples behave as their obfuscated
+    originals in node, via `utils/js-run.js`.
+
+**Next:** J3. The evaluator is first: string arrays (the `aN_0x...(idx)`
+calls left in the samples), rotation, base64/RC4 decoders, proxy objects,
+unflattening, and disarming self-defending code. A statement-level SSA
+form in the `js` dialect comes with it, where the evaluator needs one.

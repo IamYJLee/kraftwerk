@@ -1,0 +1,47 @@
+//===- Deobfuscate.h - JavaScript deobfuscation passes -----------*- C++ -*-===//
+//
+// Rewrites a parsed program so it reads like the code before obfuscation,
+// never changing what it does:
+// - folding: every maximal operator tree (unary, binary, logical,
+//   conditional over literals) goes through the `js` dialect, whose folders
+//   follow ECMAScript exactly (kraftwerk/JS/Semantics.h); subexpressions it
+//   does not model are leaves that are never evaluated or dropped (except
+//   where JavaScript itself would not evaluate them). Split constants
+//   (-0x1*0x2a9+0x5d3), !![] and 'ab'+'cd' become literals.
+// - literals: strings and numbers written with escapes or in hex are
+//   printed plainly ('\x48\x69' -> 'Hi', 0x1a3 -> 419).
+// J3 adds the evaluator (string arrays, proxies, unflattening).
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef KRAFTWERK_JS_DEOBFUSCATE_H
+#define KRAFTWERK_JS_DEOBFUSCATE_H
+
+#include "kraftwerk/JS/AST.h"
+
+#include <string>
+
+namespace kraftwerk::js {
+
+class ScopeInfo;
+
+struct DeobfuscateOptions {
+  bool fold = true;
+  bool normalizeLiterals = true;
+};
+
+struct DeobfuscateStats {
+  unsigned expressions = 0; // operator trees looked at
+  unsigned folded = 0;      // trees that changed
+  unsigned literals = 0;    // literals printed plainly
+};
+
+/// Rewrites `ast` in place. `scopes` (of `ast` before the rewrite) tells
+/// whether `undefined` is the global one; analyse again afterwards. With
+/// `irDump`, the folded expressions' IR is written there (before folding).
+DeobfuscateStats deobfuscate(AST &ast, const ScopeInfo &scopes, const DeobfuscateOptions &opts = {},
+                             std::string *irDump = nullptr);
+
+} // namespace kraftwerk::js
+
+#endif

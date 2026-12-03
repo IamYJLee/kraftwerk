@@ -1,0 +1,35 @@
+# Folding in the js dialect (J2): exact for primitives, leaves untouched,
+# short circuits drop an operand only where JavaScript would not evaluate it.
+# RUN: kraftwerk-js %s.js --deobfuscate | FileCheck %s
+# CHECK:      a = 0;
+# CHECK-NEXT: b = 1;
+# CHECK-NEXT: c = 'abc12';
+# CHECK-NEXT: d = f() && 0 || "d";
+# CHECK-NEXT: e = true;
+# CHECK-NEXT: g = h();
+# CHECK-NEXT: i = 'objectfunctionundefinedobject';
+# CHECK-NEXT: j = 'Hello' + q;
+# CHECK-NEXT: k = 0 / 0;
+# CHECK-NEXT: l = -0;
+# CHECK-NEXT: m = -1 / 0;
+# CHECK-NEXT: n = 1009;
+# CHECK-NEXT: o = (1, 2) + 3;
+# CHECK-NEXT: p = obj.from(419);
+# CHECK-NEXT: r = { aBcDe: 1, ['__proto__']: 2, 'not-a-name': 3 };
+# CHECK-NEXT: s = x[k2] + [f()] + !g();
+# CHECK-NEXT: t = -1;
+# CHECK-NEXT: u = 4294967295;
+# CHECK-NEXT: v = void 0;
+# CHECK-NEXT: w = function(undefined) {
+# CHECK-NEXT:   return typeof undefined;
+# CHECK-NEXT: };
+#
+# Unchanged without --deobfuscate.
+# RUN: kraftwerk-js %s.js | FileCheck %s --check-prefix=PLAIN
+# PLAIN: a = -0x1 * 0x2a9 + 0x5d3 * 0x1 + -0x32a;
+#
+# The IR of an expression before folding.
+# RUN: kraftwerk-js %s.js --emit=jsir | FileCheck %s --check-prefix=IR
+# IR: func.func @expr() -> !js.value {
+# IR:   %{{.*}} = js.leaf 0 ""
+# IR:   %{{.*}} = js.logical "&&"

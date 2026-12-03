@@ -43,6 +43,8 @@ config.substitutions.append(("%python", sys.executable))
 # web/node_modules/@babel/parser).
 repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 babel_parser = os.path.join(repo_root, "web", "node_modules", "@babel", "parser")
+if shutil.which("node"):
+    config.available_features.add("node")
 if shutil.which("node") and os.path.isdir(babel_parser):
     config.available_features.add("babel")
     config.substitutions.append(("%js-oracle", "node " + os.path.join(repo_root, "utils", "js-oracle.mjs")))

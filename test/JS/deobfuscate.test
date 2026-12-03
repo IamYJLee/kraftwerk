@@ -1,0 +1,37 @@
+# Output of the public javascript-obfuscator (test/Inputs/js/obfuscated,
+# generated from test/Inputs/js/programs/features.js): deobfuscated (J2:
+# folding, plain literals and property names), it behaves exactly as the
+# obfuscated code (node, in a fresh context: utils/js-run.js). That is the
+# baseline, not the original program: --transform-object-keys builds objects
+# in another key order, which shows in the output.
+# REQUIRES: node
+# RUN: kraftwerk-js %S/../Inputs/js/obfuscated/features.default.js --deobfuscate > %t.default.js
+# RUN: node %S/../../utils/js-run.js %t.default.js > %t.default.out
+# RUN: node %S/../../utils/js-run.js %S/../Inputs/js/obfuscated/features.default.js > %t.default.obf
+# RUN: diff %t.default.obf %t.default.out
+# RUN: kraftwerk-js %S/../Inputs/js/obfuscated/features.b64.js --deobfuscate > %t.b64.js
+# RUN: node %S/../../utils/js-run.js %t.b64.js > %t.b64.out
+# RUN: node %S/../../utils/js-run.js %S/../Inputs/js/obfuscated/features.b64.js > %t.b64.obf
+# RUN: diff %t.b64.obf %t.b64.out
+# RUN: kraftwerk-js %S/../Inputs/js/obfuscated/features.rc4.js --deobfuscate > %t.rc4.js
+# RUN: node %S/../../utils/js-run.js %t.rc4.js > %t.rc4.out
+# RUN: node %S/../../utils/js-run.js %S/../Inputs/js/obfuscated/features.rc4.js > %t.rc4.obf
+# RUN: diff %t.rc4.obf %t.rc4.out
+# RUN: kraftwerk-js %S/../Inputs/js/obfuscated/features.cff.js --deobfuscate > %t.cff.js
+# RUN: node %S/../../utils/js-run.js %t.cff.js > %t.cff.out
+# RUN: node %S/../../utils/js-run.js %S/../Inputs/js/obfuscated/features.cff.js > %t.cff.obf
+# RUN: diff %t.cff.obf %t.cff.out
+# RUN: kraftwerk-js %S/../Inputs/js/obfuscated/features.dead.js --deobfuscate > %t.dead.js
+# RUN: node %S/../../utils/js-run.js %t.dead.js > %t.dead.out
+# RUN: node %S/../../utils/js-run.js %S/../Inputs/js/obfuscated/features.dead.js > %t.dead.obf
+# RUN: diff %t.dead.obf %t.dead.out
+# RUN: kraftwerk-js %S/../Inputs/js/obfuscated/features.expr.js --deobfuscate > %t.expr.js
+# RUN: node %S/../../utils/js-run.js %t.expr.js > %t.expr.out
+# RUN: node %S/../../utils/js-run.js %S/../Inputs/js/obfuscated/features.expr.js > %t.expr.obf
+# RUN: diff %t.expr.obf %t.expr.out
+#
+# What J2 removes: split numbers, escaped and split strings, bracketed
+# property names, typeof of known values.
+# RUN: kraftwerk-js %S/../Inputs/js/obfuscated/features.expr.js --deobfuscate | FileCheck %s
+# CHECK: Counter.from(40).inc()
+# CHECK: console.log(caught, 'undefined', 'object', 0.30000000000000004, 1024, 1)

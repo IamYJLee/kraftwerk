@@ -1,0 +1,11 @@
+# Folding agrees with node on 4000 random constant expressions over tricky
+# primitive values and every operator (utils/js-fold-check.py): the type
+# and exact value of every result is the same before and after.
+# REQUIRES: node
+# RUN: %python %S/../../utils/js-fold-check.py %t.js 4000 5
+# RUN: node %t.js > %t.before
+# RUN: kraftwerk-js %t.js --deobfuscate > %t.folded.js
+# RUN: node %t.folded.js > %t.after
+# RUN: diff %t.before %t.after
+# RUN: kraftwerk-js %t.js --deobfuscate --deobfuscate-stats 2>&1 >/dev/null | FileCheck %s
+# CHECK: expressions, {{[0-9][0-9][0-9][0-9]}} folded
