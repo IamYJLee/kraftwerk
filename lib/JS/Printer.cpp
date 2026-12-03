@@ -139,6 +139,8 @@ public:
     PrintResult r;
     r.text = std::move(out);
     r.lineSource = std::move(lineSource);
+    r.names = std::move(names);
+    r.functions = std::move(functions);
     return r;
   }
 
@@ -149,6 +151,21 @@ private:
   unsigned level = 0;
   uint32_t curSource = UINT32_MAX;
   bool atLineStart = true;
+  std::vector<PrintResult::Name> names;
+  std::vector<std::pair<const Node *, unsigned>> functions;
+
+  /// An identifier that may belong to a binding: written and recorded.
+  void writeName(const Node *id) {
+    write("");
+    std::string n = nameOf(id);
+    names.push_back({uint32_t(out.size()), uint32_t(n.size()), id});
+    write(n);
+  }
+  /// The function `fn` starts at the current output position.
+  void markFunction(const Node *fn) {
+    write("");
+    functions.push_back({fn, unsigned(lineSource.size())});
+  }
 
   // --- output ---
 
@@ -496,12 +513,13 @@ private:
     bool first = true;
     for (const Node *s : n->list) {
       if (s->is(NodeType::ImportDefaultSpecifier)) {
-        write(nameOf(s->b));
+        writeName(s->b);
         first = false;
       } else if (s->is(NodeType::ImportNamespaceSpecifier)) {
         if (!first)
           write(", ");
-        write("* as " + nameOf(s->b));
+        write("* as ");
+        writeName(s->b);
         first = false;
       } else {
         named.push_back(s);
@@ -516,12 +534,11 @@ private:
           write(", ");
         const Node *s = named[i];
         std::string local = nameOf(s->b);
-        if (s->a->is(NodeType::Identifier) && s->a->str == local) {
-          write(local);
-        } else {
+        if (!(s->a->is(NodeType::Identifier) && s->a->str == local)) {
           moduleName(s->a);
-          write(" as " + local);
+          write(" as ");
         }
+        writeName(s->b);
       }
       write(" }");
     }
@@ -543,7 +560,10 @@ private:
       write(i ? ", " : " ");
       const Node *s = n->list[i];
       std::string local = s->a->is(NodeType::Identifier) && !n->b ? nameOf(s->a) : s->a->str;
-      write(local);
+      if (s->a->is(NodeType::Identifier) && !n->b)
+        writeName(s->a);
+      else
+        write(local);
       bool same = s->b->is(NodeType::Identifier) && s->a->is(NodeType::Identifier) && s->b->str == local;
       if (!same) {
         write(" as ");
@@ -572,19 +592,23 @@ private:
   }
 
   void function(const Node *n) {
+    markFunction(n);
     if (n->has(kAsync))
       write("async ");
     write("function");
     if (n->has(kGenerator))
       write("*");
-    if (n->a)
-      write(" " + nameOf(n->a));
+    if (n->a) {
+      write(" ");
+      writeName(n->a);
+    }
     params(n->list);
     write(" ");
     blockInline(n->d->list);
   }
 
   void arrow(const Node *n) {
+    markFunction(n);
     if (n->has(kAsync))
       write("async ");
     params(n->list);
@@ -611,6 +635,7 @@ private:
 
   /// A method's head and body: [static ][async ][*][get |set ]key(params) {}
   void method(const Node *key, const Node *fn, StringRef kind, bool computed, bool isStatic) {
+    markFunction(fn);
     if (isStatic)
       write("static ");
     if (kind == "get" || kind == "set")
@@ -627,8 +652,10 @@ private:
 
   void classNode(const Node *n) {
     write("class");
-    if (n->a)
-      write(" " + nameOf(n->a));
+    if (n->a) {
+      write(" ");
+      writeName(n->a);
+    }
     if (n->b) {
       write(" extends ");
       expr(n->b, PCall);
@@ -679,7 +706,7 @@ private:
   void pattern(const Node *p) {
     switch (p->type) {
     case NodeType::Identifier:
-      write(nameOf(p));
+      writeName(p);
       break;
     case NodeType::ArrayPattern:
       write("[");
@@ -942,13 +969,14 @@ private:
     }
     if (p->has(kShorthand) && p->b->is(NodeType::Identifier) && p->a->is(NodeType::Identifier) &&
         nameOf(p->b) == p->a->str) {
-      write(nameOf(p->b));
+      writeName(p->b);
       return;
     }
     if (p->has(kShorthand) && p->b->is(NodeType::AssignmentExpression)) { // {a = 1} in a pattern
       const Node *target = p->b->a;
       if (target->is(NodeType::Identifier) && nameOf(target) == p->a->str) {
-        write(nameOf(target) + " = ");
+        writeName(target);
+        write(" = ");
         expr(p->b->b, PAssign);
         return;
       }
@@ -991,7 +1019,7 @@ private:
   void exprInner(const Node *n, bool noIn) {
     switch (n->type) {
     case NodeType::Identifier:
-      write(nameOf(n));
+      writeName(n);
       break;
     case NodeType::PrivateIdentifier:
       write("#" + n->str);

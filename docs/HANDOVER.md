@@ -551,8 +551,11 @@ Plan and status: `docs/dex-design.md`. Committed on branch `android-dex` (no rem
 (checked against Babel on 3,047 files, fuzzed), scope analysis with safe
 renaming, printer (round trip exact on the corpus, V8 accepts the output),
 `kraftwerk-js`, `test/JS` (the Babel comparison needs node and
-`web/node_modules`: lit feature `babel`). Next: the Studio `js` session and
-agent tools, then J2.
+`web/node_modules`: lit feature `babel`). Studio: JavaScript sessions
+(`JsSession`, `JsTools`, `JsPanes.tsx`; `n` renames variables, saved in
+the project database; agent tools view_code, list_functions, variables,
+rename). Not looked at in a browser yet. Next: the naming job for
+JavaScript, then J2.
 
 ## Next items (in priority order)
 

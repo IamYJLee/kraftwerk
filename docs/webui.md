@@ -297,3 +297,27 @@ to its own layout (`web/src/components/DexPanes.tsx`, saved as
 `/api/state` and `/api/open` return `{kind: "dex", path, name, format: "DEX"|"APK", dexFiles, classes, methods}` for these sessions. The agent has its own tools on a DEX session (`lib/Service/DexTools.cpp`): `list_classes`, `list_methods`, `view_method` (any view, optional deobfuscation; opens the method in the UI via an `open_method` event), `xrefs`, `strings`, `read_result`; its context is the current method and view, and method symbols in its answers are links. `kraftwerk-server app.dex --tool=view_method --tool-args='{"method":"Lcls;->m"}'` runs one tool. The agent can also `rename` and `comment`.
 
 Project database for DEX sessions (`PATH.kraftwerk.db`, tables `dex_names`, `dex_comments`, `extra`): user names for classes (`Lcls;`), methods (`Lcls;->m(..)R`) and fields (`Lcls;->f:T`), comments on any of them, and the agent conversation. Names must be Java identifiers; constructors cannot be renamed. The Java view prints the names (declaration, calls, field accesses, types) and the method's comment above it; the Classes pane, Xrefs and the footer show them too. Right-click a class or method to rename it; `n` renames and `;` comments the current method. `GET /api/dex/annotations` gives `{names, comments}`, `POST /api/dex/annotate {sym, name?, comment?}` sets them (an empty value removes), and `/api/extra` works for DEX sessions.
+
+## JavaScript
+
+Opening a `.js`, `.mjs` or `.cjs` file starts a JavaScript session (`lib/Service/JsSession.cpp` on the front end in `lib/JS`, plan in `docs/js-design.md`). It has its own layout (`web/src/components/JsPanes.tsx`):
+- **Code:** the program formatted by Kraftwerk's printer, with the names given so far.
+- **Functions:** declarations, expressions, arrows and methods, labelled by name, by the variable or property they're assigned to, or by line. A click scrolls the code view there.
+- **Agent.**
+
+`n` on an identifier asks the server which variable it is (`GET /api/js/binding?line&col`). Keywords, property names, globals and variables reachable by name (`eval`, `with`) get a status message instead of the dialog. The rename (`POST /api/js/rename {line, col, name}`) is checked by the scope analysis: a name that clashes, shadows or captures another identifier is refused with the line:column where meaning would change. Esc goes back.
+
+Project database: `PATH.kraftwerk.db`.
+- **`js_names(decl, original, name)`:** the declaration's source offset and its original name. A row whose declaration no longer has that name, because the file changed, is ignored rather than put on another variable.
+- **`extra`:** the agent conversation.
+
+Agent tools (`lib/Service/JsTools.cpp`):
+- **`view_code`:** a function, or a line range of the formatted view, which moves the user's view there.
+- **`list_functions`.**
+- **`variables`:** a function's parameters and locals, or the top level's, with uses and whether they can be renamed.
+- **`rename`:** `[{line, name, new_name}]`; refused entries are reported with the reason.
+- **`read_result`.**
+
+The context sent with each question is the cursor line and the function around it. `kraftwerk-server FILE.js --tool=NAME --tool-args=JSON` runs one tool (`test/JS/session.test`).
+
+Not yet: comments, the naming job ("Name functions…") for JavaScript, deobfuscation (J2/J3).

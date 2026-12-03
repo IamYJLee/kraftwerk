@@ -31,6 +31,11 @@ The loaders parse attacker-controlled offsets and counts.
     each is bounded by the fixup data's size or the page size.
   After the fixes: 0 crashes, 0 hangs in all 3,610 cases.
 - **ELF and PE.** Not fuzzed yet. Same approach applies (open item).
+- **JavaScript** (`lib/JS`, Studio's JavaScript sessions): parsed, never
+  executed. The parser has a nesting limit and a tree-depth limit, and tree
+  consumers run with a large stack. Fuzzed: 1,500 mutated files through
+  parse, scope analysis, printing and re-parsing; no crash, hang or tree
+  change.
 - **Rule for new loader code:** every count and offset read from the file is
   bounded by the data it indexes before it drives a loop or an allocation,
   and every byte read goes through a bounds-checked accessor. LLVM's object

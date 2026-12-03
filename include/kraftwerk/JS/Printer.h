@@ -33,6 +33,16 @@ struct PrintResult {
   /// Per output line: the source offset of the statement or member the
   /// line belongs to (UINT32_MAX: none).
   std::vector<uint32_t> lineSource;
+  /// Every printed binding identifier and reference: byte offset in `text`
+  /// and length (so a position in the output finds its variable).
+  struct Name {
+    uint32_t offset, length;
+    const Node *ident;
+  };
+  std::vector<Name> names;
+  /// Every function (declaration, expression, arrow, method; the node) and
+  /// the 1-based output line it starts on.
+  std::vector<std::pair<const Node *, unsigned>> functions;
 };
 
 PrintResult printJS(const Node *program, const PrintOptions &opts = {});

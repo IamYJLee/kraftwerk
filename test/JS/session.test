@@ -1,0 +1,26 @@
+# A JavaScript file in Studio (kraftwerk-server's JsSession and agent tools):
+# functions, the formatted view, variables, renames saved in the project
+# database and applied when the file is opened again.
+# RUN: rm -rf %t && mkdir -p %t && cp %S/../Inputs/js/obfuscated.js %t/o.js
+# RUN: kraftwerk-server %t/o.js --tool=list_functions | FileCheck %s --check-prefix=FUNCS
+# FUNCS: line      2  anonymous (line 2) (2 params)
+# FUNCS: line     15  _0x3c4d (1 params)
+# FUNCS: line     17  aBcDe (2 params)
+# FUNCS: ; 5 of 5 functions
+# RUN: kraftwerk-server %t/o.js --tool=variables --tool-args='{"function":"_0x3c4d"}' | FileCheck %s --check-prefix=VARS
+# VARS: parameter        _0x6a7b8c                line     15  3 uses
+# VARS: var              _0x1a                    line     26  1 uses
+# RUN: kraftwerk-server %t/o.js --tool=rename --tool-args='{"renames":[{"line":15,"name":"_0x3c4d","new_name":"greet"},{"line":15,"name":"_0x6a7b8c","new_name":"count"},{"line":26,"name":"_0x1a","new_name":"count"}]}' | FileCheck %s --check-prefix=RENAME
+# RENAME: renamed:
+# RENAME-NEXT: _0x3c4d -> greet
+# RENAME-NEXT: _0x6a7b8c -> count
+# RENAME-NEXT: not renamed:
+# RENAME-NEXT: line 26: _0x1a: 'count' is already declared in that scope
+# A new process: the names come from the project database.
+# RUN: kraftwerk-server %t/o.js --tool=view_code --tool-args='{"function":"greet"}' | FileCheck %s --check-prefix=VIEW
+# VIEW: 15  function greet(count) {
+# VIEW: 26{{ +}}var _0x1a = _0x9d0e1f['aBcDe'](count, -0x1 * 0x2a9 + 0x5d3 * 0x1 + -0x32a);
+# VIEW: 34{{ +}}count = count || 0x0;
+# VIEW: ; lines 15..39 of 39
+# RUN: not kraftwerk-server %t/o.js --tool=view_code --tool-args='{"function":"nosuch"}' | FileCheck %s --check-prefix=NOFN
+# NOFN: error: no function 'nosuch'

@@ -5,10 +5,12 @@ export type Hex = string;
 
 export interface Segment { addr: Hex; name: string; size: number; exec: boolean; write: boolean }
 export interface SessionInfo {
-  /** 'dex' for a DEX/APK (then only path, name, format, dexFiles, classes, methods). */
-  kind?: 'dex';
+  /** 'dex' for a DEX/APK (then only path, name, format, dexFiles, classes, methods);
+   *  'js' for a JavaScript file (path, name, format, module, functions, lines). */
+  kind?: 'dex' | 'js';
+  module?: boolean; lines?: number;
   dexFiles?: number; classes?: number; methods?: number;
-  path: string; name: string; format: 'PE' | 'ELF' | 'Mach-O' | 'DEX' | 'APK'; abi: string;
+  path: string; name: string; format: 'PE' | 'ELF' | 'Mach-O' | 'DEX' | 'APK' | 'JavaScript'; abi: string;
   /** What the loader wants the user to know (fat slice taken, encrypted text). */
   notes?: string[];
   entry: Hex; base: Hex; functions: number; imports: number;

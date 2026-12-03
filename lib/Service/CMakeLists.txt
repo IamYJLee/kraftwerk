@@ -23,6 +23,8 @@ add_mlir_library(KraftwerkService
   Analysis.cpp
   DexSession.cpp
   DexTools.cpp
+  JsSession.cpp
+  JsTools.cpp
   Disassembler.cpp
   ${KRAFTWERK_FUNCTION_EMULATOR}
   LiftPipeline.cpp
@@ -46,6 +48,7 @@ add_mlir_library(KraftwerkService
   ${KRAFTWERK_ARM_LIB}
   KraftwerkDalvik
   KraftwerkJIRToC
+  KraftwerkJS
   KraftwerkEmu
   KraftwerkMachToLLVM
   KraftwerkSupport

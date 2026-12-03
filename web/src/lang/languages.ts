@@ -117,6 +117,58 @@ const asmParser: StreamParser<{ seenMnemonic: boolean }> = {
   },
 };
 
+const jsKeywords = new Set([
+  'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger', 'default', 'delete', 'do', 'else', 'export',
+  'extends', 'finally', 'for', 'function', 'if', 'import', 'in', 'instanceof', 'new', 'return', 'super', 'switch',
+  'this', 'throw', 'try', 'typeof', 'var', 'void', 'while', 'with', 'yield', 'let', 'static', 'async', 'await', 'of',
+  'get', 'set',
+]);
+const jsAtoms = new Set(['true', 'false', 'null', 'undefined', 'NaN', 'Infinity']);
+
+// JavaScript: enough for formatted output (the Kraftwerk printer's), not a
+// full lexer (a `/` after a value is division, elsewhere a regex).
+const jsParser: StreamParser<{ template: number; lastValue: boolean }> = {
+  name: 'javascript',
+  startState: () => ({ template: 0, lastValue: false }),
+  token(stream, state) {
+    if (state.template > 0 && !stream.match(/^\$\{/, false)) {
+      // inside a template literal
+      while (!stream.eol()) {
+        if (stream.match('${', false)) break;
+        const ch = stream.next();
+        if (ch === '\\') stream.next();
+        else if (ch === '`') { state.template--; state.lastValue = true; return 'string'; }
+      }
+      return 'string';
+    }
+    if (stream.eatSpace()) return null;
+    if (stream.match('//')) { stream.skipToEnd(); return 'comment'; }
+    if (stream.match('/*')) { while (!stream.eol() && !stream.match('*/')) stream.next(); return 'comment'; }
+    if (stream.match(/^'(?:[^'\\]|\\.)*'?|^"(?:[^"\\]|\\.)*"?/)) { state.lastValue = true; return 'string'; }
+    if (stream.match('`')) { state.template++; return 'string'; }
+    if (stream.match('${')) { state.lastValue = false; return 'punctuation'; }
+    if (!state.lastValue && stream.match(/^\/(?:[^/\\[\n]|\\.|\[(?:[^\]\\]|\\.)*\])+\/[a-z]*/)) { state.lastValue = true; return 'regexp'; }
+    if (stream.match(/^(?:0[xX][0-9a-fA-F_]+|0[oO][0-7_]+|0[bB][01_]+|(?:\d[\d_]*\.?[\d_]*|\.\d[\d_]*)(?:[eE][+-]?\d+)?)n?/)) {
+      state.lastValue = true; return 'number';
+    }
+    const m = stream.match(/^#?[A-Za-z_$\u0080-\uffff][\w$\u0080-\uffff]*/) as RegExpMatchArray | null;
+    if (m) {
+      const w = m[0];
+      state.lastValue = !jsKeywords.has(w) || w === 'this' || w === 'super';
+      if (jsKeywords.has(w)) return 'keyword';
+      if (jsAtoms.has(w)) return 'atom';
+      if (stream.match(/^\s*\(/, false)) return 'function(variableName)';
+      return 'variableName';
+    }
+    const ch = stream.next();
+    if (ch === '}' && state.template > 0) return 'punctuation';
+    state.lastValue = ch === ')' || ch === ']' || ch === '}';
+    return /[{}()[\];,.]/.test(ch ?? '') ? 'punctuation' : 'operator';
+  },
+  languageData: { commentTokens: { line: '//' } },
+};
+export const jsLanguage = StreamLanguage.define(jsParser);
+
 export const mlirLanguage = StreamLanguage.define(mlirParser);
 const cKeywords = new Set([
   'if', 'else', 'for', 'while', 'do', 'return', 'goto', 'switch', 'case', 'default', 'break',

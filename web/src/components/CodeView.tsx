@@ -126,17 +126,24 @@ export interface CodeViewProps {
   marks?: TextMark[];
   /** Bubbles in a gutter next to the lines, by normalized hex address. */
   lineBadges?: Map<string, LineBadge>;
-  /** N on an identifier (the word at the cursor): rename it. */
-  onRenameWord?: (word: string) => void;
+  /** N on an identifier (the word at the cursor): rename it. `line` and
+   *  `col` (1-based, UTF-16 units) are where the cursor is. */
+  onRenameWord?: (word: string, line: number, col: number) => void;
+  /** Scroll to this 1-based line (and select it) when it changes. */
+  scrollToLine?: { line: number; seq: number };
+  /** The cursor moved to this 1-based line. */
+  onCursorLine?: (line: number) => void;
 }
 
-export function CodeView({ text, addrs, language, highlight, onAddrClick, showLineNumbers = true, marks, lineBadges, onRenameWord }: CodeViewProps) {
+export function CodeView({ text, addrs, language, highlight, onAddrClick, showLineNumbers = true, marks, lineBadges, onRenameWord, scrollToLine, onCursorLine }: CodeViewProps) {
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
   const clickRef = useRef(onAddrClick);
   clickRef.current = onAddrClick;
   const renameRef = useRef(onRenameWord);
   renameRef.current = onRenameWord;
+  const cursorRef = useRef(onCursorLine);
+  cursorRef.current = onCursorLine;
   const addrRef = useRef<string[]>(addrs ?? []);
 
   useEffect(() => {
@@ -162,12 +169,18 @@ export function CodeView({ text, addrs, language, highlight, onAddrClick, showLi
           const w = v.state.wordAt(v.state.selection.main.head);
           if (!w) return false;
           const word = v.state.sliceDoc(w.from, w.to);
-          if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(word)) return false;
-          renameRef.current(word);
+          if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(word)) return false;
+          const head = v.state.selection.main.head;
+          const line = v.state.doc.lineAt(head);
+          renameRef.current(word, line.number, head - line.from + 1);
           return true;
         },
       }, ...searchKeymap, ...defaultKeymap]),
       highlightField(lineAddrs),
+      EditorView.updateListener.of((u) => {
+        if (u.selectionSet && cursorRef.current)
+          cursorRef.current(u.state.doc.lineAt(u.state.selection.main.head).number);
+      }),
       EditorView.domEventHandlers({
         mousedown(e, v) {
           if (e.button !== 0 || e.detail < 1) return false;
@@ -225,6 +238,14 @@ export function CodeView({ text, addrs, language, highlight, onAddrClick, showLi
     const inView = !!c && c.top >= rect.top && c.bottom <= rect.bottom;
     if (!inView) v.dispatch({ effects: EditorView.scrollIntoView(line.from, { y: 'center' }) });
   }, [highlight, text]);
+
+  useEffect(() => {
+    const v = view.current;
+    if (!v || !scrollToLine || scrollToLine.line < 1 || scrollToLine.line > v.state.doc.lines) return;
+    const line = v.state.doc.line(scrollToLine.line);
+    v.dispatch({ selection: { anchor: line.from }, effects: EditorView.scrollIntoView(line.from, { y: 'start', yMargin: 40 }) });
+    v.focus();
+  }, [scrollToLine, text]);
 
   return <div className="cm-host" ref={host} />;
 }

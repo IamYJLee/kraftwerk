@@ -1,8 +1,9 @@
 # Kraftwerk for JavaScript: deobfuscation on MLIR (plan)
 
-Status (2026-12-03): J1 core done (parser, scope analysis, printer with
-renames, `kraftwerk-js`, tests); J1's Studio session and agent tools next.
-See "Implementation status" at the end. Read with `docs/design.md`,
+Status (2026-12-03): J1 done: parser, scope analysis, printer with renames,
+`kraftwerk-js`, the Studio session and agent tools (docs/webui.md,
+"JavaScript"). Next: the naming job for JavaScript, then J2. See
+"Implementation status" at the end. Read with `docs/design.md`,
 `docs/dex-design.md` (the closest precedent: a second front end with its own
 dialect, passes and Studio session) and `docs/webui.md`.
 
@@ -268,11 +269,12 @@ semantic care is.
 - **`kraftwerk-js`:** `--emit=js|scopes|canonical|estree|roundtrip` and
   `--rename=LINE:COL=NAME`.
 
-**Next (J1, Studio):**
-- a `js` session kind in kraftwerk-server: open `.js`/`.mjs`, the formatted
-  view with line mapping, `n` to rename a variable, renames in the project
-  database;
-- agent tools: view, rename, scopes;
-- the naming job for JavaScript functions and variables.
+**J1 Studio (2026-12-03):** `JsSession`/`JsTools` in `lib/Service`, the
+`js` session kind in kraftwerk-server (`/api/js/view|binding|rename`, the
+JavaScript agent), `web/src/components/JsPanes.tsx` (code with a
+JavaScript highlighter, functions, agent; `n` renames), renames in the
+project database keyed by declaration offset and original name. Test:
+`test/JS/session.test`.
 
-Then J2 (the `js` dialect).
+**Next:** the naming job for JavaScript functions and variables, comments,
+then J2 (the `js` dialect).

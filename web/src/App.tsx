@@ -17,6 +17,7 @@ import { PatchPane } from './components/PatchPane';
 import { GraphPane } from './components/GraphPane';
 import { ImportsPane, ExportsPane } from './components/ImportsPane';
 import { DexDock } from './components/DexPanes';
+import { JsDock, useJsStatus } from './components/JsPanes';
 import { JobsPane } from './components/JobsPane';
 import { CvePane } from './components/CvePane';
 import { CveDiffPopup } from './components/CveBubble';
@@ -132,6 +133,7 @@ export function App() {
   const dock = useRef<DockviewApi | null>(null);
   const session = useStore((s) => s.session);
   const status = useStore((s) => s.status);
+  const jsStatus = useJsStatus();
   const cursor = useStore((s) => s.cursor);
   const func = useStore((s) => s.func);
   const lift = useStore((s) => s.lift);
@@ -197,18 +199,18 @@ export function App() {
     <div className="app">
       <Toolbar />
       <div className="dock">
-        {session?.kind === 'dex' ? <DexDock key={session.path} /> : (
+        {session?.kind === 'js' ? <JsDock key={session.path} /> : session?.kind === 'dex' ? <DexDock key={session.path} /> : (
           <DockviewReact components={components} onReady={onReady}
                          theme={{ name: 'kw', className: 'dockview-theme-kw' }} />
         )}
       </div>
       <div className="statusbar">
-        <span className="grow">{status}</span>
+        <span className="grow">{session?.kind === 'js' ? jsStatus : status}</span>
         {session && <span>{session.format} · {session.name}{session.loader ? ' · loader applied' : ''}</span>}
         {func && <span>{displayName(big(func.addr))}</span>}
         {cursor !== null && <span>{hex(cursor)}</span>}
         {lift?.running && <span>lifting… {lift.elapsed.toFixed(1)}s</span>}
-        <span title="Keys">F5 lift · Space graph · g goto · n rename · ; comment · x xrefs · Esc back</span>
+        <span title="Keys">{session?.kind === 'js' ? 'n rename variable · Esc back' : 'F5 lift · Space graph · g goto · n rename · ; comment · x xrefs · Esc back'}</span>
         <a className="addr-link" style={{ fontFamily: 'inherit' }} onClick={resetLayout}>reset layout</a>
         <span className="copyright">{COPYRIGHT}</span>
       </div>

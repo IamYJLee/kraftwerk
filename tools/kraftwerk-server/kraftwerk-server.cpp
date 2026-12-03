@@ -13,6 +13,8 @@
 #include "kraftwerk/Support/Copyright.h"
 #include "kraftwerk/Service/DexSession.h"
 #include "kraftwerk/Service/DexTools.h"
+#include "kraftwerk/Service/JsSession.h"
+#include "kraftwerk/Service/JsTools.h"
 #include "kraftwerk/Service/VarNames.h"
 #include "kraftwerk/Service/JNI.h"
 #include "kraftwerk/Service/Disassembler.h"
@@ -256,6 +258,7 @@ struct State {
   std::mutex mu;
   std::shared_ptr<Session> session;
   std::shared_ptr<DexSession> dex; // a DEX/APK instead of a native binary
+  std::shared_ptr<JsSession> js;   // a JavaScript file
   std::map<std::string, std::shared_ptr<Job>> jobs;
   std::deque<std::string> jobOrder;
   unsigned nextJob = 1;
@@ -274,6 +277,10 @@ struct State {
   std::shared_ptr<DexSession> currentDex() {
     std::lock_guard<std::mutex> g(mu);
     return dex;
+  }
+  std::shared_ptr<JsSession> currentJs() {
+    std::lock_guard<std::mutex> g(mu);
+    return js;
   }
 };
 
@@ -408,7 +415,20 @@ json::Value dexSessionJson(DexSession &d) {
                       {"methods", int64_t(d.methodCount())}};
 }
 
+json::Value jsSessionJson(JsSession &j) {
+  auto v = j.view();
+  return json::Object{{"kind", "js"},
+                      {"path", u8(j.path())},
+                      {"name", u8(j.name())},
+                      {"format", "JavaScript"},
+                      {"module", j.isModule()},
+                      {"functions", int64_t(j.functions().size())},
+                      {"lines", int64_t(std::count(v->text.begin(), v->text.end(), '\n'))}};
+}
+
 json::Value currentSessionJson() {
+  if (auto j = state.currentJs())
+    return jsSessionJson(*j);
   if (auto d = state.currentDex())
     return dexSessionJson(*d);
   if (auto s = state.current())
@@ -417,6 +437,21 @@ json::Value currentSessionJson() {
 }
 
 bool openSession(const std::string &path, std::string &err) {
+  if (JsSession::looksLikeJs(path)) {
+    auto j = JsSession::open(path);
+    if (!j) {
+      err = llvm::toString(j.takeError());
+      return false;
+    }
+    std::shared_ptr<JsSession> jp = std::move(*j);
+    addRecentPath(path, "JavaScript");
+    std::lock_guard<std::mutex> g(state.mu);
+    state.js = jp;
+    state.dex = nullptr;
+    state.session = nullptr;
+    state.results = {};
+    return true;
+  }
   if (DexSession::looksLikeDex(path)) {
     auto d = DexSession::open(path);
     if (!d) {
@@ -427,6 +462,7 @@ bool openSession(const std::string &path, std::string &err) {
     addRecentPath(path, dp->format());
     std::lock_guard<std::mutex> g(state.mu);
     state.dex = dp;
+    state.js = nullptr;
     state.session = nullptr;
     state.results = {};
     return true;
@@ -445,6 +481,7 @@ bool openSession(const std::string &path, std::string &err) {
     std::lock_guard<std::mutex> g(state.mu);
     state.session = sp;
     state.dex = nullptr;
+    state.js = nullptr;
     state.results = {};
   }
   // Build the indexes in the background so the first requests are fast.
@@ -773,8 +810,86 @@ void runDexAgent(json::Object body, std::shared_ptr<DexSession> dex, EventStream
   ev.send("done", json::Object{});
 }
 
+void runJsAgent(json::Object body, std::shared_ptr<JsSession> js, EventStream &ev) {
+  AgentConfig cfg;
+  {
+    std::lock_guard<std::mutex> g(state.mu);
+    cfg = state.agent;
+  }
+  state.agentCancel = false;
+  json::Array messages;
+  messages.push_back(json::Object{{"role", "system"}, {"content", jsAgentSystemPrompt(*js)}});
+  if (const json::Object *ctx = body.getObject("context")) {
+    std::string c = "Current view:";
+    if (auto l = ctx->getInteger("line"))
+      c += " line " + std::to_string(*l) + " of the formatted view";
+    if (auto f = ctx->getString("function"); f && !f->empty())
+      c += ", in function " + f->str();
+    if (auto sel = ctx->getString("selection"); sel && !sel->empty())
+      c += "\nSelected text:\n" + sel->substr(0, 4000).str();
+    messages.push_back(json::Object{{"role", "system"}, {"content", json::fixUTF8(c)}});
+  }
+  if (const json::Array *hist = body.getArray("messages"))
+    for (const json::Value &m : *hist)
+      messages.push_back(m);
+  JsToolContext tctx{*js, state.results,
+                      [&](const std::string &type, json::Value data) { ev.send(type, std::move(data)); }};
+  for (unsigned step = 0; step < cfg.maxSteps; ++step) {
+    std::string error;
+    auto msg = streamCompletion(cfg, messages, ev, error, jsToolSchemas());
+    if (!msg) {
+      ev.send("error", json::Object{{"message", error}});
+      break;
+    }
+    json::Object forHistory = *msg;
+    forHistory.erase("reasoning_content");
+    ev.send("message", json::Object(forHistory));
+    messages.push_back(json::Object(forHistory));
+    const json::Array *tcs = msg->getArray("tool_calls");
+    if (!tcs || tcs->empty())
+      break;
+    for (const json::Value &tv : *tcs) {
+      const json::Object *tc = tv.getAsObject();
+      const json::Object *fn = tc ? tc->getObject("function") : nullptr;
+      if (!fn)
+        continue;
+      std::string id = tc->getString("id").value_or("").str();
+      std::string name = fn->getString("name").value_or("").str();
+      std::string args = fn->getString("arguments").value_or("{}").str();
+      ev.send("tool_call", json::Object{{"id", id}, {"name", name}, {"arguments", args}});
+      auto t0 = std::chrono::steady_clock::now();
+      std::string out = runJsTool(tctx, name, args);
+      double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      std::string forModel = out;
+      if (out.size() > cfg.maxToolChars) {
+        unsigned rid = state.results.next++;
+        state.results.results[rid] = out;
+        forModel = json::fixUTF8(out.substr(0, cfg.maxToolChars)) +
+                   formatv("\n[cut: {0} of {1} characters shown; this is result#{2}, use read_result to read more]",
+                           cfg.maxToolChars, out.size(), rid)
+                       .str();
+      }
+      ev.send("tool_result", json::Object{{"id", id}, {"name", name},
+                                          {"content", json::fixUTF8(out.substr(0, 200000))},
+                                          {"chars", int64_t(out.size())}, {"seconds", secs}});
+      json::Object toolMsg{{"role", "tool"}, {"tool_call_id", id}, {"name", name}, {"content", forModel}};
+      ev.send("message", json::Object(toolMsg));
+      messages.push_back(std::move(toolMsg));
+      if (!ev.alive() || state.agentCancel.load())
+        break;
+    }
+    if (!ev.alive() || state.agentCancel.load())
+      break;
+    if (step + 1 == cfg.maxSteps)
+      ev.send("error", json::Object{{"message", formatv("stopped after {0} steps (step cap)", cfg.maxSteps).str()}});
+  }
+  ev.send("done", json::Object{});
+}
+
 void runAgent(json::Object body, httplib::DataSink &sink) {
   EventStream ev(sink);
+  if (auto js = state.currentJs())
+    return runJsAgent(std::move(body), js, ev);
   if (auto dex = state.currentDex())
     return runDexAgent(std::move(body), dex, ev);
   std::shared_ptr<Session> session = state.current();
@@ -2399,7 +2514,91 @@ void addRoutes(httplib::Server &svr) {
     sendJson(res, json::Object{{"ok", true}});
   });
 
+  // --- JavaScript sessions ---
+  // The formatted program (with the user's names) and its functions.
+  svr.Get("/api/js/view", [](const httplib::Request &, httplib::Response &res) {
+    auto j = state.currentJs();
+    if (!j)
+      return sendError(res, "no JavaScript file is open", 409);
+    auto v = j->view();
+    json::Array fns;
+    for (const auto &f : j->functions())
+      fns.push_back(json::Object{{"label", u8(f.label)}, {"line", int64_t(f.line)}, {"params", int64_t(f.params)}});
+    sendJson(res, json::Object{{"text", u8(v->text)}, {"functions", std::move(fns)}});
+  });
+  // The variable at a view position (line, col: 1-based; col in UTF-16
+  // units as the editor counts them).
+  auto jsBindingAt = [](JsSession &j, const httplib::Request &req, std::string &err) -> const js::Binding * {
+    unsigned line = unsigned(std::atoi(req.get_param_value("line").c_str()));
+    unsigned col = unsigned(std::atoi(req.get_param_value("col").c_str()));
+    auto v = j.view();
+    size_t start = 0;
+    for (unsigned l = 1; l < line && start != std::string::npos; ++l) {
+      start = v->text.find('\n', start);
+      if (start != std::string::npos)
+        ++start;
+    }
+    if (!line || !col || start == std::string::npos) {
+      err = "no such position";
+      return nullptr;
+    }
+    // UTF-16 column -> byte column on that line
+    unsigned units = 1, bytes = 1;
+    for (size_t i = start; i < v->text.size() && v->text[i] != '\n' && units < col;) {
+      unsigned char c = v->text[i];
+      int len = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
+      units += len == 4 ? 2 : 1;
+      bytes += len;
+      i += len;
+    }
+    const js::Binding *b = j.bindingAtView(line, bytes);
+    if (!b)
+      err = "not a variable (a keyword, property name, global or literal)";
+    return b;
+  };
+  svr.Get("/api/js/binding", [jsBindingAt](const httplib::Request &req, httplib::Response &res) {
+    auto j = state.currentJs();
+    if (!j)
+      return sendError(res, "no JavaScript file is open", 409);
+    std::string err;
+    const js::Binding *b = jsBindingAt(*j, req, err);
+    if (!b)
+      return sendJson(res, json::Object{{"variable", false}, {"reason", err}});
+    std::string why = b->kind == js::Binding::Arguments ? "'arguments' cannot be renamed"
+                      : b->dynamic ? "reachable by name (eval or with): renaming could break the code"
+                      : b->exported ? "exported under this name" : "";
+    sendJson(res, json::Object{{"variable", true},
+                               {"name", u8(j->nameOf(b))},
+                               {"original", u8(b->name)},
+                               {"kind", js::bindingKindName(b->kind)},
+                               {"uses", int64_t(b->refs.size())},
+                               {"renamable", why.empty()},
+                               {"reason", why}});
+  });
+  svr.Post("/api/js/rename", [jsBindingAt](const httplib::Request &req, httplib::Response &res) {
+    auto j = state.currentJs();
+    if (!j)
+      return sendError(res, "no JavaScript file is open", 409);
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    httplib::Request q;
+    q.params.emplace("line", std::to_string(body->getInteger("line").value_or(0)));
+    q.params.emplace("col", std::to_string(body->getInteger("col").value_or(0)));
+    std::string err;
+    const js::Binding *b = jsBindingAt(*j, q, err);
+    if (!b)
+      return sendError(res, err);
+    if (llvm::Error e = j->rename(b, body->getString("name").value_or("").trim().str()))
+      return sendError(res, llvm::toString(std::move(e)));
+    sendJson(res, json::Object{{"ok", true}});
+  });
+
   svr.Get("/api/extra", [](const httplib::Request &req, httplib::Response &res) {
+    if (auto j = state.currentJs()) {
+      std::string v = j->extra(req.get_param_value("key"));
+      return res.set_content(v.empty() ? "null" : v, "application/json");
+    }
     if (auto d = state.currentDex()) {
       std::string v = d->extra(req.get_param_value("key"));
       return res.set_content(v.empty() ? "null" : v, "application/json");
@@ -2414,6 +2613,10 @@ void addRoutes(httplib::Server &svr) {
     if (!v) {
       llvm::consumeError(v.takeError());
       return sendError(res, "invalid JSON");
+    }
+    if (auto j = state.currentJs()) {
+      j->setExtra(req.get_param_value("key"), req.body);
+      return sendJson(res, json::Object{{"ok", true}});
     }
     if (auto d = state.currentDex()) {
       d->setExtra(req.get_param_value("key"), req.body);
@@ -2921,7 +3124,7 @@ void addRoutes(httplib::Server &svr) {
   });
 
   svr.Get("/api/agent/tools", [](const httplib::Request &, httplib::Response &res) {
-    sendJson(res, state.currentDex() ? dexToolSchemas() : toolSchemas());
+    sendJson(res, state.currentJs() ? jsToolSchemas() : state.currentDex() ? dexToolSchemas() : toolSchemas());
   });
 
   svr.Post("/api/agent/stop", [](const httplib::Request &, httplib::Response &res) {
@@ -2940,6 +3143,10 @@ void addRoutes(httplib::Server &svr) {
       llvm::raw_string_ostream os(args);
       args.clear();
       os << *a;
+    }
+    if (auto js = state.currentJs()) {
+      JsToolContext jctx{*js, state.results, nullptr};
+      return sendJson(res, json::Object{{"output", runJsTool(jctx, name, args)}});
     }
     if (auto dex = state.currentDex()) {
       DexToolContext dctx{*dex, state.results, nullptr};
@@ -3113,6 +3320,17 @@ int main(int argc, char **argv) {
       if (!job->error.empty())
         llvm::errs() << job->error << "\n";
       return job->error.empty() ? 0 : 1;
+    }
+    if (!oneTool.empty() && JsSession::looksLikeJs(inputFile)) {
+      auto j = JsSession::open(inputFile);
+      if (!j) {
+        llvm::errs() << inputFile << ": " << llvm::toString(j.takeError()) << "\n";
+        return 1;
+      }
+      JsToolContext jctx{**j, state.results, nullptr};
+      std::string out = runJsTool(jctx, oneTool, oneToolArgs);
+      llvm::outs() << out;
+      return llvm::StringRef(out).starts_with("error:") ? 1 : 0;
     }
     if (!oneTool.empty() && DexSession::looksLikeDex(inputFile)) {
       auto d = DexSession::open(inputFile);

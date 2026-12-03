@@ -9,6 +9,7 @@ import {
   type AgentItem, type ChatMessage, clearLiftCache, displayName, refreshSummaries, pollNaming, reloadLift,
 } from '../store';
 import { dexContext, openMethod, refreshDexAnnotations, symLabel } from './DexPanes';
+import { gotoLine, jsContext, refreshJsView } from './JsPanes';
 
 // Addresses (native binaries) and DEX method symbols Lpkg/Cls;->name(args)Ret.
 const ADDR = /\b(0x[0-9a-fA-F]{3,16})\b|(L[\w/$]+;->[\w$<>-]+\([\w/$;\[]*\)[\w/$;\[]+)/g;
@@ -110,7 +111,7 @@ export async function askAgent(question: string, selection = '') {
   if (s.agentBusy || !question.trim()) return;
   const userMsg: ChatMessage = { role: 'user', content: question };
   setState({ chat: [...s.chat, userMsg], agentItems: [...s.agentItems, { kind: 'user', text: question }], agentBusy: true });
-  const context = s.session?.kind === 'dex' ? { ...dexContext(), selection } : {
+  const context = s.session?.kind === 'js' ? { ...jsContext(), selection } : s.session?.kind === 'dex' ? { ...dexContext(), selection } : {
     function: s.func?.addr,
     cursor: s.cursor !== null ? hex(s.cursor) : undefined,
     abi: s.liftOptions.abi,
@@ -154,8 +155,12 @@ export async function askAgent(question: string, selection = '') {
         case 'open_method':
           openMethod(e.data.sym);
           break;
+        case 'goto_line':
+          gotoLine(Number(e.data.line));
+          break;
         case 'annotate':
-          if (getState().session?.kind === 'dex') refreshDexAnnotations();
+          if (getState().session?.kind === 'js') refreshJsView();
+          else if (getState().session?.kind === 'dex') refreshDexAnnotations();
           else if (e.data.vars) reloadLift();
           else refreshAnnotations().then(refreshFunctions);
           break;
@@ -206,6 +211,7 @@ export function AgentPane() {
   }, [agent?.endpoint]);
 
   const isDex = session?.kind === 'dex';
+  const isJs = session?.kind === 'js';
   useEffect(() => { if (session) pollNaming(); }, [session?.path]);
 
   const send = () => {
@@ -215,7 +221,12 @@ export function AgentPane() {
     askAgent(q);
   };
 
-  const suggestions = isDex ? [
+  const suggestions = isJs ? [
+    'What does the function at the cursor do?',
+    'Give the variables of this function meaningful names.',
+    'Which functions decode strings, and how?',
+    'Give an overview of this file: what does it do?',
+  ] : isDex ? [
     'What does this method do?',
     'Deobfuscate this method and explain the result.',
     'Which strings does the app decrypt, and where are they used?',
@@ -235,7 +246,7 @@ export function AgentPane() {
           {agent?.model || reach?.models?.[0] || 'default model'} @ {agent?.endpoint}
           {reach && !reach.local && <span style={{ color: 'var(--warn)' }}> (not local)</span>}
         </span>
-        {!isDex && <button className="btn small" disabled={!session || naming?.running}
+        {!isDex && !isJs && <button className="btn small" disabled={!session || naming?.running}
                 title="Let the model name every function (bottom-up, callees first) from its lifted code, strings and imports"
                 onClick={() => setState({ dialog: { kind: 'nameAll' } })}>Name functions…</button>}
         {isDex && <button className="btn small" disabled={!session || naming?.running}
@@ -249,7 +260,7 @@ export function AgentPane() {
            onScroll={(e) => { const t = e.currentTarget; stick.current = t.scrollTop + t.clientHeight > t.scrollHeight - 40; }}>
         {items.length === 0 && (
           <div className="empty" style={{ textAlign: 'left' }}>
-            <p>{isDex ? 'Ask about the app. The agent can list classes, read methods (pseudo-Java, smali, IR), deobfuscate, and follow cross references on its own.'
+            <p>{isJs ? 'Ask about the file. The agent can list functions, read the formatted code and give variables and functions meaningful names (checked so the program keeps its meaning).' : isDex ? 'Ask about the app. The agent can list classes, read methods (pseudo-Java, smali, IR), deobfuscate, and follow cross references on its own.'
                       : 'Ask about the code. The agent can disassemble, lift, compile, emulate, search, and rename on its own.'}</p>
             {reach && !reach.reachable && (
               <p style={{ color: 'var(--warn)' }}>
