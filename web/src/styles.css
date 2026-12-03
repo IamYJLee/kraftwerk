@@ -77,7 +77,7 @@
 /* Starfield: deep indigo terminal with a twinkling star field, lavender
    types, gold numbers, teal addresses, pink accents (decor at the end). */
 [data-theme='starfield'] {
-  --bg: #110c1c; --bg2: #1a1326; --bg3: #241a33; --bg-input: #0e0a17;
+  --bg: #110c1c; --bg2: rgba(26, 19, 38, 0.82); --bg3: #241a33; --bg-input: rgba(14, 10, 23, 0.85);
   --fg: #ecdcec; --fg-dim: #8c7fa0; --border: #3a2c4c; --accent: #f2668f;
   --sel: #3a2550; --cur: #1f1630; --hl: rgba(232, 192, 112, 0.18);
   --addr: #5cc8c4; --bytes: #6e6280; --mnemonic: #c49cf0; --jump: #f2668f;
@@ -432,30 +432,20 @@ input[type='checkbox'] { accent-color: var(--accent); }
     #f2668f 0 38px, transparent 38px 46px, #e8c070 46px 66px, transparent 66px 74px,
     #5cc8c4 74px 116px, transparent 116px 124px, #c49cf0 124px 146px, transparent 146px 154px) 2;
 }
-[data-theme='starfield'] .splash,
-[data-theme='starfield'] .welcome {
-  background-color: var(--bg);
-  background-image:
-    radial-gradient(1.5px 1.5px at 17px 23px, rgba(236, 220, 236, 0.75), transparent 70%),
-    radial-gradient(1px 1px at 91px 71px, rgba(236, 220, 236, 0.60), transparent 70%),
-    radial-gradient(1.5px 1.5px at 143px 13px, rgba(236, 220, 236, 0.65), transparent 70%),
-    radial-gradient(1px 1px at 41px 137px, rgba(236, 220, 236, 0.55), transparent 70%),
-    radial-gradient(2px 2px at 203px 157px, rgba(236, 220, 236, 0.70), transparent 70%),
-    radial-gradient(1px 1px at 113px 199px, rgba(236, 220, 236, 0.60), transparent 70%);
-  background-size: 229px 211px;
-}
-/* The graph's sky: two tiled star layers drifting left at different speeds
-   (parallax), each one tile wider than the view and moved by exactly one
-   tile per cycle, so the loop is seamless. Transforms only: the compositor
-   moves them without repainting the graph. The far layer carries the
-   colored sparkles, which also twinkle. */
-[data-theme='starfield'] .graph-host { background: var(--bg); }
-[data-theme='starfield'] .graph-host::before,
-[data-theme='starfield'] .graph-host::after {
-  content: ''; position: absolute; top: 0; bottom: 0; left: 0;
+/* The sky, behind the whole window: two tiled star layers drifting left
+   at different speeds (parallax), each one tile wider than the window and
+   moved by exactly one tile per cycle, so the loop is seamless. Transforms
+   only: the compositor moves them without repainting the app. The far
+   layer carries the colored sparkles, which also twinkle. The panes are
+   transparent in this theme; chrome is slightly translucent (--bg2);
+   popups and graph blocks stay opaque. */
+[data-theme='starfield'] body { background: var(--bg); }
+[data-theme='starfield'] body::before,
+[data-theme='starfield'] body::after {
+  content: ''; position: fixed; top: 0; bottom: 0; left: 0;
   pointer-events: none; z-index: 0; will-change: transform;
 }
-[data-theme='starfield'] .graph-host::before {
+[data-theme='starfield'] body::before {
   right: -460px;
   background-image:
     radial-gradient(1px 1px at 31px 57px, rgba(236, 220, 236, 0.40), transparent 70%),
@@ -471,7 +461,7 @@ input[type='checkbox'] { accent-color: var(--accent); }
   background-size: 460px 423px;
   animation: kw-drift-far 80s linear infinite, kw-twinkle 4.5s ease-in-out infinite alternate;
 }
-[data-theme='starfield'] .graph-host::after {
+[data-theme='starfield'] body::after {
   right: -229px;
   background-image:
     radial-gradient(1.5px 1.5px at 17px 23px, rgba(236, 220, 236, 0.75), transparent 70%),
@@ -485,15 +475,28 @@ input[type='checkbox'] { accent-color: var(--accent); }
   background-size: 229px 211px;
   animation: kw-drift-near 18s linear infinite;
 }
-[data-theme='starfield'] .graph-host > svg { position: relative; z-index: 1; }
+[data-theme='starfield'] #root { position: relative; z-index: 1; }
+[data-theme='starfield'] .pane,
+[data-theme='starfield'] .graph-host,
+[data-theme='starfield'] .cm-host .cm-editor,
+[data-theme='starfield'] .tab.active { background: transparent; }
+[data-theme='starfield'] .cm-host .cm-gutters { background: rgba(26, 19, 38, 0.6); }
+[data-theme='starfield'] .dockview-theme-kw {
+  --dv-group-view-background-color: transparent;
+  --dv-activegroup-visiblepanel-tab-background-color: rgba(17, 12, 28, 0.55);
+  --dv-inactivegroup-visiblepanel-tab-background-color: rgba(17, 12, 28, 0.55);
+}
+[data-theme='starfield'] .modal,
+[data-theme='starfield'] select option { background: #1a1326; }
+[data-theme='starfield'] .modal pre { background: #110c1c; }
 @keyframes kw-drift-far { to { transform: translateX(-460px); } }
 @keyframes kw-drift-near { to { transform: translateX(-229px); } }
 @keyframes kw-twinkle { 0% { opacity: 0.35; } 50% { opacity: 1; } 100% { opacity: 0.55; } }
 @media (prefers-reduced-motion: reduce) {
-  [data-theme='starfield'] .graph-host::before,
-  [data-theme='starfield'] .graph-host::after { animation: none; }
+  [data-theme='starfield'] body::before,
+  [data-theme='starfield'] body::after { animation: none; }
 }
-[data-theme='starfield'] .gnode { background: rgba(26, 19, 38, 0.92); border-radius: 2px; }
+[data-theme='starfield'] .gnode { background: #1a1326; border-radius: 2px; }
 [data-theme='starfield'] .gnode .ghead { color: var(--fg-dim); font-weight: 400; }
 [data-theme='starfield'] .gnode.current {
   border-color: var(--label); box-shadow: 0 0 0 1px var(--label), 0 0 14px rgba(232, 192, 112, 0.25);

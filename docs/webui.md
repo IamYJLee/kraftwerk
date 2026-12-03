@@ -42,7 +42,7 @@ browser (web/, React SPA)  ──HTTP/JSON, SSE──▶  kraftwerk-server (C++)
 | Agent | Chat with the local model; tool calls as collapsible cards; addresses in answers can be clicked; Stop. |
 | Toolbar | Open binary, lift options (`abi`, `resolve`, `mba`, `-O`, emulate loader), Lift (F5), theme, agent settings. |
 
-Themes: dark, light, Solarized dark, Solarized light, Nord, Monokai, Classic light, Starfield, Cyberpunk and SoftICE. Each theme is a set of CSS variables. The app chrome, the hex view and the syntax highlighting (MLIR, LLVM IR, assembly) all read them. The last three add theme-scoped rules in `web/src/styles.css` ("Theme decor"): Starfield draws a drifting two-layer star field behind the graph (transforms only; still under `prefers-reduced-motion`), Cyberpunk adds chamfered corners, a grid and scanlines, SoftICE is flat text mode. `?theme=ID` selects a theme from a link.
+Themes: dark, light, Solarized dark, Solarized light, Nord, Monokai, Classic light, Starfield, Cyberpunk and SoftICE. Each theme is a set of CSS variables. The app chrome, the hex view and the syntax highlighting (MLIR, LLVM IR, assembly) all read them. The last three add theme-scoped rules in `web/src/styles.css` ("Theme decor"): Starfield draws a drifting two-layer star field behind the whole window, with transparent panes and translucent chrome (transforms only; still under `prefers-reduced-motion`), Cyberpunk adds chamfered corners, a grid and scanlines, SoftICE is flat text mode. `?theme=ID` selects a theme from a link.
 
 ## API
 
