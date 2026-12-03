@@ -14,7 +14,7 @@
 # CHECK-NEXT: m = -1 / 0;
 # CHECK-NEXT: n = 1009;
 # CHECK-NEXT: o = (1, 2) + 3;
-# CHECK-NEXT: p = obj.from(419);
+# CHECK-NEXT: p = obj.from(0x1a3);
 # CHECK-NEXT: r = { aBcDe: 1, ['__proto__']: 2, 'not-a-name': 3 };
 # CHECK-NEXT: s = x[k2] + [f()] + !g();
 # CHECK-NEXT: t = -1;
@@ -23,6 +23,9 @@
 # CHECK-NEXT: w = function(undefined) {
 # CHECK-NEXT:   return typeof undefined;
 # CHECK-NEXT: };
+#
+# Numbers stay as written unless most of the file's numbers are hex (an
+# obfuscator's habit: then 0x1a3 prints as 419, see deobfuscate.test).
 #
 # Unchanged without --deobfuscate.
 # RUN: kraftwerk-js %s.js | FileCheck %s --check-prefix=PLAIN

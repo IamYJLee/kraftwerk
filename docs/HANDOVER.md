@@ -567,7 +567,10 @@ samples in `test/Inputs/js/obfuscated` (javascript-obfuscator is built at
 step 1: the sandboxed interpreter (`lib/JS/Interpreter.cpp`) and
 string-array decoding with machinery removal (all 18 non-self-defending
 samples decoded, behaviour unchanged in node; `test/JS/strings.test`).
-Next: proxy objects, unflattening, self-defending, Studio view.
+J3 step 2: proxy objects, unflattening, dead branches
+(`test/JS/proxies.test`, `unflatten.test`); clean code is barely touched
+(checked on the node_modules corpus). Next: self-defending, eval
+unpacking, Studio view.
 
 ## Next items (in priority order)
 

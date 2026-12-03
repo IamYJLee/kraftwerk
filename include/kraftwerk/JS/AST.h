@@ -109,6 +109,7 @@ enum NodeFlags : uint16_t {
   kDirective = 1 << 12,
   kCookedInvalid = 1 << 13,
   kParenthesized = 1 << 14, // written in parentheses (not in ESTree)
+  kSynthetic = 1 << 15,     // made by a pass (a block that may be unwrapped)
 };
 
 struct Node {

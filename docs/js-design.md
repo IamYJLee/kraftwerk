@@ -4,8 +4,9 @@ Status (2026-12-03): J1 done (parser, scopes, printer, Studio session,
 agent tools, naming job). J2 step 1 done: value semantics, the `js`
 dialect for expression trees with exact folding, `kraftwerk-js
 --deobfuscate`. J3 step 1 done: the sandboxed interpreter and string-array
-decoding. Next: proxy objects, unflattening, self-defending. See
-"Implementation status" at the end. Read with `docs/design.md`,
+decoding; step 2 done: proxy objects, unflattening, dead branches. Next:
+self-defending, eval unpacking, the Studio view. See "Implementation
+status" at the end. Read with `docs/design.md`,
 `docs/dex-design.md` (the closest precedent: a second front end with its own
 dialect, passes and Studio session) and `docs/webui.md`.
 
@@ -388,3 +389,49 @@ form in the `js` dialect comes with it, where the evaluator needs one.
 - self-defending and debug-protection recognisers;
 - `eval`/`Function` unpacking;
 - the deobfuscated view in Studio.
+
+**J3 step 2 (2026-12-03): proxies, unflattening, dead branches.** In
+`lib/JS/Deobfuscate.cpp`, run after string decoding and repeated while
+anything changes. The loop test and the order string are folded before
+unflattening.
+- **Proxy objects** (`ProxyInliner`): `const P = {k: 'lit', f: function (a,
+  b) { return a OP b; }, g: function (a, b) { return a(b); }}`.
+  - What qualifies: P is never written and only read as P.k / P.k(...); it
+    has a proxy function or random five-letter keys (a plain constants
+    object like `{lowest: 4}` is the program's own).
+  - Rewrites: P.k becomes the literal, P.f(x, y) becomes x OP y; P.g(x,
+    y) becomes x(y), or (0, o.m)(y) when the callee is a member, so `this`
+    stays undefined.
+  - A logical operator is inlined only when its second operand is
+    harmless, since the call evaluated it unconditionally.
+  - Arity must match.
+  - Objects with every use inlined are removed.
+- **Unflattening** (`Unflattener`): `const ORDER = 'a|b'.split('|'); let
+  IDX = 0; while (true) { switch (ORDER[IDX++]) {...} break; }` becomes the
+  case bodies in order, up to the first return or throw. Conditions:
+  - ORDER and IDX are used only there;
+  - no key appears twice (that would be a real loop);
+  - every case ends in continue, return or throw;
+  - nothing else breaks out of a case;
+  - no function declarations in cases;
+  - case-level declarations clash with nothing in the enclosing block.
+- **Dead branches:** `if` with a constant test keeps the taken branch.
+  What the other branch declared with `var` or as a block function stays
+  declared (`var x;`), since it is hoisted either way. A taken block is
+  unwrapped when it declares nothing block-scoped.
+- **Clean code is left alone where it should be.**
+  - Numbers print in decimal only when most of a file's numbers are hex
+    (the obfuscator's habit), never for exponent forms.
+  - Strings are rewritten only when they have \x or \u escapes.
+- **Results:**
+  - astring with control-flow flattening: 240 proxy uses inlined, 56
+    objects removed, 4 dispatch loops undone;
+  - every one of the 18 samples behaves as its obfuscated original;
+  - the 3,047-file real-world corpus deobfuscates without error, every
+    output re-parses and V8 accepts the 333 checked, and no proxy inlining
+    fires on it.
+- **Tests:** `test/JS/proxies.test`, `test/JS/unflatten.test`.
+
+**Next (J3):** self-defending and debug-protection recognisers (then the
+low/medium/high presets), `eval`/`Function` unpacking, the deobfuscated
+view in Studio (a switch in the JavaScript session, like DEX's).

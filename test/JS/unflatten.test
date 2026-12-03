@@ -1,0 +1,29 @@
+# Control-flow unflattening (J3): the case bodies in the order the string
+# gives, up to the first return. Not undone: an order with a key twice (a
+# real loop), a case that breaks out early.
+# RUN: kraftwerk-js %s.js --deobfuscate --deobfuscate-stats 2> %t.stats | FileCheck %s
+# RUN: FileCheck %s --check-prefix=STATS < %t.stats
+# STATS: 1 dispatch loops undone
+# CHECK:      function flat(x) {
+# CHECK-NEXT:   x *= 2;
+# CHECK-NEXT:   x += 1;
+# CHECK-NEXT:   log(x);
+# CHECK-NEXT:   return x;
+# CHECK-NEXT: }
+# CHECK:      function realLoop(x) {
+# CHECK-NEXT:   const order = '0|1|0'.split('|');
+# CHECK:      function breaks(x) {
+# CHECK-NEXT:   const order = '0|1'.split('|');
+#
+# Dead branches (if with a constant test): the taken branch; what the other
+# declared with var (or as a block function) stays declared.
+# CHECK:      var gone, g;
+# CHECK-NEXT: kept();
+# CHECK-NEXT: {
+# CHECK-NEXT:   let scoped = 1;
+# CHECK-NEXT:   use(scoped);
+# CHECK-NEXT: }
+#
+# The obfuscator's flattening (astring is not in the repository: the cff
+# sample of features.js has no flattened function long enough), checked in
+# behaviour by deobfuscate.test.

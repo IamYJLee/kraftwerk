@@ -1,0 +1,19 @@
+# Proxy objects (J3): P.k becomes the literal, P.f(x, y) the operator, P.g(f,
+# x) the call ((0, o.m)(x) keeps `this` undefined); a logical operator only
+# when its second operand is harmless (the call evaluated it anyway). Objects
+# that are written or passed on stay.
+# RUN: kraftwerk-js %s.js --deobfuscate | FileCheck %s
+# CHECK:      function f(a, b, o) {
+# CHECK-NEXT:   const P = {
+# CHECK:      return [a + 1, a < b, a && b, P.and(a, g()), h(a), (0, o.m)(a), a.length];
+# CHECK:      Q.add = function(x, y) {
+# CHECK:      return Q.add(a, 1);
+# CHECK:      use(R);
+# CHECK-NEXT: return R.add(a, 1);
+#
+# The cff sample: no proxy object is left.
+# RUN: kraftwerk-js %S/../Inputs/js/obfuscated/features.cff.js --deobfuscate --deobfuscate-stats 2> %t.stats | FileCheck %s --check-prefix=CFF
+# RUN: FileCheck %s --check-prefix=CFFSTATS < %t.stats
+# CFFSTATS: 5 proxy uses inlined, 2 proxy objects removed
+# CFF:      for (var _0x{{[0-9a-f]+}} = 0; _0x{{[0-9a-f]+}} < _0x{{[0-9a-f]+}}.length; _0x{{[0-9a-f]+}}++) {
+# CFF-NEXT:   _0x{{[0-9a-f]+}} ^= _0x{{[0-9a-f]+}}.charCodeAt(_0x{{[0-9a-f]+}}), _0x{{[0-9a-f]+}} = _0x{{[0-9a-f]+}} * 16777619 >>> 0;

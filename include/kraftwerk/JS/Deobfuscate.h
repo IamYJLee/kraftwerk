@@ -27,6 +27,8 @@ class ScopeInfo;
 
 struct DeobfuscateOptions {
   bool strings = true; // decode string arrays (J3: runs the decoders in the interpreter)
+  bool proxies = true; // inline proxy objects ({k: function (a, b) { return a + b; }})
+  bool unflatten = true; // undo switch-dispatch flattening ('3|0|1'.split('|'))
   bool fold = true;
   bool normalizeLiterals = true;
 };
@@ -36,9 +38,13 @@ struct DeobfuscateStats {
   unsigned decoders = 0;    // string-array functions, decoders, wrappers found
   bool machineryRemoved = false;
   std::string decodeNote;   // why decoding was not done (when it was not)
+  unsigned proxyUses = 0;   // proxy-object uses inlined
+  unsigned proxyObjects = 0; // proxy objects removed
+  unsigned unflattened = 0; // dispatch loops undone
   unsigned expressions = 0; // operator trees looked at
   unsigned folded = 0;      // trees that changed
   unsigned literals = 0;    // literals printed plainly
+  unsigned deadBranches = 0; // if branches never taken, removed
 };
 
 /// Rewrites `ast` in place (scopes are analysed as needed; analyse again

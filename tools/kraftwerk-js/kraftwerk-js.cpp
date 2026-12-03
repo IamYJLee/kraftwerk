@@ -81,8 +81,11 @@ int main(int argc, char **argv) {
                  << (st.machineryRemoved ? ", machinery removed" : "") << "\n";
         if (!st.decodeNote.empty())
           errs() << "strings not decoded: " << st.decodeNote << "\n";
+        if (st.proxyUses || st.unflattened)
+          errs() << st.proxyUses << " proxy uses inlined, " << st.proxyObjects << " proxy objects removed, "
+                 << st.unflattened << " dispatch loops undone\n";
         errs() << st.expressions << " expressions, " << st.folded << " folded, " << st.literals
-               << " literals printed plainly\n";
+               << " literals printed plainly, " << st.deadBranches << " dead branches removed\n";
       }
       scopes = analyzeScopes(a); // the tree changed
       if (emitOpt == "jsir") {
