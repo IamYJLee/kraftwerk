@@ -8,7 +8,11 @@ import { THEMES, applyTheme, cancelLift, goBack, goForward, liftCurrent, setLift
 export function Toolbar() {
   const session = useStore((s) => s.session);
   const o = useStore((s) => s.liftOptions);
+  // AArch64 binaries come with aapcs64; their C functions return in x0.
+  const a64 = session?.abi === 'aapcs64';
+  const retReg = (o.abi || session?.abi) === 'aapcs64' ? 'x0' : 'rax';
   const theme = useStore((s) => s.theme);
+  const version = useStore((s) => s.version);
   const lift = useStore((s) => s.lift);
   const history = useStore((s) => s.history.length);
   const future = useStore((s) => s.future.length);
@@ -18,7 +22,7 @@ export function Toolbar() {
 
   return (
     <div className="toolbar">
-      <span className="brand" title={COPYRIGHT}><Logo size={18} />Kraftwerk <span className="brand-sub">Studio</span><sup>™</sup></span>
+      <span className="brand" title={`Kraftwerk ${version} · ${COPYRIGHT}`}><Logo size={18} />Kraftwerk <span className="brand-sub">Studio</span><sup>™</sup>{version && <span className="brand-version">{version}</span>}</span>
       <button className="btn" onClick={() => setState({ dialog: { kind: 'open' } })}>Open…</button>
       <select value="" title="Recently opened binaries" disabled={!recent.length}
               onChange={async (e) => {
@@ -45,15 +49,15 @@ export function Toolbar() {
         ABI
         <select value={o.abi} onChange={(e) => setLiftOptions({ abi: e.target.value })}>
           <option value="">none</option>
-          <option value="win64">win64</option>
-          <option value="sysv">sysv</option>
-          <option value="aapcs64">aapcs64</option>
+          {!a64 && <option value="win64">win64</option>}
+          {!a64 && <option value="sysv">sysv</option>}
+          {(a64 || !session) && <option value="aapcs64">aapcs64</option>}
         </select>
       </label>
-      <label title="Signature of the LLVM views: the full machine state, or a C function taking the convention's argument registers and returning rax (void if no return path sets rax). Needs an ABI.">
+      <label title={`Signature of the LLVM views: the full machine state, or a C function taking the convention's argument registers and returning ${retReg} (void if no return path sets ${retReg}). Needs an ABI.`}>
         returns
         <select value={o.returns ?? 'state'} onChange={(e) => setLiftOptions({ returns: e.target.value as 'state' | 'rax' })}>
-          <option value="rax">rax (C)</option>
+          <option value="rax">{retReg} (C)</option>
           <option value="state">state</option>
         </select>
       </label>

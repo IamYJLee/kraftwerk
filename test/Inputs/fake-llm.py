@@ -4,7 +4,8 @@
 # serves on a free local port while COMMAND runs and exits with its status.
 # Answers: methods that build strings from bytes are "decrypt_string",
 # others "do work"; classes with a decryptString method "StringDecryptor",
-# others "Helper". Every request's user message is appended to LOG.
+# others "Helper"; native functions "do work" (with variable names when
+# asked for them). Every request's user message is appended to LOG.
 import json, subprocess, sys, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -37,6 +38,11 @@ class Handler(BaseHTTPRequestHandler):
         else:
             name = "decrypt_string" if "new String(" in user or "[B" in user else "do work"
         ans = {"name": name, "comment": "fake: " + name, "confidence": 0.8}
+        # Native naming with variables: name the first two parameters
+        # (x86-64 SysV or AArch64 registers), one bad entry, one keyword.
+        if "Also name its parameters" in system:
+            ans["variables"] = {"rdi": "first_arg", "rsi": "second_arg", "x0": "first_arg",
+                                "x1": "second_arg", "nosuchvar": "x", "rdx": "int"}
         self.reply({"choices": [{"message": {"content": json.dumps(ans)}}]})
 
 server = HTTPServer(("127.0.0.1", 0), Handler)

@@ -97,21 +97,42 @@ export function CvePane() {
           {result.hunks.map((h, i) => (
             <div key={i} style={{ marginTop: 8 }}>
               <div className="xhead">{h.file}: {h.function || '?'} · <span style={{ color: verdictColor(h.verdict) }}>{h.verdict}</span></div>
-              {h.candidates.length === 0 && <div className="xrow dim">not found in the binary</div>}
-              {h.candidates.map((c) => (
-                <div key={c.addr} style={{ marginBottom: 4 }}>
-                  <div className="xrow link mono" onClick={() => openFunction(big(c.addr))} title={c.found}>
-                    <span className="faddr" style={{ width: 'auto' }}>{c.addr}</span>
-                    <span className="fname">{c.name}</span>
-                    <span style={{ color: verdictColor(c.verdict) }}>{c.verdict}</span>
+              {h.candidates.length === 0 &&
+                <div className="xrow dim">the changed function was not found in the binary: no location to show
+                  {result.verdict.includes('by version') || result.verdict.includes('package data') ? ' (the verdict comes from the version)' : ''}</div>}
+              {h.candidates.map((c) => {
+                // Where it matches: each instruction with evidence (a proven
+                // guard, a fingerprint constant, call or string), by address.
+                const seen = new Set<string>();
+                const where = (c.marks ?? [])
+                  .filter((m) => m.side !== 'site' && !seen.has(m.addr + m.side) && seen.add(m.addr + m.side))
+                  .sort((x, y) => (big(x.addr) < big(y.addr) ? -1 : 1));
+                return (
+                  <div key={c.addr} style={{ marginBottom: 6 }}>
+                    <div className="xrow link mono" onClick={() => openFunction(big(c.addr))} title={c.found}>
+                      <span className="faddr" style={{ width: 'auto' }}>{c.addr}</span>
+                      <span className="fname">{c.name}</span>
+                      <span style={{ color: verdictColor(c.verdict) }}>{c.verdict}</span>
+                      <button className="btn small" onClick={(e) => { e.stopPropagation(); openFunction(big(c.addr)); }}>Open</button>
+                    </div>
+                    <div style={{ paddingLeft: 16, fontSize: 12, color: 'var(--fg-dim)' }}>
+                      {c.found}
+                      {c.fix.length > 0 && <div style={{ color: 'var(--ok)' }}>fix present: {c.fix.join(', ')}</div>}
+                      {c.vulnerable.length > 0 && <div style={{ color: 'var(--danger)' }}>vulnerable code present: {c.vulnerable.join(', ')}</div>}
+                    </div>
+                    {where.length > 0 && <div style={{ paddingLeft: 16, marginTop: 2 }}>
+                      <div style={{ fontSize: 12, color: 'var(--fg-dim)' }}>where it matches (click to go there):</div>
+                      {where.map((m) => (
+                        <div key={m.addr + m.side} className="xrow link mono" onClick={() => navigate(big(m.addr))} title={m.what}>
+                          <span className={'cve-bubble ' + m.side}>CVE</span>
+                          <span className="faddr" style={{ width: 'auto' }}>{m.addr}</span>
+                          <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', fontSize: 12 }}>{m.what}</span>
+                        </div>
+                      ))}
+                    </div>}
                   </div>
-                  <div style={{ paddingLeft: 16, fontSize: 12, color: 'var(--fg-dim)' }}>
-                    {c.found}
-                    {c.fix.length > 0 && <div style={{ color: 'var(--ok)' }}>fix present: {c.fix.join(', ')}</div>}
-                    {c.vulnerable.length > 0 && <div style={{ color: 'var(--danger)' }}>vulnerable code present: {c.vulnerable.join(', ')}</div>}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           ))}
           <div style={{ marginTop: 10, display: 'flex', gap: 6, alignItems: 'center' }}>

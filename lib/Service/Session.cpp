@@ -1,6 +1,7 @@
 //===- Session.cpp - A loaded binary for the UI and the agent -------------===//
 
 #include "kraftwerk/Service/Session.h"
+#include "kraftwerk/Support/Copyright.h"
 #include <atomic>
 #include "llvm/Support/FileSystem.h"
 #include "kraftwerk/Service/Prototypes.h"
@@ -236,6 +237,42 @@ void Session::setName(uint64_t addr, const std::string &name) {
     sqlite3_finalize(st);
   }
   renameInLifts(addr, oldName, name.empty() ? displayName(addr) : name);
+}
+
+std::map<std::string, std::string> Session::varNames(uint64_t func) const {
+  std::lock_guard<std::mutex> g(mu);
+  auto it = userVarNames.find(func);
+  return it == userVarNames.end() ? std::map<std::string, std::string>() : it->second;
+}
+
+void Session::setVarName(uint64_t func, const std::string &var, const std::string &name) {
+  {
+    std::lock_guard<std::mutex> g(mu);
+    if (name.empty()) {
+      auto it = userVarNames.find(func);
+      if (it != userVarNames.end()) {
+        it->second.erase(var);
+        if (it->second.empty())
+          userVarNames.erase(it);
+      }
+    } else {
+      userVarNames[func][var] = name;
+    }
+  }
+  std::lock_guard<std::mutex> g(dbMu);
+  if (!db)
+    return;
+  sqlite3_stmt *st = nullptr;
+  if (name.empty()) {
+    sqlite3_prepare_v2(db, "DELETE FROM var_names WHERE func=? AND var=?", -1, &st, nullptr);
+  } else {
+    sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO var_names VALUES(?,?,?)", -1, &st, nullptr);
+    sqlite3_bind_text(st, 3, name.c_str(), -1, SQLITE_TRANSIENT);
+  }
+  sqlite3_bind_int64(st, 1, int64_t(func));
+  sqlite3_bind_text(st, 2, var.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_step(st);
+  sqlite3_finalize(st);
 }
 
 namespace {
@@ -489,6 +526,8 @@ void Session::openDatabase() {
          "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);"
          "CREATE TABLE IF NOT EXISTS names(addr INTEGER PRIMARY KEY, name TEXT);"
          "CREATE TABLE IF NOT EXISTS comments(addr INTEGER PRIMARY KEY, text TEXT);"
+         "CREATE TABLE IF NOT EXISTS var_names(func INTEGER, var TEXT, name TEXT,"
+         " PRIMARY KEY(func, var));"
          "CREATE TABLE IF NOT EXISTS data_types(addr INTEGER PRIMARY KEY, size INTEGER);"
          "CREATE TABLE IF NOT EXISTS user_functions(addr INTEGER PRIMARY KEY);"
          "CREATE TABLE IF NOT EXISTS lifts(key TEXT PRIMARY KEY, addr INTEGER,"
@@ -510,10 +549,13 @@ void Session::openDatabase() {
                               .time_since_epoch()
                               .count());
   };
-  static int anchor;
-  std::string stamp =
-      stampOf(filePath) + "|" +
-      stampOf(llvm::sys::fs::getMainExecutable(nullptr, &anchor));
+  // Stored lifts and summaries stay valid while the binary, the Kraftwerk
+  // version and the format of stored lifts stay the same (not tied to the
+  // executable: a rebuild must not throw away every stored lift; F5 lifts
+  // again). Bump kLiftFormat when lifter output changes in a way stored
+  // results must not survive.
+  constexpr int kLiftFormat = 1;
+  std::string stamp = stampOf(filePath) + "|" + kraftwerk::kVersion + "|lift-format " + std::to_string(kLiftFormat);
   std::string old;
   {
     sqlite3_stmt *st = nullptr;
@@ -546,6 +588,10 @@ void Session::openDatabase() {
   sqlite3_prepare_v2(db, "SELECT addr, text FROM comments", -1, &st, nullptr);
   while (sqlite3_step(st) == SQLITE_ROW)
     userComments[uint64_t(sqlite3_column_int64(st, 0))] = text(st, 1);
+  sqlite3_finalize(st);
+  sqlite3_prepare_v2(db, "SELECT func, var, name FROM var_names", -1, &st, nullptr);
+  while (sqlite3_step(st) == SQLITE_ROW)
+    userVarNames[uint64_t(sqlite3_column_int64(st, 0))][text(st, 1)] = text(st, 2);
   sqlite3_finalize(st);
   sqlite3_prepare_v2(db, "SELECT addr FROM user_functions", -1, &st, nullptr);
   while (sqlite3_step(st) == SQLITE_ROW)

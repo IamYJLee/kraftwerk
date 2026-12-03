@@ -1,0 +1,27 @@
+# The naming job ("Name functions…", one-shot --name-all) also names
+# parameters and locals: the model gets the pseudo C and answers
+# "variables"; entries are checked like rename_variables (an unknown
+# variable and a C keyword are dropped) and a name the user gave stays.
+#
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang -O2 -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,minilib_selftest -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/cve/minilib.c -o %t/full
+# RUN: llvm-strip %t/full -o %t/m
+#
+# The user names one parameter first.
+# RUN: kraftwerk-server %t/m --tool=rename_variables --tool-args='{"addr":"0x2014a0","names":{"rsi":"mine"}}' | FileCheck %s --check-prefix=USER
+# USER: rsi -> mine
+#
+# RUN: python3 %S/../Inputs/fake-llm.py %t/log -- kraftwerk-server %t/m --name-all --llm=http://127.0.0.1:{port}/v1 | FileCheck %s --check-prefix=JOB
+# JOB: 0x2014a0 -> do_work_{{[0-9]+}} (1 variables)
+# JOB: renamed, 0 failed
+# RUN: FileCheck %s --check-prefix=PROMPT < %t/log
+# PROMPT: uint64_t sub_2014a0(uint64_t rdi, uint64_t mine) {
+#
+# RUN: kraftwerk-server %t/m --tool=lift --tool-args='{"addr":"0x2014a0","view":"c"}' | FileCheck %s --check-prefix=SHOWN
+# SHOWN: (uint64_t first_arg, uint64_t mine) {
+#
+# Without the option the model gets the IR and no variables are named.
+# RUN: python3 %S/../Inputs/fake-llm.py %t/log2 -- kraftwerk-server %t/full --name-all --tool-args='{"variables":false,"onlyUnnamed":false,"maxFunctions":3}' --llm=http://127.0.0.1:{port}/v1 | FileCheck %s --check-prefix=NOVARS
+# NOVARS-NOT: variables)
+# RUN: FileCheck %s --check-prefix=IRPROMPT < %t/log2
+# IRPROMPT: define

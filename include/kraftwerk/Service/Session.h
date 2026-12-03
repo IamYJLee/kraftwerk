@@ -112,6 +112,10 @@ public:
   std::optional<uint64_t> addressOf(const std::string &nameOrHex) const;
   void setName(uint64_t addr, const std::string &name);
   void setComment(uint64_t addr, const std::string &text);
+  /// Names of a function's pseudo C variables, keyed by the printer's name
+  /// ("rdi", "local_18", "t3"); see VarNames.h. An empty name removes one.
+  std::map<std::string, std::string> varNames(uint64_t func) const;
+  void setVarName(uint64_t func, const std::string &var, const std::string &name);
   /// A data item the user defined (d / a / u): 1, 2, 4 or 8 bytes
   /// shown as db/dw/dd/dq at `addr` in non-executable sections, a string
   /// (kStringType: C string, or UTF-16 when the bytes look like it); 0
@@ -198,6 +202,7 @@ private:
 
   mutable std::mutex mu;
   std::map<uint64_t, std::string> userNames, userComments;
+  std::map<uint64_t, std::map<std::string, std::string>> userVarNames;
   std::map<uint64_t, unsigned> userDataTypes;
   std::set<uint64_t> userFunctions;
   std::map<std::string, std::string> extras;

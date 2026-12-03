@@ -1,0 +1,46 @@
+# Names for a function's parameters and locals in its pseudo C
+# (rename_variables): stored in the project database, keyed by the
+# printer's names, applied to the pseudo C wherever it is shown.
+#
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang -O2 -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,minilib_selftest -fno-asynchronous-unwind-tables -fno-stack-protector -DMINILIB_FIXED %S/../Inputs/cve/minilib.c -o %t/m
+#
+# RUN: kraftwerk-server %t/m --tool=rename_variables --tool-args='{"addr":"minilib_write","names":{"rdi":"b","rsi":"src","rdx":"n","t4":"end"}}' | FileCheck %s --check-prefix=RENAME
+# RENAME: renamed in minilib_write:
+# RENAME-DAG: rdi -> b
+# RENAME-DAG: rsi -> src
+# RENAME-DAG: rdx -> n
+# RENAME-DAG: t4 -> end
+#
+# A later run (a new process) shows them in the pseudo C: the signature,
+# the declarations and the uses; other views keep the register names.
+# RUN: kraftwerk-server %t/m --tool=lift --tool-args='{"addr":"minilib_write","view":"c"}' | FileCheck %s --check-prefix=SHOWN
+# SHOWN: minilib_write(uint64_t b, uint64_t src, uint64_t n) {
+# SHOWN: end
+# SHOWN: end = {{.*}} + {{.*}};
+# SHOWN-NOT: rdi
+# RUN: kraftwerk-server %t/m --tool=lift --tool-args='{"addr":"minilib_write","view":"llvm_o2"}' | FileCheck %s --check-prefix=IR
+# IR-NOT: %b
+#
+# Errors: not a variable (the list shows the current names), a clash, a
+# reserved word; the valid part of a request still applies.
+# RUN: kraftwerk-server %t/m --tool=rename_variables --tool-args='{"addr":"minilib_write","names":{"bogus":"x","t3":"src","t2":"int","t1":"len_ptr"}}' | FileCheck %s --check-prefix=ERR
+# ERR: t1 -> len_ptr
+# ERR: not renamed:
+# ERR-DAG: bogus: not a variable of this function (variables: b, src, n,
+# ERR-DAG: t3: 'src' is already used in this function
+# ERR-DAG: t2: 'int' is not a C identifier or is reserved
+#
+# Renaming again by the given name; an empty name restores the printer's.
+# RUN: kraftwerk-server %t/m --tool=rename_variables --tool-args='{"addr":"minilib_write","names":{"b":"buf","n":""}}' | FileCheck %s --check-prefix=AGAIN
+# AGAIN-DAG: b -> buf
+# AGAIN-DAG: n -> rdx (the printer's name)
+# RUN: kraftwerk-server %t/m --tool=lift --tool-args='{"addr":"minilib_write","view":"c"}' | FileCheck %s --check-prefix=AGAIN-SHOWN
+# AGAIN-SHOWN: minilib_write(uint64_t buf, uint64_t src, uint64_t rdx) {
+#
+# Studio passes the pseudo C it shows (its own lift options): checked
+# against that text, mapped back to the printer's names.
+# RUN: kraftwerk-server %t/m --tool=rename_variables --tool-args='{"addr":"minilib_write","names":{"src":"source"},"pseudo":"uint64_t minilib_write(uint64_t buf, uint64_t src, uint64_t rdx) {\n    uint64_t end;\n    end = buf + src;\n    return end;\n}\n"}' | FileCheck %s --check-prefix=SHOWNTEXT
+# SHOWNTEXT: src -> source
+# RUN: kraftwerk-server %t/m --tool=lift --tool-args='{"addr":"minilib_write","view":"c"}' | FileCheck %s --check-prefix=SHOWNTEXT2
+# SHOWNTEXT2: minilib_write(uint64_t buf, uint64_t source, uint64_t rdx) {

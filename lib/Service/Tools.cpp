@@ -1,6 +1,7 @@
 //===- Tools.cpp - Tools the agent can call on a session ------------------===//
 
 #include "kraftwerk/Service/Tools.h"
+#include "kraftwerk/Service/VarNames.h"
 #include "kraftwerk/Service/CVE.h"
 #include "kraftwerk/Service/SourceLayout.h"
 #include <set>
@@ -222,7 +223,43 @@ std::string liftSummary(const LiftResult &r) {
 }
 
 LiftResult liftFor(ToolContext &ctx, const json::Object &a, bool wantText,
-                   std::set<uint64_t> *deps = nullptr) {
+                   std::set<uint64_t> *deps = nullptr);
+
+/// The `lift` tool's text, before variable names are applied (stored lifts
+/// keep the printer's names; see VarNames.h).
+std::string liftToolText(ToolContext &ctx, const json::Object &a) {
+                 // Stored lifts (the project database): the same request
+                 // on the same image state is not lifted again; renames
+                 // update the stored text.
+                 uint64_t addr = argAddr(ctx, a, "addr");
+                 std::string view = argStr(a, "view", "llvm_o2");
+                 std::string key = llvm::formatv(
+                     "tool:lift:{0}:{1}:{2}:{3}:{4}:{5}:{6}:{7}",
+                     ctx.session.stateOfImage(), addr, view, defaultAbi(ctx, a),
+                     argBool(a, "resolve", true), argBool(a, "mba", false),
+                     argBool(a, "callee_arity", true),
+                     argStr(a, "returns", "rax")).str() +
+                     (argBool(a, "devirtualize", false) ? ":devirt" : "");
+                 if (auto stored = ctx.session.cachedLift(key))
+                   return *stored;
+                 std::set<uint64_t> deps{addr};
+                 LiftResult r = liftFor(ctx, a, true, &deps);
+                 if (!r.ok)
+                   throw ToolError{"lift failed: " + r.error};
+                 std::string sig;
+                 for (auto &d : r.diagnostics)
+                   if (llvm::StringRef(d.message).starts_with("C signature") ||
+                       llvm::StringRef(d.message).contains("devirtualized"))
+                     sig += "; " + d.message + "\n";
+                 std::string text = sig + viewOf(r, view).text + liftSummary(r);
+                 if (!(ctx.cancel && ctx.cancel->load()))
+                   ctx.session.storeLift(key, addr, deps, text);
+                 return text;
+               }
+
+
+LiftResult liftFor(ToolContext &ctx, const json::Object &a, bool wantText,
+                   std::set<uint64_t> *deps) {
   uint64_t addr = argAddr(ctx, a, "addr");
   LiftRequest req;
   req.addr = addr;
@@ -742,32 +779,9 @@ std::vector<Tool> makeTools() {
                                                 {"description", "rax (default): C-like function of the argument registers returning rax, or void if rax is never set; state: the full machine state in and out"}}}},
                       {"addr"}),
                [](ToolContext &ctx, const json::Object &a) {
-                 // Stored lifts (the project database): the same request
-                 // on the same image state is not lifted again; renames
-                 // update the stored text.
-                 uint64_t addr = argAddr(ctx, a, "addr");
-                 std::string view = argStr(a, "view", "llvm_o2");
-                 std::string key = llvm::formatv(
-                     "tool:lift:{0}:{1}:{2}:{3}:{4}:{5}:{6}:{7}",
-                     ctx.session.stateOfImage(), addr, view, defaultAbi(ctx, a),
-                     argBool(a, "resolve", true), argBool(a, "mba", false),
-                     argBool(a, "callee_arity", true),
-                     argStr(a, "returns", "rax")).str() +
-                     (argBool(a, "devirtualize", false) ? ":devirt" : "");
-                 if (auto stored = ctx.session.cachedLift(key))
-                   return *stored;
-                 std::set<uint64_t> deps{addr};
-                 LiftResult r = liftFor(ctx, a, true, &deps);
-                 if (!r.ok)
-                   throw ToolError{"lift failed: " + r.error};
-                 std::string sig;
-                 for (auto &d : r.diagnostics)
-                   if (llvm::StringRef(d.message).starts_with("C signature") ||
-                       llvm::StringRef(d.message).contains("devirtualized"))
-                     sig += "; " + d.message + "\n";
-                 std::string text = sig + viewOf(r, view).text + liftSummary(r);
-                 if (!(ctx.cancel && ctx.cancel->load()))
-                   ctx.session.storeLift(key, addr, deps, text);
+                 std::string text = liftToolText(ctx, a);
+                 if (argStr(a, "view", "llvm_o2") == "c")
+                   text = applyVarNames(text, ctx.session.varNames(argAddr(ctx, a, "addr")));
                  return text;
                }});
 
@@ -1086,6 +1100,68 @@ std::vector<Tool> makeTools() {
                  return "renamed " + hex(addr) + " to " + name + "\n";
                }});
 
+  t.push_back({"rename_variables",
+               "Name a function's parameters and local variables in its pseudo C (lift view c), "
+               "e.g. {\"rdi\": \"buf\", \"rsi\": \"len\", \"t3\": \"remaining\", \"local_18\": \"tmp\"}. "
+               "Keys are the names in the current pseudo C (the printer's names or names given "
+               "before); an empty value restores the printer's name. Saved in the project; the "
+               "user's pseudo C view and later lift output show them.",
+               schema({{"addr", prop("string", "the function (the address its pseudo C was lifted at)")},
+                       {"names", json::Object{{"type", "object"},
+                                              {"description", "current name -> new name"},
+                                              {"additionalProperties", json::Object{{"type", "string"}}}}},
+                       {"abi", prop("string", "calling convention of the lift (default: the binary's)")},
+                       {"pseudo", prop("string", "the pseudo C as shown (Studio); default: lifted here")}},
+                      {"addr", "names"}),
+               [](ToolContext &ctx, const json::Object &a) {
+                 uint64_t addr = argAddr(ctx, a, "addr");
+                 const json::Object *req = a.getObject("names");
+                 if (!req || req->empty())
+                   throw ToolError{"names: give at least one current name -> new name"};
+                 // The variables of the pseudo C as the printer names them.
+                 // (the lift's options as the caller lifted it)
+                 json::Object la{{"addr", hex(addr)}, {"view", "c"}};
+                 for (const char *k : {"abi", "resolve", "mba", "devirtualize", "callee_arity", "returns"})
+                   if (const json::Value *v = a.get(k))
+                     la[k] = *v;
+                 std::map<std::string, std::string> cur = ctx.session.varNames(addr);
+                 std::string raw;
+                 if (auto shown = a.getString("pseudo")) {
+                   // The pseudo C the user sees (Studio's lift options):
+                   // back to the printer's names.
+                   std::map<std::string, std::string> inverse;
+                   for (const auto &[k, v] : cur)
+                     inverse[v] = k;
+                   raw = applyVarNames(*shown, inverse);
+                 } else {
+                   raw = liftToolText(ctx, la);
+                 }
+                 std::vector<std::string> vars = pseudoVariables(raw);
+                 if (vars.empty())
+                   throw ToolError{"no pseudo C variables at " + hex(addr) + " (is it a function? an abi is needed)"};
+                 std::vector<std::pair<std::string, std::string>> request;
+                 std::string out, errors;
+                 for (const auto &[k, v] : *req) {
+                   if (auto nv = v.getAsString())
+                     request.push_back({k.str(), nv->str()});
+                   else
+                     errors += k.str() + ": the new name must be a string\n";
+                 }
+                 std::map<std::string, std::string> next = planVarRenames(raw, cur, request, out, errors);
+                 for (const auto &[pk, pn] : cur)
+                   if (!next.count(pk))
+                     ctx.session.setVarName(addr, pk, "");
+                 for (const auto &[pk, pn] : next)
+                   if (!cur.count(pk) || cur[pk] != pn)
+                     ctx.session.setVarName(addr, pk, pn);
+                 if (ctx.emit && out.size())
+                   ctx.emit("annotate", json::Object{{"addr", hex(addr)}, {"vars", true}});
+                 if (!errors.empty() && out.empty())
+                   throw ToolError{errors};
+                 return "renamed in " + ctx.session.displayName(addr) + ":\n" + out +
+                        (errors.empty() ? "" : "not renamed:\n" + errors);
+               }});
+
   t.push_back({"comment", "Attach a comment to an instruction address.",
                schema({{"addr", prop("string", kAddrDesc)},
                        {"text", prop("string", "comment (empty removes it)")}},
@@ -1192,7 +1268,7 @@ How to work:
 - `disassemble` for a quick look, `lift` (view llvm_o2) to understand what code computes: the lifter turns obfuscated instruction sequences into simplified IR. Use `mba: true` when the IR shows long chains mixing arithmetic and bitwise operations.
 - `lift_diagnostics` shows where lifting is incomplete (unresolved indirect jumps, stubs).
 - `emulate` runs a function on concrete inputs; use it to confirm what a function returns or which path it takes (trace).
-- `rename` and `comment` record what you found; do it for functions you have understood.
+- `rename` and `comment` record what you found; do it for functions you have understood. `rename_variables` names a function's parameters and locals in its pseudo C (lift view c): once you know what a parameter or variable holds, give it a meaningful name (buf, len, key, count), several at once.
 - Tool results longer than a few thousand characters are cut; use `read_result` for more.
 
 Reading lifted code: by default `lift` gives a C-like function: parameters are the calling convention's argument registers (named rcx, rdx, r8, r9 or rdi, rsi, ...; extra inputs such as rsp or gs_base appear when the code reads them) and it returns rax as i64, or void if no path sets rax. With returns=state, a lifted function takes and returns the whole machine state. In LLVM IR it is `ptr` arguments/fields or a struct of registers (rax, rbx, ..., flags, xmm). Memory accesses go through the state's memory pointer; with an ABI applied, stack slots are promoted to SSA values and only the convention's argument and return registers stay live. `mach.jump_indirect` (in mach) or a call/branch to an address value marks control flow that was not resolved. In the mach dialect, values named after registers come from `mach.get`/`mach.set`-style ops on the state; `mach.load`/`mach.store` are memory accesses; `cf.switch` over addresses are resolved jump tables.

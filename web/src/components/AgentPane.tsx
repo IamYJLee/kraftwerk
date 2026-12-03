@@ -6,7 +6,7 @@ import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { api, big, hex, streamAgent } from '../api';
 import {
   getState, navigate, refreshAnnotations, refreshFunctions, setState, useStore,
-  type AgentItem, type ChatMessage, clearLiftCache, displayName, refreshSummaries, pollNaming,
+  type AgentItem, type ChatMessage, clearLiftCache, displayName, refreshSummaries, pollNaming, reloadLift,
 } from '../store';
 import { dexContext, openMethod, refreshDexAnnotations, symLabel } from './DexPanes';
 
@@ -156,6 +156,7 @@ export async function askAgent(question: string, selection = '') {
           break;
         case 'annotate':
           if (getState().session?.kind === 'dex') refreshDexAnnotations();
+          else if (e.data.vars) reloadLift();
           else refreshAnnotations().then(refreshFunctions);
           break;
         case 'summaries':

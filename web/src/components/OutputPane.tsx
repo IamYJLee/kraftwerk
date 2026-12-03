@@ -37,7 +37,8 @@ function PseudoCMissing() {
   const o = lift?.options;
   const missing: string[] = [];
   if (!o?.abi) missing.push('an ABI');
-  if (o?.returns !== 'rax') missing.push('returns: rax (the C signature)');
+  if (o?.returns !== 'rax')
+    missing.push(`returns: ${(o?.abi || session?.abi) === 'aapcs64' ? 'x0' : 'rax'} (the C signature)`);
   if (!o?.optimize) missing.push('-O (LLVM optimization)');
   const abi = o?.abi || session?.abi || 'sysv';
   const fix = () => {
@@ -161,7 +162,8 @@ export function OutputPane() {
         <CodeView text={v.text} addrs={v.addrs} language={lang}
                   highlight={cursor !== null ? hex(cursor) : null}
                   onAddrClick={(a) => navigate(big(a), false)}
-                  lineBadges={cveBadges} />
+                  lineBadges={cveBadges}
+                  onRenameWord={tab === 'c' && lift ? (word) => setState({ dialog: { kind: 'renameVar', addr: lift.addr, word } }) : undefined} />
       );
     }
   }

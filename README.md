@@ -239,7 +239,8 @@ scripts.
 serves the UI; nothing leaves your machine.
 
 - Functions, strings, imports and exports; linear disassembly, graph and hex
-  views with rename (`n`), comment (`;`), xrefs (`x`) and back/forward.
+  views with rename (`n`, also variables and parameters in the pseudo C),
+  comment (`;`), xrefs (`x`) and back/forward.
 - Output tabs for pseudo C, `mach`, LLVM IR, optimized LLVM IR, recompiled
   assembly and diagnostics, synced to the listing.
 - Lift options in the toolbar: ABI, resolve, MBA, devirtualize.
@@ -249,7 +250,8 @@ serves the UI; nothing leaves your machine.
   deobfuscate switch.
 - An agent pane that talks to a local OpenAI-compatible endpoint (for
   example `llama-server` on `127.0.0.1:8080`) and uses the lifter's tools
-  itself: it lifts, disassembles, searches and renames instead of guessing.
+  itself: it lifts, disassembles, searches and renames (functions, and the
+  parameters and variables in the pseudo C) instead of guessing.
 
 ## Building from source
 

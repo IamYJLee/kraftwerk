@@ -72,6 +72,8 @@ export interface NamingStatus {
 }
 export interface NamingOptions {
   onlyUnnamed: boolean; comments: boolean; maxFunctions: number; parallel: number; minConfidence: number;
+  /** Also name parameters and local variables in the pseudo C. */
+  variables?: boolean;
   /** DEX: only names that look obfuscated; which kinds to name. */
   onlyObfuscated?: boolean; classes?: boolean; methods?: boolean;
 }
@@ -116,7 +118,7 @@ async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
 }
 
 export const api = {
-  state: () => req<{ session: SessionInfo | null; agent: AgentConfig }>('GET', '/api/state'),
+  state: () => req<{ session: SessionInfo | null; agent: AgentConfig; version?: string }>('GET', '/api/state'),
   summaries: async (abi: string) => {
     const rows = await req<[Hex, number, number, number, boolean, boolean, string, string, number?][]>('GET', `/api/summaries?abi=${abi}`);
     return rows.map(([addr, intArgs, fpArgs, stackArgs, returnsRax, complete, source, proto, returnsFP]) =>
@@ -170,6 +172,9 @@ export const api = {
   annotations: () => req<{ names: Record<Hex, string>; comments: Record<Hex, string> }>('GET', '/api/annotations'),
   annotate: (addr: bigint, a: { name?: string; comment?: string }) =>
     req<{ ok: boolean }>('POST', '/api/annotate', { addr: hex(addr), ...a }),
+  /** Runs one agent tool directly; its text output. */
+  tool: (name: string, args: Record<string, unknown>) =>
+    req<{ output: string }>('POST', '/api/agent/tool', { name, arguments: args }).then((r) => r.output),
   lift: (addr: bigint, o: LiftOptions) => req<{ job: string }>('POST', '/api/lift', { addr: hex(addr), ...o }),
   job: (id: string) => req<LiftResult | { done: false; elapsed: number; phase?: string }>('GET', `/api/jobs/${id}`),
   cancelJob: (id: string) => req<{ ok: boolean }>('DELETE', `/api/jobs/${id}`),

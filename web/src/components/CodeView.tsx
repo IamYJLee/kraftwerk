@@ -126,13 +126,17 @@ export interface CodeViewProps {
   marks?: TextMark[];
   /** Bubbles in a gutter next to the lines, by normalized hex address. */
   lineBadges?: Map<string, LineBadge>;
+  /** N on an identifier (the word at the cursor): rename it. */
+  onRenameWord?: (word: string) => void;
 }
 
-export function CodeView({ text, addrs, language, highlight, onAddrClick, showLineNumbers = true, marks, lineBadges }: CodeViewProps) {
+export function CodeView({ text, addrs, language, highlight, onAddrClick, showLineNumbers = true, marks, lineBadges, onRenameWord }: CodeViewProps) {
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
   const clickRef = useRef(onAddrClick);
   clickRef.current = onAddrClick;
+  const renameRef = useRef(onRenameWord);
+  renameRef.current = onRenameWord;
   const addrRef = useRef<string[]>(addrs ?? []);
 
   useEffect(() => {
@@ -142,13 +146,27 @@ export function CodeView({ text, addrs, language, highlight, onAddrClick, showLi
     const exts: Extension[] = [
       EditorState.readOnly.of(true),
       EditorView.editable.of(false),
+      // Read-only content takes no keyboard focus by itself: without it a
+      // key (n on a variable, Ctrl+F) goes to the page's shortcuts.
+      EditorView.contentAttributes.of({ tabindex: '0' }),
       drawSelection(),
       highlightActiveLine(),
       language,
       syntaxHighlighting(highlightStyle),
       search({ top: true }),
       highlightSelectionMatches(),
-      keymap.of([...searchKeymap, ...defaultKeymap]),
+      keymap.of([{
+        key: 'n',
+        run: (v) => {
+          if (!renameRef.current) return false;
+          const w = v.state.wordAt(v.state.selection.main.head);
+          if (!w) return false;
+          const word = v.state.sliceDoc(w.from, w.to);
+          if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(word)) return false;
+          renameRef.current(word);
+          return true;
+        },
+      }, ...searchKeymap, ...defaultKeymap]),
       highlightField(lineAddrs),
       EditorView.domEventHandlers({
         mousedown(e, v) {

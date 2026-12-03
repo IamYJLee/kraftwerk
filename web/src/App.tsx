@@ -142,7 +142,7 @@ export function App() {
     const linked = new URLSearchParams(location.search).get('theme');
     applyTheme(THEMES.some((t) => t.id === linked) ? (linked as ThemeName) : theme);
     api.state().then(async (r) => {
-      setState({ agent: r.agent });
+      setState({ agent: r.agent, version: r.version ?? '' });
       if (r.session) { await loadSession(r.session); pollAnalysis(); openDeepLink(); }
       else setState({ dialog: { kind: 'open' } });
     }).catch((e) => setState({ status: 'server not reachable: ' + e.message }));

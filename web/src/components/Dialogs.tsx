@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { api, big, hex, type RecentFile } from '../api';
 import {
   clearLiftCache, comment, getState, loadSession, navigate, refreshFunctions, rename,
-  setState, setStatus, useStore, displayName, pollNaming,
+  setState, setStatus, useStore, displayName, pollNaming, renameVariable,
 } from '../store';
 
 function Modal({ title, children, onClose }: { title: string; children: React.ReactNode; onClose: () => void }) {
@@ -113,6 +113,27 @@ function TextDialog({ kind, addr }: { kind: 'rename' | 'comment'; addr: bigint }
   );
 }
 
+/** N on a variable in the pseudo C: names a parameter or local. */
+function VarDialog({ func, word }: { func: bigint; word: string }) {
+  const [v, setV] = useState(word);
+  const [err, setErr] = useState('');
+  const ok = async () => {
+    try {
+      const msg = await renameVariable(func, word, v.trim());
+      if (msg) setErr(msg);
+      else close();
+    } catch (e: any) { setErr(String(e.message ?? e)); }
+  };
+  return (
+    <Modal title={`Rename variable ${word}`} onClose={close}>
+      <input type="text" autoFocus value={v} onFocus={(e) => e.target.select()} onChange={(e) => setV(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') ok(); }} />
+      <div className="hint">A parameter or local of {displayName(func)}; empty restores the lifter's name. Saved in the project.</div>
+      {err && <div className="error-box">{err}</div>}
+      <div className="actions"><button className="btn" onClick={close}>Cancel</button><button className="btn primary" onClick={ok}>OK</button></div>
+    </Modal>
+  );
+}
+
 function LoaderDialog() {
   const [args, setArgs] = useState('');
   const [stopAt, setStopAt] = useState('');
@@ -206,6 +227,7 @@ function NameAllDialog() {
   const names = useStore((s) => s.names);
   const [onlyUnnamed, setOnlyUnnamed] = useState(true);
   const [comments, setComments] = useState(true);
+  const [variables, setVariables] = useState(true);
   const [maxFunctions, setMaxFunctions] = useState(0);
   const [parallel, setParallel] = useState(1);
   const [minConfidence, setMinConfidence] = useState(0);
@@ -213,7 +235,7 @@ function NameAllDialog() {
   const unnamed = functions.filter((f) => f.name.startsWith('sub_') && !names.has(big(f.addr))).length;
   const start = async () => {
     try {
-      await api.nameAll({ onlyUnnamed, comments, maxFunctions, parallel, minConfidence });
+      await api.nameAll({ onlyUnnamed, comments, variables, maxFunctions, parallel, minConfidence });
       close();
       pollNaming();
     } catch (e: any) { setErr(String(e.message ?? e)); }
@@ -228,6 +250,7 @@ function NameAllDialog() {
       </div>
       <label><input type="checkbox" checked={onlyUnnamed} onChange={(e) => setOnlyUnnamed(e.target.checked)} /> only functions without a name ({unnamed} of {functions.length})</label>
       <label><input type="checkbox" checked={comments} onChange={(e) => setComments(e.target.checked)} /> also add the model's one-line description as a comment</label>
+      <label><input type="checkbox" checked={variables} onChange={(e) => setVariables(e.target.checked)} /> also name parameters and local variables (in the pseudo C; your own variable names stay)</label>
       <div className="row"><label>At most</label><input type="number" min={0} value={maxFunctions} onChange={(e) => setMaxFunctions(Number(e.target.value))} /><span className="hint">functions (0 = all)</span></div>
       <div className="row"><label>Parallel requests</label><input type="number" min={1} max={16} value={parallel} onChange={(e) => setParallel(Number(e.target.value))} /><span className="hint">needs llama-server -np N</span></div>
       <div className="row"><label>Min. confidence</label><input type="number" min={0} max={1} step={0.05} value={minConfidence} onChange={(e) => setMinConfidence(Number(e.target.value))} /><span className="hint">skip less certain names</span></div>
@@ -284,6 +307,7 @@ export function Dialogs() {
     case 'goto': return <GotoDialog />;
     case 'rename': return <TextDialog kind="rename" addr={d.addr ?? getState().cursor ?? 0n} />;
     case 'comment': return <TextDialog kind="comment" addr={d.addr ?? getState().cursor ?? 0n} />;
+    case 'renameVar': return <VarDialog func={d.addr ?? 0n} word={d.word ?? ''} />;
     case 'loader': return <LoaderDialog />;
     case 'agentSettings': return <AgentSettingsDialog />;
     case 'nameAll': return <NameAllDialog />;

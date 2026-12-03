@@ -590,3 +590,5 @@ input[type='checkbox'] { accent-color: var(--accent); }
 .cve-ctx { color: var(--fg-dim); }
 .cm-host .cm-cve-gutter .cm-gutterElement { padding: 0 2px; }
 .cm-host .cm-cve-gutter .cve-bubble { margin-left: 0; }
+
+.brand-version { margin-left: 6px; font-size: 0.75em; font-weight: normal; color: var(--fg-dim); }

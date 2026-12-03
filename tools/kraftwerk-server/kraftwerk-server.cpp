@@ -13,6 +13,7 @@
 #include "kraftwerk/Support/Copyright.h"
 #include "kraftwerk/Service/DexSession.h"
 #include "kraftwerk/Service/DexTools.h"
+#include "kraftwerk/Service/VarNames.h"
 #include "kraftwerk/Service/JNI.h"
 #include "kraftwerk/Service/Disassembler.h"
 #include "kraftwerk/Service/LiftPipeline.h"
@@ -905,6 +906,7 @@ struct NamingJob {
 struct NamingOptions {
   bool onlyUnnamed = true;   // skip functions with a user name or symbol
   bool comments = true;      // also store the one-line description
+  bool variables = true;     // also name parameters and locals (pseudo C)
   unsigned maxFunctions = 0; // 0: all
   unsigned parallel = 1;     // concurrent LLM requests
   unsigned maxCodeChars = 7000;
@@ -1010,6 +1012,16 @@ const char *kNamingPrompt =
     "__security_check_cookie, ...). If unsure, still give the best "
     "descriptive guess with a low confidence.";
 
+/// Added when the code is pseudo C and variables are to be named.
+const char *kNamingVariablesPrompt =
+    "\nThe code is pseudo C. Also name its parameters and local variables: "
+    "add \"variables\": {\"current name\": \"new_name\", ...} to the JSON "
+    "object, for the variables whose meaning you can tell (buf, len, count, "
+    "key, index, out, ctx, ...): short snake_case C identifiers, unique in "
+    "the function, no C keywords. Parameters are named after their "
+    "registers (rdi, rsi, x0, x1, ...); temporaries are t1, t2, ...; leave "
+    "out the ones you cannot tell.";
+
 void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
                NamingOptions no) {
   auto setPhase = [&](const std::string &p) {
@@ -1099,7 +1111,7 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
     LiftRequest lr;
     lr.addr = a;
     lr.name = s->displayName(a);
-    lr.abi = conv == x86::Convention::Win64 ? "win64" : "sysv";
+    lr.abi = s->defaultAbi();
     lr.resolve = true;
     lr.returnRax = true;
     lr.wantLLVM = false;
@@ -1110,7 +1122,19 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
     lr.nameOf = [s](uint64_t t) { return s->nameAt(t); };
     LiftResult r = runLift(*img, lr);
     std::string code, sigLine;
-    if (r.ok) {
+    // Variables are named in the pseudo C: the model sees that (its
+    // names are what it answers with), the IR otherwise.
+    bool namingVars = no.variables && r.ok && !pseudoVariables(r.pseudoC.text).empty();
+    if (namingVars) {
+      llvm::StringRef t = r.pseudoC.text;
+      size_t inc = t.rfind("#include");
+      code = (inc == llvm::StringRef::npos ? t : t.drop_front(t.find('\n', inc) + 1)).ltrim().str();
+      // the names the user gave already (shown as such; not renamed again)
+      code = applyVarNames(code, s->varNames(a));
+      for (auto &dg : r.diagnostics)
+        if (llvm::StringRef(dg.message).starts_with("C signature"))
+          sigLine = dg.message;
+    } else if (r.ok) {
       llvm::StringRef t = r.llvmOpt.text;
       size_t d = t.find("define ");
       code = (d == llvm::StringRef::npos ? t : t.substr(d)).str();
@@ -1153,7 +1177,9 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
         user += "  \"" + x + "\"\n";
     }
     user += "\nCode:\n" + code;
-    json::Array msgs{json::Object{{"role", "system"}, {"content", kNamingPrompt}},
+    json::Array msgs{json::Object{{"role", "system"},
+                                  {"content", std::string(kNamingPrompt) +
+                                                  (namingVars ? kNamingVariablesPrompt : "")}},
                      json::Object{{"role", "user"}, {"content", user}}};
     std::string err;
     // JSON mode where the server manages it; some fail on it (HTTP 4xx when
@@ -1201,9 +1227,31 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
     std::string comment = obj->getString("comment").value_or("").str();
     if (no.comments && !comment.empty())
       s->setComment(a, comment + formatv(" [AI, {0:f2}]", conf).str());
+    // Variables: checked like the rename_variables tool; the user's own
+    // names stay.
+    unsigned varsNamed = 0;
+    if (namingVars)
+      if (const json::Object *vo = obj->getObject("variables")) {
+        std::map<std::string, std::string> cur = s->varNames(a);
+        std::map<std::string, std::string> inverse;
+        for (const auto &[k, v] : cur)
+          inverse[v] = k;
+        std::vector<std::pair<std::string, std::string>> request;
+        for (const auto &[k, v] : *vo)
+          if (auto nv = v.getAsString())
+            if (!inverse.count(k.str())) // named by the user: keep
+              request.push_back({k.str(), sanitizeName(*nv)});
+        std::string done, errors;
+        for (const auto &[pk, pn] : planVarRenames(r.pseudoC.text, cur, request, done, errors))
+          if (!cur.count(pk)) {
+            s->setVarName(a, pk, pn);
+            ++varsNamed;
+          }
+      }
     ++job->renamed;
     logEntry(json::Object{{"addr", hex(a)}, {"name", n},
-                          {"comment", comment}, {"confidence", conf}});
+                          {"comment", comment}, {"confidence", conf},
+                          {"variables", varsNamed}});
   };
 
   // With parallel requests a function waits for its callees that come
@@ -1857,7 +1905,8 @@ void addRoutes(httplib::Server &svr) {
   });
   svr.Get("/api/state", [](const httplib::Request &, httplib::Response &res) {
     sendJson(res, json::Object{{"session", currentSessionJson()},
-                               {"agent", agentConfigJson()}});
+                               {"agent", agentConfigJson()},
+                               {"version", kraftwerk::kVersion}});
   });
 
   svr.Get("/api/recent", [](const httplib::Request &, httplib::Response &res) {
@@ -2488,16 +2537,33 @@ void addRoutes(httplib::Server &svr) {
                          .str();
       return sendJson(res, std::move(o));
     }
+    // The user's variable names in the pseudo C (stored lifts keep the
+    // printer's names).
+    auto withVarNames = [&](json::Object &o) {
+      std::shared_ptr<Session> s = state.current();
+      if (!s)
+        return;
+      auto names = s->varNames(job->addr);
+      if (names.empty())
+        return;
+      if (auto *pc = o.getObject("pseudoC"))
+        if (auto t = pc->getString("text"))
+          (*pc)["text"] = applyVarNames(*t, names);
+    };
     if (!job->stored.empty()) {
       auto v = json::parse(job->stored);
       if (v) {
-        if (auto *o = v->getAsObject())
+        if (auto *o = v->getAsObject()) {
           (*o)["cached"] = true;
+          withVarNames(*o);
+        }
         return sendJson(res, std::move(*v));
       }
       consumeError(v.takeError());
     }
-    sendJson(res, liftResultJson(*job));
+    json::Object o = liftResultJson(*job);
+    withVarNames(o);
+    sendJson(res, std::move(o));
   });
 
   // The lifts that ran or run in the background (newest last).
@@ -2628,6 +2694,7 @@ void addRoutes(httplib::Server &svr) {
       no.onlyUnnamed = body->getBoolean("onlyUnnamed").value_or(true);
       no.onlyObfuscated = body->getBoolean("onlyObfuscated").value_or(true);
       no.comments = body->getBoolean("comments").value_or(true);
+    no.variables = body->getBoolean("variables").value_or(true);
       no.maxFunctions = unsigned(body->getInteger("maxFunctions").value_or(0));
       no.parallel = unsigned(std::clamp<int64_t>(body->getInteger("parallel").value_or(1), 1, 16));
       no.minConfidence = body->getNumber("minConfidence").value_or(0.0);
@@ -2650,6 +2717,7 @@ void addRoutes(httplib::Server &svr) {
     NamingOptions no;
     no.onlyUnnamed = body->getBoolean("onlyUnnamed").value_or(true);
     no.comments = body->getBoolean("comments").value_or(true);
+    no.variables = body->getBoolean("variables").value_or(true);
     no.maxFunctions = unsigned(body->getInteger("maxFunctions").value_or(0));
     no.parallel = unsigned(std::clamp<int64_t>(body->getInteger("parallel").value_or(1), 1, 16));
     no.minConfidence = body->getNumber("minConfidence").value_or(0.0);
@@ -2924,11 +2992,50 @@ int main(int argc, char **argv) {
       llvm::errs() << "need BINARY\n";
       return 1;
     }
-    if (oneNameAll) {
-      if (!DexSession::looksLikeDex(inputFile)) {
-        llvm::errs() << "--name-all runs on DEX/APK files so far (native: Studio)\n";
+    if (oneNameAll && !DexSession::looksLikeDex(inputFile)) {
+      // Native: the same job as Studio's "Name functions…", printed.
+      auto opened = Session::open(inputFile);
+      if (!opened) {
+        llvm::errs() << inputFile << ": " << llvm::toString(opened.takeError()) << "\n";
         return 1;
       }
+      std::shared_ptr<Session> sp(std::move(*opened));
+      json::Object args;
+      if (!oneToolArgs.empty()) {
+        auto v = json::parse(oneToolArgs);
+        if (!v || !v->getAsObject()) {
+          llvm::errs() << "--tool-args must be a JSON object\n";
+          return 1;
+        }
+        args = *v->getAsObject();
+      }
+      NamingOptions no;
+      no.onlyUnnamed = args.getBoolean("onlyUnnamed").value_or(true);
+      no.comments = args.getBoolean("comments").value_or(true);
+      no.variables = args.getBoolean("variables").value_or(true);
+      no.maxFunctions = unsigned(args.getInteger("maxFunctions").value_or(0));
+      no.minConfidence = args.getNumber("minConfidence").value_or(0.0);
+      auto job = std::make_shared<NamingJob>();
+      runNaming(sp, job, no);
+      for (const json::Value &e : job->log)
+        if (const json::Object *o = e.getAsObject()) {
+          llvm::outs() << o->getString("addr").value_or("") << " -> ";
+          if (auto err = o->getString("error"))
+            llvm::outs() << "error: " << *err;
+          else
+            llvm::outs() << o->getString("name").value_or("")
+                         << (o->getBoolean("skipped").value_or(false) ? " (skipped)" : "");
+          if (auto nv = o->getInteger("variables"); nv && *nv)
+            llvm::outs() << " (" << *nv << " variables)";
+          llvm::outs() << "\n";
+        }
+      llvm::outs() << job->renamed << " renamed, " << job->failed << " failed, "
+                   << job->skipped << " skipped of " << job->total << "\n";
+      if (!job->error.empty())
+        llvm::errs() << job->error << "\n";
+      return job->error.empty() ? 0 : 1;
+    }
+    if (oneNameAll) {
       auto d = DexSession::open(inputFile);
       if (!d) {
         llvm::errs() << inputFile << ": " << llvm::toString(d.takeError()) << "\n";
@@ -3161,7 +3268,7 @@ int main(int argc, char **argv) {
   if (host != "127.0.0.1" && host != "localhost" && host != "::1")
     llvm::errs() << "warning: listening on " << host
                  << "; the API can read any file this user can read\n";
-  llvm::outs() << kraftwerk::kCopyright << "\n";
+  llvm::outs() << "Kraftwerk " << kraftwerk::kVersion << "  " << kraftwerk::kCopyright << "\n";
   llvm::outs() << "Kraftwerk Studio on http://" << host << ":" << port
                << (web.empty() ? " (frontend not built)" : "") << "\n";
   llvm::outs().flush();

@@ -110,6 +110,8 @@ export interface State {
   cveBusy: boolean;
   cveError: string;
   agent: AgentConfig | null;
+  /** The server's Kraftwerk version. */
+  version: string;
   chat: ChatMessage[];
   agentItems: AgentItem[];
   agentBusy: boolean;
@@ -120,11 +122,11 @@ export interface State {
   summaries: Map<string, Summary>;
   analysis: AnalysisStatus | null;
   naming: NamingStatus | null;
-  dialog: null | { kind: 'open' | 'goto' | 'rename' | 'comment' | 'loader' | 'agentSettings' | 'nameAll' | 'nameAllDex'; addr?: bigint };
+  dialog: null | { kind: 'open' | 'goto' | 'rename' | 'comment' | 'loader' | 'agentSettings' | 'nameAll' | 'nameAllDex' | 'renameVar'; addr?: bigint; word?: string };
 }
 
 const savedTheme = (() => {
-  try { return (localStorage.getItem('kw.theme') as ThemeName) || 'dark'; } catch { return 'dark'; }
+  try { return (localStorage.getItem('kw.theme') as ThemeName) || 'starfield'; } catch { return 'starfield'; }
 })();
 const savedLiftOptions = (() => {
   try {
@@ -155,6 +157,7 @@ let state: State = {
   cveBusy: false,
   cveError: '',
   agent: null,
+  version: '',
   chat: [],
   agentItems: [],
   agentBusy: false,
@@ -209,6 +212,11 @@ export async function loadSession(session: SessionInfo | null) {
     cve: null, cveMarks: new Map(), cveDiff: null,
   });
   if (!session) return;
+  // Lift options are remembered across binaries: an ABI of the other
+  // architecture falls back to none.
+  if (session.kind !== 'dex' && state.liftOptions.abi &&
+      (state.liftOptions.abi === 'aapcs64') !== (session.abi === 'aapcs64'))
+    setLiftOptions({ abi: '' });
   if (session.kind === 'dex') {
     await loadDexSession(session.name);
     setStatus(`${session.name}: ${session.classes} classes, ${session.methods} methods in ${session.dexFiles} DEX file(s)`);
@@ -439,6 +447,23 @@ export async function rename(addr: bigint, name: string) {
   if (f && big(f.addr) === addr) setState({ func: { ...f, name: name || f.name } });
 }
 
+/** Reloads the shown lift from the server (its stored result, with the
+ *  current variable names), not lifting again. */
+export function reloadLift() {
+  clearLiftCache();
+  if (state.lift) void liftCurrent();
+}
+
+/** Names a variable of the pseudo C lifted at `func` (the rename_variables
+ *  tool, checked against the text shown); the tool's message on failure. */
+export async function renameVariable(func: bigint, from: string, to: string): Promise<string | null> {
+  const shown = state.lift?.result?.pseudoC?.text;
+  const out = await api.tool('rename_variables', { addr: hex(func), names: { [from]: to }, ...(shown ? { pseudo: shown } : {}) });
+  if (!out.startsWith('renamed') || out.includes('not renamed:')) return out.replace(/^error:\s*/, '');
+  reloadLift();
+  return null;
+}
+
 export async function comment(addr: bigint, text: string) {
   await api.annotate(addr, { comment: text });
   await refreshAnnotations();
@@ -513,6 +538,7 @@ export function pollNaming() {
         await refreshAnnotations();
         await refreshFunctions();
         await refreshSummaries();
+        reloadLift(); // new names (functions, variables) in the shown lift
       }
     }
     if (n.running) namingTimer = window.setTimeout(pollNaming, 1000);
