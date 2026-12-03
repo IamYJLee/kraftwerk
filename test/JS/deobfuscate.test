@@ -30,6 +30,22 @@
 # RUN: node %S/../../utils/js-run.js %t.expr.js > %t.expr.out
 # RUN: node %S/../../utils/js-run.js %S/../Inputs/js/obfuscated/features.expr.js > %t.expr.obf
 # RUN: diff %t.expr.obf %t.expr.out
+# RUN: kraftwerk-js %S/../Inputs/js/obfuscated/features.debug.js --deobfuscate > %t.debug.js
+# RUN: node %S/../../utils/js-run.js %t.debug.js > %t.debug.out
+# RUN: node %S/../../utils/js-run.js %S/../Inputs/js/obfuscated/features.debug.js > %t.debug.obf
+# RUN: diff %t.debug.obf %t.debug.out
+# RUN: kraftwerk-js %S/../Inputs/js/obfuscated/features.low.js --deobfuscate > %t.low.js
+# RUN: node %S/../../utils/js-run.js %t.low.js > %t.low.out
+# RUN: node %S/../../utils/js-run.js %S/../Inputs/js/obfuscated/features.low.js > %t.low.obf
+# RUN: diff %t.low.obf %t.low.out
+# RUN: kraftwerk-js %S/../Inputs/js/obfuscated/features.medium.js --deobfuscate > %t.medium.js
+# RUN: node %S/../../utils/js-run.js %t.medium.js > %t.medium.out
+# RUN: node %S/../../utils/js-run.js %S/../Inputs/js/obfuscated/features.medium.js > %t.medium.obf
+# RUN: diff %t.medium.obf %t.medium.out
+# RUN: kraftwerk-js %S/../Inputs/js/obfuscated/features.high.js --deobfuscate > %t.high.js
+# RUN: node %S/../../utils/js-run.js %t.high.js > %t.high.out
+# RUN: node %S/../../utils/js-run.js %S/../Inputs/js/obfuscated/features.high.js > %t.high.obf
+# RUN: diff %t.high.obf %t.high.out
 #
 # What J2 and J3 remove: the string array, split numbers, escaped and split
 # strings, bracketed property names, typeof of known values.

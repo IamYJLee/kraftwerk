@@ -13,6 +13,7 @@
 #define KRAFTWERK_SERVICE_JSSESSION_H
 
 #include "kraftwerk/JS/AST.h"
+#include "kraftwerk/JS/Deobfuscate.h"
 #include "kraftwerk/JS/Printer.h"
 #include "kraftwerk/JS/Scope.h"
 
@@ -38,9 +39,17 @@ public:
   const std::string &path() const { return filePath; }
   std::string name() const;
   bool isModule() const { return module; }
-  const js::AST &ast() const { return *tree; }
+  const js::AST &ast() const { return *activeConst().tree; }
 
-  /// The formatted program with the current names.
+  /// Switch between the original (beautified) AST and the deobfuscated AST.
+  bool isDeobfuscated() const { return deobfMode; }
+  void setDeobfuscated(bool on);
+  const js::DeobfuscateStats &deobfStats();
+  std::string deobfSummary();
+  /// The `js` dialect IR of operator trees collected before folding.
+  std::string jsIR();
+
+  /// The formatted program with the current names (uses current mode).
   std::shared_ptr<const js::PrintResult> view();
 
   struct Function {
@@ -51,6 +60,23 @@ public:
   };
   std::vector<Function> functions();
 
+  struct StringLit {
+    std::string value;
+    unsigned line;
+  };
+  std::vector<StringLit> strings();
+
+  struct Xref {
+    unsigned line;
+    std::string kind; // "decl", "ref", "prop"
+    std::string snippet;
+  };
+  std::vector<Xref> xrefs(llvm::StringRef name);
+
+  /// Evaluates a self-contained JavaScript expression in the sandboxed
+  /// interpreter (no host access, tight budgets).
+  llvm::Expected<std::string> evaluateExpression(llvm::StringRef exprSource);
+
   /// The variable at a 1-based line and byte column of the view.
   const js::Binding *bindingAtView(unsigned line, unsigned byteColumn);
   /// The variable written as `name` on view line `line` (the first).
@@ -59,7 +85,7 @@ public:
   /// Renames a variable (empty: its own name again); saved.
   llvm::Error rename(const js::Binding *b, const std::string &newName);
   std::string nameOf(const js::Binding *b);
-  const js::ScopeInfo &scopes() const { return *scopeInfo; }
+  const js::ScopeInfo &scopes() const { return *activeConst().scopeInfo; }
 
   /// A function's comment (shown as // lines above it); empty removes it.
   void setComment(const js::Node *fn, const std::string &text);
@@ -81,21 +107,34 @@ public:
   std::mutex mu; // guards names, the view cache and the database
 
 private:
+  struct ViewState {
+    std::unique_ptr<js::AST> tree;
+    std::unique_ptr<js::ScopeInfo> scopeInfo;
+    std::shared_ptr<const js::PrintResult> cachedView;
+    std::vector<Function> cachedFunctions;
+    const js::PrintResult *functionsFor = nullptr;
+    std::map<const js::Node *, std::string> comments;
+    std::map<const js::Node *, const js::Node *> parentFunction;
+    std::map<const js::Node *, const js::Binding *> assignedTo;
+  };
+
   JsSession() = default;
   void openDatabase();
+  void applyDatabaseTo(ViewState &vs); // under mu
+  void ensureDeobfuscated();           // under mu
+  ViewState &active() { return deobfMode && deobf.tree ? deobf : orig; }
+  const ViewState &activeConst() const { return deobfMode && deobf.tree ? deobf : orig; }
+  void buildParents(ViewState &vs);
 
   std::string filePath;
   bool module = false;
-  std::unique_ptr<js::AST> tree;
-  std::unique_ptr<js::ScopeInfo> scopeInfo;
-  std::shared_ptr<const js::PrintResult> cachedView;
-  std::vector<Function> cachedFunctions;
-  const js::PrintResult *functionsFor = nullptr; // the view cachedFunctions belong to
+  bool deobfMode = false;
+  bool deobfBuilt = false;
+  ViewState orig;
+  ViewState deobf;
+  js::DeobfuscateStats stats;
+  std::string irText;
   std::map<std::string, std::string> extras;
-  std::map<const js::Node *, std::string> comments; // by function node
-  std::map<const js::Node *, const js::Node *> parentFunction; // built on demand
-  std::map<const js::Node *, const js::Binding *> assignedTo;  // built on demand
-  void buildParents();
   std::string dbPath;
   ::sqlite3 *db = nullptr;
 };

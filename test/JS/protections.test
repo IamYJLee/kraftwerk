@@ -1,0 +1,29 @@
+# Self-defending and debug-protection recognisers (J3): low, medium, high, and
+# debug presets are disarmed so the reformatted code neither hangs nor loops on
+# debugger/setInterval, while genuine user code is left alone.
+# RUN: kraftwerk-js %S/../Inputs/js/obfuscated/features.high.js --deobfuscate --deobfuscate-stats 2> %t.high.stats | FileCheck %s --check-prefix=HIGH
+# RUN: FileCheck %s --check-prefix=HIGH-STATS < %t.high.stats
+# HIGH-STATS: machinery removed
+# HIGH-STATS: proxy objects removed
+# HIGH-STATS: {{[1-9][0-9]*}} protections disarmed
+# HIGH-NOT: (((.+)+)+)+$
+# HIGH-NOT: while (true) {}
+# HIGH-NOT: setInterval
+# HIGH-NOT: debugger
+# HIGH: function checksum(
+# HIGH: console.log(checksum('kraftwerk'))
+#
+# RUN: kraftwerk-js %S/../Inputs/js/obfuscated/features.debug.js --deobfuscate --deobfuscate-stats 2> %t.dbg.stats | FileCheck %s --check-prefix=DBG
+# RUN: FileCheck %s --check-prefix=DBG-STATS < %t.dbg.stats
+# DBG-STATS: 4 protections disarmed
+# DBG-NOT: setInterval
+# DBG-NOT: debugger
+# DBG-NOT: while (true) {}
+# DBG: function* range(
+# DBG-NEXT: for (
+#
+# Genuine user code with setInterval and debugger is NOT touched.
+# RUN: kraftwerk-js %s.js --deobfuscate --deobfuscate-stats 2> %t.user.stats | FileCheck %s --check-prefix=USER
+# USER: function tick()
+# USER: debugger;
+# USER: setInterval(tick, 1000);

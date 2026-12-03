@@ -3,9 +3,15 @@
 Status (2026-12-03): J1 done (parser, scopes, printer, Studio session,
 agent tools, naming job). J2 step 1 done: value semantics, the `js`
 dialect for expression trees with exact folding, `kraftwerk-js
---deobfuscate`. J3 step 1 done: the sandboxed interpreter and string-array
-decoding; step 2 done: proxy objects, unflattening, dead branches. Next:
-self-defending, eval unpacking, the Studio view. See "Implementation
+--deobfuscate`. J3 done: sandboxed interpreter (with prototypes, safe
+RegExp and built-ins), string-array decoding (including self-defending
+base64/RC4 decoders), proxy objects (including empty-object property
+assignments and aliases), unflattening, dead branches, self-defending and
+debug-protection recognisers (all low/medium/high presets), `eval` /
+`new Function` / `setTimeout` unpacking, and Studio's deobfuscated view,
+`js IR` tab, Strings pane and agent tools (`deobfuscate`, `comment`,
+`strings`, `xrefs`, `evaluate`). J4 done: int32 bridge to `arith` for
+SiMBA MBA simplification and Z3 opaque predicates. See "Implementation
 status" at the end. Read with `docs/design.md`,
 `docs/dex-design.md` (the closest precedent: a second front end with its own
 dialect, passes and Studio session) and `docs/webui.md`.
@@ -432,6 +438,72 @@ unflattening.
     fires on it.
 - **Tests:** `test/JS/proxies.test`, `test/JS/unflatten.test`.
 
-**Next (J3):** self-defending and debug-protection recognisers (then the
-low/medium/high presets), `eval`/`Function` unpacking, the deobfuscated
-view in Studio (a switch in the JavaScript session, like DEX's).
+**J3 step 3 (2026-12-03): protections, unpacking, presets, and Studio.**
+- **Interpreter extensions** (`lib/JS/Interpreter.cpp`):
+  - Prototype chains on `new` and `Function.prototype`; `Function.prototype.bind`.
+  - Safe `RegExp` subset (literals, `new RegExp`, `test`, `exec`, and
+    `String.prototype.replace`/`match`/`search`/`split` with string or
+    function replacers), rejecting nested quantifiers (ReDoS), lookbehinds,
+    and unsupported flags.
+  - Built-ins: `btoa`, `encodeURIComponent`, `escape`, `unescape`,
+    `JSON.parse`, `Object.keys`/`values`/`entries`, `Array.isArray`,
+    `Number.isNaN`/`isFinite`/`isInteger`, `String.fromCodePoint`.
+  - Unlocks string-array decoding on the `medium` (124 calls) and `high`
+    (610 calls) presets, whose self-defending base64/RC4 decoders use
+    `new StatesClass(...)` and `new RegExp(...)`.
+- **Proxy inliner** (`ProxyInliner` in `lib/JS/Deobfuscate.cpp`):
+  - Also handles empty-object population (`const P = {}; P.k = ...;`,
+    including comma-separated sequence assignments), proxy aliases
+    (`const Q = P;`), and unary proxies.
+  - Folding runs before proxy inlining in each fixpoint round so split
+    strings inside proxy objects fold first and nested proxy chains unwind.
+- **Protection recognisers** (`ProtectionRemover` in `lib/JS/Deobfuscate.cpp`):
+  - Self-defending wrappers (`(((.+)+)+)+$` ReDoS check under a
+    single-call controller), removed only when the callback is proven pure
+    and every call discards its result.
+  - Debug-protection functions (`while (true) {}` + `debugger`), call
+    wrappers, and `setInterval` IIFEs (standalone or inside sequence
+    expressions), plus unused single-call controllers.
+  - Samples added in `test/Inputs/js/obfuscated`: `features.debug.js`,
+    `features.low.js`, `features.medium.js`, `features.high.js`; all 10
+    samples difftest identically against their obfuscated originals in node.
+  - Test: `test/JS/protections.test`, `test/JS/deobfuscate.test`.
+- **Unpacking** (`Unpacker` in `lib/JS/Deobfuscate.cpp`):
+  - Self-contained `eval(...)` (including Dean Edwards `p,a,c,k,e,d`
+    packers, `eval(atob(...))`, and nested `eval`), `new Function(...)` /
+    `Function(...)`, and `setTimeout`/`setInterval` string payloads are
+    evaluated in the sandboxed interpreter, parsed, imported with valid
+    source offsets, spliced in, and re-deobfuscated to a fixpoint (up to 6
+    rounds).
+  - Refuses `new Function` / `setTimeout` when any global referenced by the
+    payload is shadowed by an enclosing local binding or would mismatch
+    strict-mode `this`.
+  - Test: `test/JS/unpack.test`.
+- **Studio deobfuscation view and agent tools** (`JsSession`, `JsTools`,
+  `kraftwerk-server`, `web/src/components/JsPanes.tsx`):
+  - `deobfuscate` checkbox in the JavaScript Code pane (like DEX's,
+    persisted in `localStorage` and `?deobf=1|0`), `JavaScript` and `js IR`
+    tabs, deobfuscation stats footer, filterable `Strings` pane, and `;`
+    shortcut for function comments.
+  - `JsSession` keeps original and lazily-deobfuscated ASTs in sync for
+    renames and comments persisted in SQLite.
+  - New agent tools: `deobfuscate`, `comment`, `strings`, `xrefs`, and
+    `evaluate` (sandboxed expression evaluation).
+  - Test: `test/JS/studio-deobf.test`.
+
+**J4 (2026-12-03): int32 bridge to `arith` (SiMBA & Z3).**
+- `Int32Bridge` in `lib/JS/Deobfuscate.cpp` (built when `KRAFTWERK_HAVE_SIMBA`
+  is enabled):
+  - Lowers exact int32/uint32 JavaScript subexpressions (bitwise operators,
+    `Math.imul`, and `+`/`-`/`*` proven to stay strictly below $2^{53}$ so
+    IEEE-754 double arithmetic is bit-exact) to MLIR `arith` on `i32`.
+  - Runs `SimplifyMBAPass` (SiMBA with Z3 proof) + CSE + canonicalization
+    and raises simplified trees back preserving exact JS `ToInt32` semantics
+    even for non-numeric inputs.
+  - Runs `mba::proveConstantCondition` (Z3) on int32/uint32 comparisons and
+    `if` tests to fold opaque predicates and eliminate dead branches.
+  - Test: `test/JS/mba.test` (difftested in node over strings, floats,
+    `NaN`, `undefined`, and `INT32` boundaries).
+
+**Remaining (future):** J5 (JavaScript VMs via the `vm` dialect) and HTML
+inline-script extraction.

@@ -1,6 +1,7 @@
 //===- JsTools.cpp - Agent tools for JavaScript sessions ------------------===//
 
 #include "kraftwerk/Service/JsTools.h"
+#include "kraftwerk/JS/Semantics.h"
 
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/FormatVariadic.h"
@@ -122,9 +123,12 @@ const std::vector<JsTool> &jsTools() {
                  "from list_functions, or \"line N\" for the function around line N) or a line range.",
                  schema({{"function", prop("string", "function name or \"line N\"")},
                          {"from_line", prop("integer", "first line (default 1)")},
-                         {"to_line", prop("integer", "last line (default from_line + 150)")}},
+                         {"to_line", prop("integer", "last line (default from_line + 150)")},
+                         {"deobfuscate", prop("boolean", "switch to deobfuscated (true) or original (false) view")}},
                         {}),
                  [](JsToolContext &c, const json::Object &a) {
+                   if (auto d = a.getBoolean("deobfuscate"))
+                     c.session.setDeobfuscated(*d);
                    auto v = c.session.view();
                    unsigned from, to;
                    if (auto fn = a.getString("function")) {
@@ -140,6 +144,21 @@ const std::vector<JsTool> &jsTools() {
                      c.emit("goto_line", json::Object{{"line", int64_t(from)}});
                    return viewLines(*v, from, to) +
                           formatv("; lines {0}..{1} of {2}\n", from, std::min(to, lineCount(*v)), lineCount(*v)).str();
+                 }});
+    t.push_back({"deobfuscate",
+                 "Enable or disable the deobfuscated view (string arrays, proxy objects, unflattening, "
+                 "self-defending/debug protection removal, eval unpacking, int32 MBA & opaque predicates, constant "
+                 "folding) and report what changed.",
+                 schema({{"enabled", prop("boolean", "true to switch to deobfuscated view, false for original")}}, {}),
+                 [](JsToolContext &c, const json::Object &a) {
+                   bool on = a.getBoolean("enabled").value_or(true);
+                   c.session.setDeobfuscated(on);
+                   auto v = c.session.view();
+                   if (c.emit)
+                     c.emit("annotate", json::Object{{"js", true}});
+                   return std::string(on ? "deobfuscated view active: " : "original view active: ") +
+                          c.session.deobfSummary() +
+                          formatv("\n; {0} lines, {1} functions\n", lineCount(*v), c.session.functions().size()).str();
                  }});
     t.push_back({"list_functions", "Functions with the line they start on and their parameter count.",
                  schema({{"filter", prop("string", "substring of the name")},
@@ -250,6 +269,78 @@ const std::vector<JsTool> &jsTools() {
                      throw Err{errors};
                    return "renamed:\n" + out + (errors.empty() ? "" : "not renamed:\n" + errors);
                  }});
+    t.push_back({"comment",
+                 "Set or clear a comment shown above a function (saved in the project database).",
+                 schema({{"function", prop("string", "function name or \"line N\"")},
+                         {"comment", prop("string", "comment text (empty removes it)")}},
+                        {"function", "comment"}),
+                 [](JsToolContext &c, const json::Object &a) {
+                   std::string which = argStr(a, "function");
+                   std::string text = argStr(a, "comment");
+                   const auto &f = findFunction(c.session.functions(), which);
+                   c.session.setComment(f.node, text);
+                   if (c.emit)
+                     c.emit("annotate", json::Object{{"js", true}});
+                   return text.empty() ? "removed comment on " + f.label + "\n"
+                                       : "commented " + f.label + ": " + text + "\n";
+                 }});
+    t.push_back({"strings",
+                 "String literals in the current view (including decoded string-array entries when deobfuscated), "
+                 "with the line where each appears.",
+                 schema({{"filter", prop("string", "substring filter")},
+                         {"limit", prop("integer", "at most this many, default 200")},
+                         {"deobfuscate", prop("boolean", "switch to deobfuscated (true) or original (false) view")}},
+                        {}),
+                 [](JsToolContext &c, const json::Object &a) {
+                   if (auto d = a.getBoolean("deobfuscate"))
+                     c.session.setDeobfuscated(*d);
+                   std::string filter = argStr(a, "filter");
+                   size_t limit = size_t(std::clamp<int64_t>(argInt(a, "limit", 200), 1, 2000));
+                   std::string out;
+                   size_t n = 0, total = 0;
+                   for (const auto &s : c.session.strings()) {
+                     if (!filter.empty() && !StringRef(s.value).contains_insensitive(filter))
+                       continue;
+                     ++total;
+                     if (n++ < limit) {
+                       std::string shown = s.value.size() > 120 ? s.value.substr(0, 120) + "..." : s.value;
+                       out += formatv("line {0,6}  {1}\n", s.line, quoteJSString(toU16(shown))).str();
+                     }
+                   }
+                   return out + formatv("; {0} of {1} strings\n", std::min(n, limit), total).str();
+                 }});
+    t.push_back({"xrefs",
+                 "Cross-references: declarations, references, and property uses matching a variable or property name.",
+                 schema({{"name", prop("string", "variable name (current or original) or property name")},
+                         {"limit", prop("integer", "at most this many, default 200")},
+                         {"deobfuscate", prop("boolean", "switch to deobfuscated (true) or original (false) view")}},
+                        {"name"}),
+                 [](JsToolContext &c, const json::Object &a) {
+                   if (auto d = a.getBoolean("deobfuscate"))
+                     c.session.setDeobfuscated(*d);
+                   std::string name = argStr(a, "name");
+                   if (name.empty())
+                     throw Err{"name is required"};
+                   size_t limit = size_t(std::clamp<int64_t>(argInt(a, "limit", 200), 1, 2000));
+                   auto xs = c.session.xrefs(name);
+                   std::string out;
+                   for (size_t i = 0; i < std::min(xs.size(), limit); ++i)
+                     out += formatv("line {0,6}  [{1,-4}]  {2}\n", xs[i].line, xs[i].kind, xs[i].snippet).str();
+                   return out + formatv("; {0} of {1} references\n", std::min(xs.size(), limit), xs.size()).str();
+                 }});
+    t.push_back({"evaluate",
+                 "Evaluate a self-contained JavaScript expression in the sandboxed interpreter (no host access, "
+                 "strict step and allocation budgets) and return its exact primitive value.",
+                 schema({{"expression", prop("string", "JavaScript expression to evaluate")}}, {"expression"}),
+                 [](JsToolContext &c, const json::Object &a) {
+                   std::string expr = argStr(a, "expression");
+                   if (expr.empty())
+                     throw Err{"expression is required"};
+                   auto r = c.session.evaluateExpression(expr);
+                   if (!r)
+                     throw Err{toString(r.takeError())};
+                   return *r + "\n";
+                 }});
     t.push_back({"read_result", "Read more of an earlier tool result that was cut (result#N).",
                  schema({{"id", prop("integer", "the N of result#N")},
                          {"offset", prop("integer", "character offset, default 0")},
@@ -317,14 +408,17 @@ std::string service::jsAgentSystemPrompt(JsSession &session) {
 You work through tools. Prefer facts from tools over guesses and say when something is a hypothesis. Cite places as "line N" of the formatted view (the user sees the same lines). Keep answers short and concrete.
 
 How to work:
-- `list_functions` to find your way, `view_code` with a function or a line range to read the formatted code.
-- `variables` lists a function's parameters and locals (or the top level's).
-- `rename` records what you found: once you know what a variable or function holds or does, give it a meaningful name (several at once). Names show in later views. Renames that would change the program's meaning are refused with the reason.
+- `deobfuscate` switches to the deobfuscated view (decoding string arrays, inlining proxies, unflattening dispatch loops, disarming self-defending/debug protection, unpacking eval/Function, simplifying int32 MBA & opaque predicates) and summarizes what changed.
+- `list_functions` and `strings` to find your way, `view_code` with a function or a line range to read the formatted code.
+- `variables` lists a function's parameters and locals (or the top level's); `xrefs` finds all uses of a variable or property name.
+- `evaluate` runs a self-contained JavaScript expression in the sandboxed interpreter (no host execution).
+- `rename` and `comment` record what you found: once you know what a variable or function holds or does, give it a meaningful name and comment. Names show in later views; renames that would change the program's meaning are refused with the reason.
 - Tool results longer than a few thousand characters are cut; use `read_result` for more.
 )";
   auto v = session.view();
-  s += formatv("\nThe file: {0} ({1}), {2} lines formatted, {3} functions.\n", session.path(),
-               session.isModule() ? "ES module" : "script", lineCount(*v), session.functions().size())
+  s += formatv("\nThe file: {0} ({1}, {2}), {3} lines formatted, {4} functions.\n", session.path(),
+               session.isModule() ? "ES module" : "script", session.isDeobfuscated() ? "deobfuscated" : "original",
+               lineCount(*v), session.functions().size())
            .str();
   return json::fixUTF8(s);
 }

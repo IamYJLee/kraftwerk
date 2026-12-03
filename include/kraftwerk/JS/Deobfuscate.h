@@ -26,25 +26,32 @@ namespace kraftwerk::js {
 class ScopeInfo;
 
 struct DeobfuscateOptions {
-  bool strings = true; // decode string arrays (J3: runs the decoders in the interpreter)
-  bool proxies = true; // inline proxy objects ({k: function (a, b) { return a + b; }})
-  bool unflatten = true; // undo switch-dispatch flattening ('3|0|1'.split('|'))
+  bool strings = true;      // decode string arrays (J3: runs the decoders in the interpreter)
+  bool proxies = true;      // inline proxy objects ({k: function (a, b) { return a + b; }})
+  bool unflatten = true;    // undo switch-dispatch flattening ('3|0|1'.split('|'))
+  bool protections = true;  // disarm self-defending and debug-protection wrappers
+  bool unpack = true;       // unpack constant eval / new Function / setTimeout strings
+  bool mba = true;          // int32 bridge to arith: SiMBA MBA & Z3 opaque predicates (J4)
   bool fold = true;
   bool normalizeLiterals = true;
 };
 
 struct DeobfuscateStats {
-  unsigned decoded = 0;     // decoder calls replaced by their string
-  unsigned decoders = 0;    // string-array functions, decoders, wrappers found
+  unsigned decoded = 0;        // decoder calls replaced by their string
+  unsigned decoders = 0;       // string-array functions, decoders, wrappers found
   bool machineryRemoved = false;
-  std::string decodeNote;   // why decoding was not done (when it was not)
-  unsigned proxyUses = 0;   // proxy-object uses inlined
-  unsigned proxyObjects = 0; // proxy objects removed
-  unsigned unflattened = 0; // dispatch loops undone
-  unsigned expressions = 0; // operator trees looked at
-  unsigned folded = 0;      // trees that changed
-  unsigned literals = 0;    // literals printed plainly
-  unsigned deadBranches = 0; // if branches never taken, removed
+  std::string decodeNote;      // why decoding was not done (when it was not)
+  unsigned proxyUses = 0;      // proxy-object uses inlined
+  unsigned proxyObjects = 0;   // proxy objects removed
+  unsigned unflattened = 0;    // dispatch loops undone
+  unsigned protections = 0;    // self-defending / debug-protection wrappers disarmed
+  unsigned unpacked = 0;       // eval / Function / setTimeout strings unpacked
+  unsigned mbaSimplified = 0;  // int32 MBA expressions simplified by SiMBA
+  unsigned opaqueProved = 0;   // int32 opaque predicates proved by Z3
+  unsigned expressions = 0;    // operator trees looked at
+  unsigned folded = 0;         // trees that changed
+  unsigned literals = 0;       // literals printed plainly
+  unsigned deadBranches = 0;   // if branches never taken, removed
 };
 
 /// Rewrites `ast` in place (scopes are analysed as needed; analyse again

@@ -2720,15 +2720,59 @@ void addRoutes(httplib::Server &svr) {
 
   // --- JavaScript sessions ---
   // The formatted program (with the user's names) and its functions.
-  svr.Get("/api/js/view", [](const httplib::Request &, httplib::Response &res) {
+  // Optional ?deobf=0|1 switches between original (beautified) and deobfuscated views.
+  svr.Get("/api/js/view", [](const httplib::Request &req, httplib::Response &res) {
     auto j = state.currentJs();
     if (!j)
       return sendError(res, "no JavaScript file is open", 409);
+    if (req.has_param("deobf"))
+      j->setDeobfuscated(req.get_param_value("deobf") == "1");
     auto v = j->view();
     json::Array fns;
     for (const auto &f : j->functions())
-      fns.push_back(json::Object{{"label", u8(f.label)}, {"line", int64_t(f.line)}, {"params", int64_t(f.params)}});
-    sendJson(res, json::Object{{"text", u8(v->text)}, {"functions", std::move(fns)}});
+      fns.push_back(json::Object{{"label", u8(f.label)}, {"line", int64_t(f.line)}, {"params", int64_t(f.params)},
+                                 {"comment", u8(j->comment(f.node))}});
+    sendJson(res, json::Object{{"text", u8(v->text)},
+                               {"functions", std::move(fns)},
+                               {"deobf", j->isDeobfuscated()},
+                               {"stats", j->isDeobfuscated() ? u8(j->deobfSummary()) : ""}});
+  });
+  svr.Get("/api/js/ir", [](const httplib::Request &, httplib::Response &res) {
+    auto j = state.currentJs();
+    if (!j)
+      return sendError(res, "no JavaScript file is open", 409);
+    sendJson(res, json::Object{{"text", u8(j->jsIR())}});
+  });
+  svr.Get("/api/js/strings", [](const httplib::Request &req, httplib::Response &res) {
+    auto j = state.currentJs();
+    if (!j)
+      return sendError(res, "no JavaScript file is open", 409);
+    if (req.has_param("deobf"))
+      j->setDeobfuscated(req.get_param_value("deobf") == "1");
+    json::Array arr;
+    for (const auto &s : j->strings())
+      arr.push_back(json::Object{{"value", u8(s.value)}, {"line", int64_t(s.line)}});
+    sendJson(res, std::move(arr));
+  });
+  svr.Post("/api/js/comment", [](const httplib::Request &req, httplib::Response &res) {
+    auto j = state.currentJs();
+    if (!j)
+      return sendError(res, "no JavaScript file is open", 409);
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    if (auto d = body->getBoolean("deobf"))
+      j->setDeobfuscated(*d);
+    unsigned line = unsigned(body->getInteger("line").value_or(0));
+    std::string text = body->getString("comment").value_or("").trim().str();
+    const js::Node *fn = nullptr;
+    for (const auto &f : j->functions())
+      if (f.line <= line)
+        fn = f.node;
+    if (!fn)
+      return sendError(res, "no function at or before that line");
+    j->setComment(fn, text);
+    sendJson(res, json::Object{{"ok", true}});
   });
   // The variable at a view position (line, col: 1-based; col in UTF-16
   // units as the editor counts them).
@@ -2764,6 +2808,8 @@ void addRoutes(httplib::Server &svr) {
     auto j = state.currentJs();
     if (!j)
       return sendError(res, "no JavaScript file is open", 409);
+    if (req.has_param("deobf"))
+      j->setDeobfuscated(req.get_param_value("deobf") == "1");
     std::string err;
     const js::Binding *b = jsBindingAt(*j, req, err);
     if (!b)
@@ -2786,6 +2832,8 @@ void addRoutes(httplib::Server &svr) {
     auto body = parseBody(req, res);
     if (!body)
       return;
+    if (auto d = body->getBoolean("deobf"))
+      j->setDeobfuscated(*d);
     httplib::Request q;
     q.params.emplace("line", std::to_string(body->getInteger("line").value_or(0)));
     q.params.emplace("col", std::to_string(body->getInteger("col").value_or(0)));

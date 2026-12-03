@@ -14,11 +14,13 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/JSON.h"
 
 #include <cmath>
 #include <deque>
 #include <functional>
 #include <map>
+#include <regex>
 #include <unordered_map>
 
 using namespace kraftwerk::js;
@@ -62,7 +64,8 @@ struct ShortCircuit {}; // an optional chain met null or undefined
 using Native = std::function<Value(const Value &self, std::vector<Value> &args)>;
 
 struct Object {
-  enum Kind { Plain, Array, Function, NativeFn } kind = Plain;
+  enum Kind { Plain, Array, Function, NativeFn, RegExp } kind = Plain;
+  Object *proto = nullptr;
   std::map<std::u16string, Value> props;
   std::vector<Value> elems; // Array
   const Node *fn = nullptr; // Function
@@ -71,6 +74,10 @@ struct Object {
   Native native;            // NativeFn
   std::string name;
   bool isError = false;
+  // RegExp
+  std::string rePattern, reFlags;
+  bool reGlobal = false, reIgnoreCase = false, reMultiline = false;
+  std::regex compiled;
 };
 
 struct Frame {
@@ -168,6 +175,8 @@ struct Interpreter::Impl {
       return JsValue::fromString(sourceOf(o->fn));
     case Object::NativeFn:
       return JsValue::fromString(u("function " + o->name + "() { [native code] }"));
+    case Object::RegExp:
+      return JsValue::fromString(u("/" + (o->rePattern.empty() ? "(?:)" : o->rePattern) + "/" + o->reFlags));
     case Object::Plain:
       if (o->isError) {
         auto n = o->props.find(u"name"), m = o->props.find(u"message");
@@ -408,10 +417,26 @@ struct Interpreter::Impl {
     auto it = o->props.find(k);
     if (it != o->props.end())
       return it->second;
+    if (o->kind == Object::Function && k == u"prototype" && !o->fn->is(NodeType::ArrowFunctionExpression)) {
+      Value proto = Value::obj(alloc(Object::Plain));
+      o->props[u"prototype"] = proto;
+      return proto;
+    }
+    for (Object *p = o->proto, *seen = nullptr; p; p = p->proto) {
+      if (p == seen || p == o)
+        break;
+      auto pit = p->props.find(k);
+      if (pit != p->props.end())
+        return pit->second;
+      if (!seen)
+        seen = p;
+    }
     if (o->kind == Object::Array)
       return arrayMethod(k);
     if (o->kind == Object::Function || o->kind == Object::NativeFn)
       return functionMethod(k);
+    if (o->kind == Object::RegExp)
+      return regexpProperty(o, k);
     if (k == u"hasOwnProperty")
       return method("object.hasOwnProperty", [this](const Value &self, std::vector<Value> &a) {
         if (!self.isObj())
@@ -538,8 +563,34 @@ struct Interpreter::Impl {
           r->elems.push_back(Value::str(str));
           return Value::obj(r);
         }
+        if (a[0].isObj() && a[0].o->kind == Object::RegExp) {
+          Object *re = a[0].o;
+          std::string utf8 = regexInput(str, re);
+          size_t pos = 0;
+          std::smatch m;
+          while (pos <= utf8.size()) {
+            step();
+            std::string sub = utf8.substr(pos);
+            if (!std::regex_search(sub, m, re->compiled)) {
+              r->elems.push_back(Value::str(toU16(sub)));
+              break;
+            }
+            size_t mpos = size_t(m.position()), mlen = size_t(m.length());
+            r->elems.push_back(Value::str(toU16(sub.substr(0, mpos))));
+            for (size_t g = 1; g < m.size(); ++g)
+              r->elems.push_back(m[g].matched ? Value::str(toU16(m[g].str())) : Value());
+            if (mlen == 0) {
+              if (pos + mpos >= utf8.size())
+                break;
+              pos += mpos + 1;
+            } else {
+              pos += mpos + mlen;
+            }
+          }
+          return Value::obj(r);
+        }
         if (a[0].isObj())
-          throw Unsupported{"split by a regular expression"};
+          throw Unsupported{"split by an object"};
         std::u16string sep = toStr(a[0]);
         if (sep.empty()) {
           for (char16_t c : str)
@@ -562,15 +613,137 @@ struct Interpreter::Impl {
     if (name == "replace")
       return method("string.replace", [=](const Value &s, V &a) {
         std::u16string str = self(s);
-        if (a.size() < 2 || a[0].isObj() || a[1].isObj())
-          throw Unsupported{"replace with a regular expression or function"};
-        std::u16string pat = toStr(a[0]), rep = toStr(a[1]);
-        if (rep.find(u'$') != std::u16string::npos)
-          throw Unsupported{"replace with $ patterns"};
+        if (a.size() < 2)
+          throw Unsupported{"replace with fewer than 2 arguments"};
+        bool fnRepl = a[1].isObj() && (a[1].o->kind == Object::Function || a[1].o->kind == Object::NativeFn);
+        if (a[1].isObj() && !fnRepl)
+          throw Unsupported{"replace with an object"};
+        if (a[0].isObj() && a[0].o->kind == Object::RegExp) {
+          Object *re = a[0].o;
+          std::string utf8 = regexInput(str, re);
+          std::u16string repStr = fnRepl ? u"" : toStr(a[1]);
+          std::string out;
+          size_t pos = 0;
+          std::smatch m;
+          auto applyRepl = [&](const std::smatch &mm, size_t absPos) -> std::string {
+            if (fnRepl) {
+              std::vector<Value> cargs;
+              cargs.push_back(Value::str(toU16(mm[0].str())));
+              for (size_t g = 1; g < mm.size(); ++g)
+                cargs.push_back(mm[g].matched ? Value::str(toU16(mm[g].str())) : Value());
+              cargs.push_back(Value::num(double(absPos)));
+              cargs.push_back(Value::str(str));
+              return toUTF8(toStr(callValue(a[1], Value(), cargs)));
+            }
+            std::string repUtf8 = toUTF8(repStr);
+            if (repUtf8.find('$') == std::string::npos)
+              return repUtf8;
+            std::string r;
+            for (size_t i = 0; i < repUtf8.size(); ++i) {
+              if (repUtf8[i] != '$' || i + 1 >= repUtf8.size()) {
+                r += repUtf8[i];
+                continue;
+              }
+              char nxt = repUtf8[++i];
+              if (nxt == '$')
+                r += '$';
+              else if (nxt == '&')
+                r += mm[0].str();
+              else if (nxt == '`')
+                r += utf8.substr(0, absPos);
+              else if (nxt == '\'')
+                r += utf8.substr(absPos + size_t(mm.length()));
+              else if (nxt >= '1' && nxt <= '9' && size_t(nxt - '0') < mm.size())
+                r += mm[size_t(nxt - '0')].str();
+              else
+                throw Unsupported{"replace with $ pattern"};
+            }
+            return r;
+          };
+          while (pos <= utf8.size()) {
+            step();
+            auto flags = pos > 0 ? std::regex_constants::match_prev_avail : std::regex_constants::match_default;
+            if (!std::regex_search(utf8.cbegin() + long(pos), utf8.cend(), m, re->compiled, flags)) {
+              out.append(utf8, pos, std::string::npos);
+              break;
+            }
+            size_t mpos = pos + size_t(m.position()), mlen = size_t(m.length());
+            out.append(utf8, pos, mpos - pos);
+            out += applyRepl(m, mpos);
+            if (out.size() > budget.maxString)
+              throw Unsupported{"string too long"};
+            pos = mpos + mlen;
+            if (!re->reGlobal) {
+              out.append(utf8, pos, std::string::npos);
+              break;
+            }
+            if (mlen == 0) {
+              if (pos >= utf8.size())
+                break;
+              out += utf8[pos++];
+            }
+          }
+          return Value::str(checkLength(toU16(out)));
+        }
+        if (a[0].isObj())
+          throw Unsupported{"replace with an object"};
+        std::u16string pat = toStr(a[0]);
         size_t p = str.find(pat);
-        if (p != std::u16string::npos)
+        if (p != std::u16string::npos) {
+          std::u16string rep;
+          if (fnRepl) {
+            std::vector<Value> cargs{Value::str(pat), Value::num(double(p)), Value::str(str)};
+            rep = toStr(callValue(a[1], Value(), cargs));
+          } else {
+            rep = toStr(a[1]);
+            if (rep.find(u'$') != std::u16string::npos)
+              throw Unsupported{"replace with $ patterns"};
+          }
           str.replace(p, pat.size(), rep);
-        return Value::str(str);
+        }
+        return Value::str(checkLength(str));
+      });
+    if (name == "match")
+      return method("string.match", [=](const Value &s, V &a) {
+        std::u16string str = self(s);
+        Object *re = (!a.empty() && a[0].isObj() && a[0].o->kind == Object::RegExp)
+                         ? a[0].o
+                         : makeRegExp(a.empty() || a[0].isUndefined() ? "" : toUTF8(toStr(a[0])), "").o;
+        std::string utf8 = regexInput(str, re);
+        std::smatch m;
+        if (!re->reGlobal) {
+          if (!std::regex_search(utf8, m, re->compiled))
+            return Value::prim(JsValue::null());
+          Object *r = alloc(Object::Array);
+          for (size_t g = 0; g < m.size(); ++g)
+            r->elems.push_back(m[g].matched ? Value::str(toU16(m[g].str())) : Value());
+          r->props[u"index"] = Value::num(double(m.position()));
+          r->props[u"input"] = Value::str(str);
+          return Value::obj(r);
+        }
+        Object *r = alloc(Object::Array);
+        size_t pos = 0;
+        while (pos <= utf8.size()) {
+          step();
+          auto flags = pos > 0 ? std::regex_constants::match_prev_avail : std::regex_constants::match_default;
+          if (!std::regex_search(utf8.cbegin() + long(pos), utf8.cend(), m, re->compiled, flags))
+            break;
+          r->elems.push_back(Value::str(toU16(m[0].str())));
+          pos += size_t(m.position()) + std::max<size_t>(size_t(m.length()), 1);
+        }
+        return r->elems.empty() ? Value::prim(JsValue::null()) : Value::obj(r);
+      });
+    if (name == "search")
+      return method("string.search", [=](const Value &s, V &a) {
+        std::u16string str = self(s);
+        Object *re = (!a.empty() && a[0].isObj() && a[0].o->kind == Object::RegExp)
+                         ? a[0].o
+                         : makeRegExp(a.empty() || a[0].isUndefined() ? "" : toUTF8(toStr(a[0])), "").o;
+        std::string utf8 = regexInput(str, re);
+        std::smatch m;
+        if (!std::regex_search(utf8, m, re->compiled))
+          return Value::num(-1);
+        return Value::num(double(m.position()));
       });
     if (name == "toUpperCase" || name == "toLowerCase")
       return method("string." + name, [=](const Value &s, V &) {
@@ -790,6 +963,247 @@ struct Interpreter::Impl {
           throw Unsupported{"apply with an array-like"};
         return callValue(self, t, args);
       });
+    if (k == u"bind")
+      return method("function.bind", [this](const Value &self, std::vector<Value> &a) {
+        Value boundThis = a.empty() ? Value() : a[0];
+        std::vector<Value> boundArgs(a.size() > 1 ? a.begin() + 1 : a.end(), a.end());
+        return nativeFn("", [this, self, boundThis, boundArgs](const Value &, std::vector<Value> &callArgs) {
+          std::vector<Value> full = boundArgs;
+          full.insert(full.end(), callArgs.begin(), callArgs.end());
+          return callValue(self, boundThis, full);
+        });
+      });
+    return Value();
+  }
+
+  /// Validates and compiles a safe ASCII ECMAScript regular expression.
+  /// Rejects nested quantifiers (ReDoS), lookbehinds, and unsupported flags.
+  Value makeRegExp(const std::string &pattern, const std::string &flags) {
+    if (pattern.size() > 2048)
+      throw Unsupported{"RegExp too long"};
+    for (unsigned char c : pattern)
+      if (c >= 0x80)
+        throw Unsupported{"non-ASCII RegExp"};
+    bool flG = false, flI = false, flM = false;
+    for (char c : flags) {
+      if (c == 'g') {
+        if (flG) throwError("SyntaxError", "Invalid flags");
+        flG = true;
+      } else if (c == 'i') {
+        if (flI) throwError("SyntaxError", "Invalid flags");
+        flI = true;
+      } else if (c == 'm') {
+        if (flM) throwError("SyntaxError", "Invalid flags");
+        flM = true;
+      } else {
+        throw Unsupported{std::string("RegExp flag ") + c};
+      }
+    }
+    // Check for nested quantifiers / lookbehinds, and escape lone { / } so
+    // libstdc++ std::regex accepts JS patterns like `{\w+`.
+    std::string out;
+    out.reserve(pattern.size() + 16);
+    bool inClass = false;
+    std::vector<bool> groupQuant;
+    auto isQuantAt = [&](size_t j, size_t &end) -> bool {
+      if (j >= pattern.size())
+        return false;
+      if (pattern[j] == '*' || pattern[j] == '+') {
+        end = j + 1;
+        return true;
+      }
+      if (pattern[j] == '{') {
+        size_t k = j + 1;
+        if (k < pattern.size() && std::isdigit((unsigned char)pattern[k])) {
+          while (k < pattern.size() && std::isdigit((unsigned char)pattern[k]))
+            ++k;
+          if (k < pattern.size() && pattern[k] == ',') {
+            ++k;
+            while (k < pattern.size() && std::isdigit((unsigned char)pattern[k]))
+              ++k;
+          }
+          if (k < pattern.size() && pattern[k] == '}') {
+            end = k + 1;
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+    for (size_t i = 0; i < pattern.size(); ++i) {
+      char c = pattern[i];
+      if (c == '\\') {
+        if (i + 1 >= pattern.size())
+          throwError("SyntaxError", "Invalid regular expression");
+        out += c;
+        out += pattern[++i];
+        continue;
+      }
+      if (inClass) {
+        if (c == ']')
+          inClass = false;
+        out += c;
+        continue;
+      }
+      if (c == '[') {
+        inClass = true;
+        out += c;
+        continue;
+      }
+      if (c == '(') {
+        if (i + 2 < pattern.size() && pattern[i + 1] == '?' && pattern[i + 2] == '<')
+          throw Unsupported{"lookbehind in RegExp"};
+        if (groupQuant.size() >= 32)
+          throw Unsupported{"deeply nested RegExp"};
+        groupQuant.push_back(false);
+        out += c;
+        continue;
+      }
+      if (c == ')') {
+        if (groupQuant.empty())
+          throwError("SyntaxError", "Unmatched ')'");
+        bool hadQ = groupQuant.back();
+        groupQuant.pop_back();
+        out += c;
+        size_t qend = 0;
+        if (isQuantAt(i + 1, qend)) {
+          if (hadQ)
+            throw Unsupported{"nested quantifier in RegExp"};
+          if (!groupQuant.empty())
+            groupQuant.back() = true;
+        } else if (hadQ && !groupQuant.empty()) {
+          groupQuant.back() = true;
+        }
+        continue;
+      }
+      if (c == '*' || c == '+') {
+        if (!groupQuant.empty())
+          groupQuant.back() = true;
+        out += c;
+        continue;
+      }
+      if (c == '{') {
+        size_t qend = 0;
+        if (isQuantAt(i, qend)) {
+          if (!groupQuant.empty())
+            groupQuant.back() = true;
+          out.append(pattern, i, qend - i);
+          i = qend - 1;
+        } else {
+          out += "\\{";
+        }
+        continue;
+      }
+      if (c == '}') {
+        out += "\\}";
+        continue;
+      }
+      out += c;
+    }
+    Object *re = alloc(Object::RegExp);
+    re->rePattern = pattern;
+    re->reFlags = flags;
+    re->reGlobal = flG;
+    re->reIgnoreCase = flI;
+    re->reMultiline = flM;
+    re->props[u"lastIndex"] = Value::num(0);
+    auto rflags = std::regex_constants::ECMAScript;
+    if (flI)
+      rflags |= std::regex_constants::icase;
+    if (flM)
+      rflags |= std::regex_constants::multiline;
+    try {
+      re->compiled = std::regex(out, rflags);
+    } catch (const std::regex_error &) {
+      throw Unsupported{"unsupported RegExp syntax"};
+    }
+    return Value::obj(re);
+  }
+
+  /// Prepares a string for std::regex matching against an ASCII RegExp.
+  std::string regexInput(const std::u16string &s, const Object *re) {
+    bool nonAscii = false;
+    for (char16_t c : s)
+      if (c >= 0x80) {
+        nonAscii = true;
+        break;
+      }
+    if (nonAscii && (re->rePattern.find('.') != std::string::npos || re->rePattern.find("[^") != std::string::npos))
+      throw Unsupported{"RegExp on non-ASCII string"};
+    return toUTF8(s);
+  }
+
+  Value regexpProperty(Object *re, const std::u16string &k) {
+    if (k == u"source")
+      return Value::str(u(re->rePattern.empty() ? "(?:)" : re->rePattern));
+    if (k == u"flags")
+      return Value::str(u(re->reFlags));
+    if (k == u"global")
+      return Value::boolean(re->reGlobal);
+    if (k == u"ignoreCase")
+      return Value::boolean(re->reIgnoreCase);
+    if (k == u"multiline")
+      return Value::boolean(re->reMultiline);
+    if (k == u"test")
+      return method("regexp.test", [this](const Value &self, std::vector<Value> &a) {
+        if (!self.isObj() || self.o->kind != Object::RegExp)
+          throwError("TypeError", "RegExp.prototype.test called on incompatible receiver");
+        Object *r = self.o;
+        std::u16string str = a.empty() ? u"undefined" : toStr(a[0]);
+        std::string utf8 = regexInput(str, r);
+        size_t pos = 0;
+        if (r->reGlobal) {
+          double li = integer(toNum(r->props[u"lastIndex"]));
+          if (li < 0 || li > double(utf8.size())) {
+            r->props[u"lastIndex"] = Value::num(0);
+            return Value::boolean(false);
+          }
+          pos = size_t(li);
+        }
+        std::smatch m;
+        auto flags = pos > 0 ? std::regex_constants::match_prev_avail : std::regex_constants::match_default;
+        bool ok = std::regex_search(utf8.cbegin() + long(pos), utf8.cend(), m, r->compiled, flags);
+        if (r->reGlobal)
+          r->props[u"lastIndex"] = Value::num(ok ? double(pos + size_t(m.position()) + size_t(m.length())) : 0);
+        return Value::boolean(ok);
+      });
+    if (k == u"exec")
+      return method("regexp.exec", [this](const Value &self, std::vector<Value> &a) {
+        if (!self.isObj() || self.o->kind != Object::RegExp)
+          throwError("TypeError", "RegExp.prototype.exec called on incompatible receiver");
+        Object *r = self.o;
+        std::u16string str = a.empty() ? u"undefined" : toStr(a[0]);
+        std::string utf8 = regexInput(str, r);
+        size_t pos = 0;
+        if (r->reGlobal) {
+          double li = integer(toNum(r->props[u"lastIndex"]));
+          if (li < 0 || li > double(utf8.size())) {
+            r->props[u"lastIndex"] = Value::num(0);
+            return Value::prim(JsValue::null());
+          }
+          pos = size_t(li);
+        }
+        std::smatch m;
+        auto flags = pos > 0 ? std::regex_constants::match_prev_avail : std::regex_constants::match_default;
+        if (!std::regex_search(utf8.cbegin() + long(pos), utf8.cend(), m, r->compiled, flags)) {
+          if (r->reGlobal)
+            r->props[u"lastIndex"] = Value::num(0);
+          return Value::prim(JsValue::null());
+        }
+        size_t mpos = pos + size_t(m.position());
+        if (r->reGlobal)
+          r->props[u"lastIndex"] = Value::num(double(mpos + size_t(m.length())));
+        Object *arr = alloc(Object::Array);
+        for (size_t g = 0; g < m.size(); ++g)
+          arr->elems.push_back(m[g].matched ? Value::str(toU16(m[g].str())) : Value());
+        arr->props[u"index"] = Value::num(double(mpos));
+        arr->props[u"input"] = Value::str(str);
+        return Value::obj(arr);
+      });
+    if (k == u"toString")
+      return method("regexp.toString", [this](const Value &self, std::vector<Value> &) {
+        return Value::str(toStr(self));
+      });
     return Value();
   }
 
@@ -967,14 +1381,44 @@ struct Interpreter::Impl {
         s += char16_t(toUint32(toNum(x)) & 0xFFFF);
       return Value::str(s);
     });
+    stringFn.o->props[u"fromCodePoint"] = nativeFn("fromCodePoint", [this](const Value &, V &a) {
+      std::u16string s;
+      for (Value &x : a) {
+        double cp = toNum(x);
+        if (cp < 0 || cp > 0x10FFFF || cp != std::floor(cp))
+          throwError("RangeError", "Invalid code point");
+        uint32_t u = uint32_t(cp);
+        if (u <= 0xFFFF) {
+          s += char16_t(u);
+        } else {
+          u -= 0x10000;
+          s += char16_t(0xD800 + (u >> 10));
+          s += char16_t(0xDC00 + (u & 0x3FF));
+        }
+      }
+      return Value::str(s);
+    });
     globals[u"String"] = stringFn;
-    globals[u"Number"] = nativeFn("Number", [this](const Value &, V &a) {
+    Value numFn = nativeFn("Number", [this](const Value &, V &a) {
       return Value::num(a.empty() ? 0 : toNum(a[0]));
     });
+    numFn.o->props[u"isNaN"] = nativeFn("isNaN", [](const Value &, V &a) {
+      return Value::boolean(!a.empty() && !a[0].isObj() && a[0].p.kind == JsValue::Number && std::isnan(a[0].p.number));
+    });
+    numFn.o->props[u"isFinite"] = nativeFn("isFinite", [](const Value &, V &a) {
+      return Value::boolean(!a.empty() && !a[0].isObj() && a[0].p.kind == JsValue::Number && std::isfinite(a[0].p.number));
+    });
+    numFn.o->props[u"isInteger"] = nativeFn("isInteger", [](const Value &, V &a) {
+      return Value::boolean(!a.empty() && !a[0].isObj() && a[0].p.kind == JsValue::Number &&
+                            std::isfinite(a[0].p.number) && a[0].p.number == std::floor(a[0].p.number));
+    });
+    numFn.o->props[u"parseInt"] = globals[u"parseInt"];
+    numFn.o->props[u"parseFloat"] = globals[u"parseFloat"];
+    globals[u"Number"] = numFn;
     globals[u"Boolean"] = nativeFn("Boolean", [this](const Value &, V &a) {
       return Value::boolean(!a.empty() && truthy(a[0]));
     });
-    globals[u"Array"] = nativeFn("Array", [this](const Value &, V &a) {
+    Value arrFn = nativeFn("Array", [this](const Value &, V &a) {
       Object *r = alloc(Object::Array);
       if (a.size() == 1 && !a[0].isObj() && a[0].p.kind == JsValue::Number) {
         double n = a[0].p.number;
@@ -986,12 +1430,187 @@ struct Interpreter::Impl {
       }
       return Value::obj(r);
     });
+    arrFn.o->props[u"isArray"] = nativeFn("isArray", [](const Value &, V &a) {
+      return Value::boolean(!a.empty() && a[0].isObj() && a[0].o->kind == Object::Array);
+    });
+    globals[u"Array"] = arrFn;
+    globals[u"RegExp"] = nativeFn("RegExp", [this](const Value &, V &a) {
+      std::string pat = a.empty() || a[0].isUndefined() ? ""
+                        : (a[0].isObj() && a[0].o->kind == Object::RegExp) ? a[0].o->rePattern
+                                                                           : toUTF8(toStr(a[0]));
+      std::string fl = a.size() > 1 && !a[1].isUndefined() ? toUTF8(toStr(a[1]))
+                       : (!a.empty() && a[0].isObj() && a[0].o->kind == Object::RegExp) ? a[0].o->reFlags : "";
+      return makeRegExp(pat, fl);
+    });
+    Value objFn = nativeFn("Object", [this](const Value &, V &a) {
+      if (!a.empty() && a[0].isObj())
+        return a[0];
+      return Value::obj(alloc(Object::Plain));
+    });
+    objFn.o->props[u"keys"] = nativeFn("keys", [this](const Value &, V &a) {
+      Object *r = alloc(Object::Array);
+      if (!a.empty() && a[0].isObj()) {
+        if (a[0].o->kind == Object::Array)
+          for (size_t i = 0; i < a[0].o->elems.size(); ++i)
+            r->elems.push_back(Value::str(u(std::to_string(i))));
+        for (auto &[k, v] : a[0].o->props)
+          r->elems.push_back(Value::str(k));
+      }
+      return Value::obj(r);
+    });
+    objFn.o->props[u"values"] = nativeFn("values", [this](const Value &, V &a) {
+      Object *r = alloc(Object::Array);
+      if (!a.empty() && a[0].isObj()) {
+        if (a[0].o->kind == Object::Array)
+          for (const Value &e : a[0].o->elems)
+            r->elems.push_back(e);
+        for (auto &[k, v] : a[0].o->props)
+          r->elems.push_back(v);
+      }
+      return Value::obj(r);
+    });
+    objFn.o->props[u"entries"] = nativeFn("entries", [this](const Value &, V &a) {
+      Object *r = alloc(Object::Array);
+      if (!a.empty() && a[0].isObj()) {
+        if (a[0].o->kind == Object::Array)
+          for (size_t i = 0; i < a[0].o->elems.size(); ++i) {
+            Object *p = alloc(Object::Array);
+            p->elems = {Value::str(u(std::to_string(i))), a[0].o->elems[i]};
+            r->elems.push_back(Value::obj(p));
+          }
+        for (auto &[k, v] : a[0].o->props) {
+          Object *p = alloc(Object::Array);
+          p->elems = {Value::str(k), v};
+          r->elems.push_back(Value::obj(p));
+        }
+      }
+      return Value::obj(r);
+    });
+    globals[u"Object"] = objFn;
     globals[u"decodeURIComponent"] = nativeFn("decodeURIComponent", [this](const Value &, V &a) {
       return Value::str(decodeURIComponentImpl(a.empty() ? u"undefined" : toStr(a[0])));
+    });
+    globals[u"encodeURIComponent"] = nativeFn("encodeURIComponent", [this](const Value &, V &a) {
+      std::u16string s = a.empty() ? u"undefined" : toStr(a[0]);
+      std::string utf8 = toUTF8(s);
+      static const char hex[] = "0123456789ABCDEF";
+      std::u16string out;
+      for (unsigned char c : utf8) {
+        bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                    c == '-' || c == '_' || c == '.' || c == '!' || c == '~' || c == '*' || c == '\'' ||
+                    c == '(' || c == ')';
+        if (safe) {
+          out += char16_t(c);
+        } else {
+          out += u'%';
+          out += char16_t(hex[c >> 4]);
+          out += char16_t(hex[c & 0xF]);
+        }
+      }
+      return Value::str(checkLength(out));
+    });
+    globals[u"escape"] = nativeFn("escape", [this](const Value &, V &a) {
+      std::u16string s = a.empty() ? u"undefined" : toStr(a[0]);
+      static const char hex[] = "0123456789ABCDEF";
+      std::u16string out;
+      for (char16_t c : s) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '@' || c == '*' || c == '_' || c == '+' || c == '-' || c == '.' || c == '/') {
+          out += c;
+        } else if (c < 256) {
+          out += u'%';
+          out += char16_t(hex[(c >> 4) & 0xF]);
+          out += char16_t(hex[c & 0xF]);
+        } else {
+          out += u"%u";
+          out += char16_t(hex[(c >> 12) & 0xF]);
+          out += char16_t(hex[(c >> 8) & 0xF]);
+          out += char16_t(hex[(c >> 4) & 0xF]);
+          out += char16_t(hex[c & 0xF]);
+        }
+      }
+      return Value::str(checkLength(out));
+    });
+    globals[u"unescape"] = nativeFn("unescape", [this](const Value &, V &a) {
+      std::u16string s = a.empty() ? u"undefined" : toStr(a[0]);
+      std::u16string out;
+      for (size_t i = 0; i < s.size();) {
+        if (s[i] == u'%' && i + 5 < s.size() && s[i + 1] == u'u') {
+          int h0 = fromHex(s[i + 2]), h1 = fromHex(s[i + 3]), h2 = fromHex(s[i + 4]), h3 = fromHex(s[i + 5]);
+          if (h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0) {
+            out += char16_t((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+            i += 6;
+            continue;
+          }
+        } else if (s[i] == u'%' && i + 2 < s.size()) {
+          int h0 = fromHex(s[i + 1]), h1 = fromHex(s[i + 2]);
+          if (h0 >= 0 && h1 >= 0) {
+            out += char16_t((h0 << 4) | h1);
+            i += 3;
+            continue;
+          }
+        }
+        out += s[i++];
+      }
+      return Value::str(checkLength(out));
     });
     globals[u"atob"] = nativeFn("atob", [this](const Value &, V &a) {
       return Value::str(atobImpl(a.empty() ? u"undefined" : toStr(a[0])));
     });
+    globals[u"btoa"] = nativeFn("btoa", [this](const Value &, V &a) {
+      std::u16string in = a.empty() ? u"undefined" : toStr(a[0]);
+      static const char alpha[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+      std::u16string out;
+      for (size_t i = 0; i < in.size(); i += 3) {
+        for (size_t k = i; k < std::min(in.size(), i + 3); ++k)
+          if (in[k] > 0xFF)
+            throwError("InvalidCharacterError", "character outside Latin1");
+        uint32_t b0 = in[i];
+        uint32_t b1 = i + 1 < in.size() ? in[i + 1] : 0;
+        uint32_t b2 = i + 2 < in.size() ? in[i + 2] : 0;
+        uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
+        out += char16_t(alpha[(triple >> 18) & 63]);
+        out += char16_t(alpha[(triple >> 12) & 63]);
+        out += i + 1 < in.size() ? char16_t(alpha[(triple >> 6) & 63]) : u'=';
+        out += i + 2 < in.size() ? char16_t(alpha[triple & 63]) : u'=';
+      }
+      return Value::str(checkLength(out));
+    });
+    Value jsonObj = Value::obj(alloc(Object::Plain));
+    jsonObj.o->props[u"parse"] = nativeFn("parse", [this](const Value &, V &a) {
+      std::string text = toUTF8(a.empty() ? u"undefined" : toStr(a[0]));
+      auto parsed = json::parse(text);
+      if (!parsed) {
+        consumeError(parsed.takeError());
+        throwError("SyntaxError", "Invalid JSON");
+      }
+      std::function<Value(const json::Value &)> conv = [&](const json::Value &jv) -> Value {
+        step();
+        if (jv.kind() == json::Value::Null)
+          return Value::prim(JsValue::null());
+        if (auto b = jv.getAsBoolean())
+          return Value::boolean(*b);
+        if (auto n = jv.getAsNumber())
+          return Value::num(*n);
+        if (auto s = jv.getAsString())
+          return Value::str(toU16(*s));
+        if (auto *arr = jv.getAsArray()) {
+          Object *o = alloc(Object::Array);
+          for (const json::Value &e : *arr)
+            o->elems.push_back(conv(e));
+          return Value::obj(o);
+        }
+        if (auto *obj = jv.getAsObject()) {
+          Object *o = alloc(Object::Plain);
+          for (const auto &kv : *obj)
+            o->props[toU16(kv.first)] = conv(kv.second);
+          return Value::obj(o);
+        }
+        return Value();
+      };
+      return conv(*parsed);
+    });
+    globals[u"JSON"] = jsonObj;
     Value math = Value::obj(alloc(Object::Plain));
     auto mathFn = [&](const char *name, double (*f)(double)) {
       math.o->props[u(name)] = nativeFn(name, [this, f](const Value &, V &a) {
@@ -1042,7 +1661,14 @@ struct Interpreter::Impl {
       case LiteralKind::Number: return Value::num(n->num);
       case LiteralKind::Boolean: return Value::boolean(n->num != 0);
       case LiteralKind::Null: return Value::prim(JsValue::null());
-      default: throw Unsupported{"regular expression or BigInt literal"};
+      case LiteralKind::RegExp: {
+        StringRef raw = n->str;
+        size_t slash = raw.rfind('/');
+        if (slash == StringRef::npos || slash == 0)
+          throw Unsupported{"malformed RegExp literal"};
+        return makeRegExp(raw.slice(1, slash).str(), raw.drop_front(slash + 1).str());
+      }
+      default: throw Unsupported{"BigInt literal"};
       }
     case NodeType::TemplateLiteral: {
       std::u16string s;
@@ -1158,10 +1784,14 @@ struct Interpreter::Impl {
     case NodeType::NewExpression: {
       Value callee = eval(n->a, f);
       std::vector<Value> args = arguments(n->list, f);
-      if (callee.isObj() && callee.o->kind == Object::NativeFn && callee.o->name == "Array")
+      if (callee.isObj() && callee.o->kind == Object::NativeFn &&
+          (callee.o->name == "Array" || callee.o->name == "RegExp" || callee.o->name == "Object"))
         return callValue(callee, Value(), args);
       if (callee.isObj() && callee.o->kind == Object::Function && !callee.o->fn->is(NodeType::ArrowFunctionExpression)) {
         Object *self = alloc(Object::Plain);
+        Value proto = get(callee, u"prototype");
+        if (proto.isObj())
+          self->proto = proto.o;
         Value r = callValue(callee, Value::obj(self), args);
         return r.isObj() ? r : Value::obj(self);
       }
@@ -1579,6 +2209,7 @@ Expected<JsValue> Interpreter::evaluate(const Node *expression) {
 bool Interpreter::isBuiltinGlobal(StringRef name) {
   return StringSwitch<bool>(name)
       .Cases({"undefined", "NaN", "Infinity", "parseInt", "parseFloat", "isNaN", "isFinite"}, true)
-      .Cases({"String", "Number", "Boolean", "Array", "decodeURIComponent", "atob", "Math"}, true)
+      .Cases({"String", "Number", "Boolean", "Array", "Object", "RegExp", "JSON", "Math"}, true)
+      .Cases({"decodeURIComponent", "encodeURIComponent", "escape", "unescape", "atob", "btoa"}, true)
       .Default(false);
 }

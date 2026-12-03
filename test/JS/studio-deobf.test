@@ -1,0 +1,18 @@
+# Studio deobfuscation view and new agent tools (J3): deobfuscate, strings,
+# xrefs, evaluate, comment, and cross-view rename persistence.
+# RUN: rm -rf %t && mkdir -p %t && cp %S/../Inputs/js/obfuscated/features.rc4.js %t/rc4.js
+# RUN: kraftwerk-server %t/rc4.js --tool=deobfuscate | FileCheck %s --check-prefix=DEOBF
+# DEOBF: deobfuscated view active: 52 strings decoded
+# RUN: kraftwerk-server %t/rc4.js --tool=strings --tool-args='{"deobfuscate":true,"filter":"kraftwerk"}' | FileCheck %s --check-prefix=STRS
+# STRS: 'kraftwerk'
+# RUN: kraftwerk-server %t/rc4.js --tool=xrefs --tool-args='{"deobfuscate":true,"name":"checksum"}' | FileCheck %s --check-prefix=XREFS
+# XREFS: [decl]  function checksum(
+# XREFS: [ref ]  console.log(checksum('kraftwerk'))
+# RUN: kraftwerk-server %t/rc4.js --tool=evaluate --tool-args='{"expression":"atob(\"a3JhZnR3ZXJr\") + \"!\" + (6 * 7)"}' | FileCheck %s --check-prefix=EVAL
+# EVAL: 'kraftwerk!42'
+# RUN: kraftwerk-server %t/rc4.js --tool=comment --tool-args='{"function":"checksum","comment":"FNV-1a hash"}' | FileCheck %s --check-prefix=CMT
+# CMT: commented checksum: FNV-1a hash
+# Comment saved in the project DB appears in BOTH original and deobfuscated views.
+# RUN: kraftwerk-server %t/rc4.js --tool=view_code --tool-args='{"deobfuscate":true,"from_line":1,"to_line":10}' | FileCheck %s --check-prefix=VIEW
+# VIEW: 1  // FNV-1a hash
+# VIEW-NEXT: 2  function checksum(

@@ -3,7 +3,7 @@
 // formatted and deobfuscated versions; only for trusted test inputs).
 const fs = require('fs'), vm = require('vm');
 const out = [];
-const sandbox = { console: { log: (...a) => out.push(a.map(String).join(' ')) }, require, module: {}, exports: {} };
+const sandbox = { console: { log: (...a) => out.push(a.map(String).join(' ')) }, require, module: {}, exports: {}, atob, btoa, setInterval: () => 0, clearInterval: () => {} };
 sandbox.globalThis = sandbox; sandbox.window = sandbox;
 try {
   const v = vm.runInNewContext(fs.readFileSync(process.argv[2], 'utf8'), sandbox, { timeout: 20000 });

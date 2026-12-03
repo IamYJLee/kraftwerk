@@ -81,9 +81,12 @@ int main(int argc, char **argv) {
                  << (st.machineryRemoved ? ", machinery removed" : "") << "\n";
         if (!st.decodeNote.empty())
           errs() << "strings not decoded: " << st.decodeNote << "\n";
-        if (st.proxyUses || st.unflattened)
+        if (st.proxyUses || st.unflattened || st.proxyObjects)
           errs() << st.proxyUses << " proxy uses inlined, " << st.proxyObjects << " proxy objects removed, "
                  << st.unflattened << " dispatch loops undone\n";
+        if (st.protections || st.unpacked || st.mbaSimplified || st.opaqueProved)
+          errs() << st.protections << " protections disarmed, " << st.unpacked << " unpacked, "
+                 << st.mbaSimplified << " MBA simplified, " << st.opaqueProved << " opaque predicates proved\n";
         errs() << st.expressions << " expressions, " << st.folded << " folded, " << st.literals
                << " literals printed plainly, " << st.deadBranches << " dead branches removed\n";
       }

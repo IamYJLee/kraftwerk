@@ -49,6 +49,7 @@ add_mlir_library(KraftwerkService
   KraftwerkDalvik
   KraftwerkJIRToC
   KraftwerkJS
+  KraftwerkJSDeobfuscate
   KraftwerkEmu
   KraftwerkMachToLLVM
   KraftwerkSupport

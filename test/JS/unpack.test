@@ -1,0 +1,26 @@
+# Unpacking (J3): eval (including Dean Edwards p,a,c,k,e,d packers, atob,
+# nested eval), new Function, and setTimeout with constant strings are evaluated
+# in the sandboxed interpreter, parsed, spliced in, and re-deobfuscated to a
+# fixpoint. Shadowed globals and dynamic eval stay untouched.
+# REQUIRES: node
+# RUN: kraftwerk-js %s.js --deobfuscate --deobfuscate-stats 2> %t.stats > %t.out.js
+# RUN: FileCheck %s < %t.out.js
+# RUN: FileCheck %s --check-prefix=STATS < %t.stats
+# RUN: node %S/../../utils/js-run.js %s.js > %t.before
+# RUN: node %S/../../utils/js-run.js %t.out.js > %t.after
+# RUN: diff %t.before %t.after
+#
+# STATS: 5 unpacked
+# CHECK: console.log("packed", 42);
+# CHECK: console.log('base64', 15);
+# CHECK: console.log('nested', 99);
+# CHECK: const add = function(a, b) {
+# CHECK:   return a + b;
+# CHECK: };
+# CHECK: function shadowed() {
+# CHECK:   let console =
+# CHECK:   return new Function('return console.log("global")');
+# CHECK: }
+# CHECK: function dynamicEval(s) {
+# CHECK:   return eval(s);
+# CHECK: }

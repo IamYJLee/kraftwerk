@@ -11,7 +11,11 @@
 | features.cff.js | `--control-flow-flattening true --control-flow-flattening-threshold 1` |
 | features.dead.js | `--dead-code-injection true --dead-code-injection-threshold 1` |
 | features.expr.js | `--numbers-to-expressions true --split-strings true --split-strings-chunk-length 3 --transform-object-keys true --unicode-escape-sequence true --simplify true` |
+| features.debug.js | `--debug-protection true --debug-protection-interval 100` |
+| features.low.js | `--options-preset low-obfuscation --disable-console-output false` |
+| features.medium.js | `--options-preset medium-obfuscation --disable-console-output false` |
+| features.high.js | `--options-preset high-obfuscation --disable-console-output false` |
 
-The presets with `selfDefending` (low, medium, high) are not here yet:
-their code checks its own formatting and loops forever once reformatted
-(J3 disarms it).
+The `low`, `medium`, and `high` presets enable `selfDefending` (and `high`
+adds `debugProtection` + `debugProtectionInterval`); `--disable-console-output
+false` keeps `console.log` enabled so the difftest verifies all 11 output lines.

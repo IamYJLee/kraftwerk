@@ -15,11 +15,18 @@
 #include "kraftwerk/JS/Printer.h"
 #include "kraftwerk/JS/Scope.h"
 #include "kraftwerk/JS/Semantics.h"
+#ifdef KRAFTWERK_HAVE_SIMBA
+#include "kraftwerk/MBA/MBA.h"
+#endif
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Matchers.h"
+#include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "mlir/Transforms/Passes.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <cmath>
@@ -497,6 +504,28 @@ private:
     return n;
   }
 
+  /// Whether `n` is already the canonical syntax that `literalNode` emits for
+  /// a non-literal primitive (-num, void 0, 0 / 0, 1 / 0, -1 / 0).
+  static bool isCanonicalConstantForm(const Node *n) {
+    auto isNum = [](const Node *x, double v) {
+      return x && x->is(NodeType::Literal) && x->literalKind() == LiteralKind::Number && x->num == v;
+    };
+    if (n->is(NodeType::UnaryExpression)) {
+      if (n->str == "-" && n->a && n->a->is(NodeType::Literal) && n->a->literalKind() == LiteralKind::Number &&
+          n->a->num >= 0)
+        return true;
+      if (n->str == "void" && isNum(n->a, 0))
+        return true;
+    }
+    if (n->is(NodeType::BinaryExpression) && n->str == "/" && isNum(n->b, 0)) {
+      if (isNum(n->a, 0) || isNum(n->a, 1))
+        return true;
+      if (n->a && n->a->is(NodeType::UnaryExpression) && n->a->str == "-" && isNum(n->a->a, 1))
+        return true;
+    }
+    return false;
+  }
+
   Node *foldTree(Node *root) {
     ++stats.expressions;
     std::vector<Node *> myLeaves;
@@ -530,10 +559,12 @@ private:
     Node *out = root;
     if (operators() < before) {
       Value ret = cast<func::ReturnOp>(entry->getTerminator()).getOperand(0);
-      out = raise(ret, root->start);
-      out->start = root->start;
-      out->end = root->end;
-      ++stats.folded;
+      if (!(isa<jsir::ConstantOp>(ret.getDefiningOp()) && isCanonicalConstantForm(root))) {
+        out = raise(ret, root->start);
+        out->start = root->start;
+        out->end = root->end;
+        ++stats.folded;
+      }
     }
     fn->erase();
     leaves = outerLeaves;
@@ -1141,30 +1172,105 @@ public:
 
   bool run() {
     auto scopes = analyzeScopes(ast);
-    // the candidates: declarators `P = {...}` of a binding never written
+    // the candidates: declarators `P = {...}` of a binding never written,
+    // plus `P = {}; P.k1 = ...; P.k2 = ...;` and aliases `const Q = P;`.
     std::map<const Binding *, Node *> objects; // binding -> ObjectExpression
     std::map<const Binding *, Node *> declarators;
     std::set<const Binding *> written;
+    std::map<const Binding *, std::vector<std::pair<std::string, const Node *>>> assignedProps;
+    std::map<const Binding *, std::set<const Node *>> initAssignNodes;
+    std::map<const Binding *, std::set<const Node *>> initStmts;
+    std::map<const Binding *, const Node *> aliasDecls; // alias -> VariableDeclarator
+    std::map<const Binding *, const Binding *> aliasTarget;
+
+    auto collectAssignExpr = [&](const Binding *b, Node *expr, std::vector<std::pair<std::string, const Node *>> &props,
+                                 std::vector<const Node *> &assigns) -> bool {
+      auto one = [&](Node *e) -> bool {
+        if (!e->is(NodeType::AssignmentExpression) || e->str != "=" || !e->a->is(NodeType::MemberExpression))
+          return false;
+        const Node *m = e->a;
+        if (!m->a->is(NodeType::Identifier) || scopes->bindingOf(m->a) != b)
+          return false;
+        auto name = propertyName(m->b, m->has(kComputed));
+        if (!name)
+          return false;
+        // RHS must not reference b itself
+        bool selfRef = false;
+        identifiersIn(*scopes, e->b, [&](const Node *id) {
+          if (scopes->bindingOf(id) == b)
+            selfRef = true;
+        });
+        if (selfRef)
+          return false;
+        props.push_back({*name, e->b});
+        assigns.push_back(e);
+        return true;
+      };
+      if (expr->is(NodeType::SequenceExpression)) {
+        for (Node *e : expr->list)
+          if (!one(e))
+            return false;
+        return !expr->list.empty();
+      }
+      return one(expr);
+    };
+
     std::function<void(Node *)> collect = [&](Node *n) {
       if ((n->is(NodeType::AssignmentExpression) || n->is(NodeType::UpdateExpression)) && n->a->is(NodeType::Identifier))
         if (const Binding *b = scopes->bindingOf(n->a))
           written.insert(b);
-      if (n->is(NodeType::VariableDeclarator) && n->a->is(NodeType::Identifier) && n->b &&
-          n->b->is(NodeType::ObjectExpression))
+      if (n->is(NodeType::VariableDeclarator) && n->a->is(NodeType::Identifier) && n->b) {
         if (const Binding *b = scopes->bindingOf(n->a); b && b->decls.size() == 1) {
-          objects[b] = n->b;
-          declarators[b] = n;
+          if (n->b->is(NodeType::ObjectExpression)) {
+            objects[b] = n->b;
+            declarators[b] = n;
+          } else if (n->b->is(NodeType::Identifier)) {
+            if (const Binding *t = scopes->bindingOf(n->b)) {
+              aliasDecls[b] = n;
+              aliasTarget[b] = t;
+            }
+          }
         }
+      }
+      if (n->is(NodeType::Program) || n->is(NodeType::BlockStatement) || n->is(NodeType::SwitchCase) ||
+          n->is(NodeType::StaticBlock)) {
+        for (size_t i = 0; i < n->list.size(); ++i) {
+          Node *s = n->list[i];
+          if (!s || !s->is(NodeType::VariableDeclaration) || s->list.size() != 1)
+            continue;
+          Node *d = s->list[0];
+          if (!d->a->is(NodeType::Identifier) || !d->b || !d->b->is(NodeType::ObjectExpression) || !d->b->list.empty())
+            continue;
+          const Binding *b = scopes->bindingOf(d->a);
+          if (!b || b->decls.size() != 1)
+            continue;
+          for (size_t j = i + 1; j < n->list.size(); ++j) {
+            Node *st = n->list[j];
+            if (!st || !st->is(NodeType::ExpressionStatement))
+              break;
+            std::vector<std::pair<std::string, const Node *>> ps;
+            std::vector<const Node *> as;
+            if (!collectAssignExpr(b, st->a, ps, as))
+              break;
+            for (auto &kv : ps)
+              assignedProps[b].push_back(kv);
+            for (const Node *a : as)
+              initAssignNodes[b].insert(a);
+            initStmts[b].insert(st);
+          }
+        }
+      }
       forEachChild(n, [&](Node *c) { collect(c); });
     };
     runWithLargeStack([&] { collect(ast.root); });
+
     // each property: a literal or a proxy function
     std::map<const Binding *, std::map<std::string, Prop>> proxies;
     for (auto &[b, obj] : objects) {
       if (written.count(b))
         continue;
       std::map<std::string, Prop> props;
-      bool ok = !obj->list.empty();
+      bool ok = true;
       for (const Node *p : obj->list) {
         if (!p->is(NodeType::Property) || p->str != "init" || p->has(kMethod) || p->has(kShorthand)) {
           ok = false;
@@ -1182,11 +1288,32 @@ public:
         }
         props[*name] = *prop;
       }
+      if (ok && obj->list.empty()) {
+        auto it = assignedProps.find(b);
+        if (it == assignedProps.end() || it->second.empty()) {
+          ok = false;
+        } else {
+          for (const auto &[name, val] : it->second) {
+            if (props.count(name)) {
+              ok = false;
+              break;
+            }
+            auto prop = classify(val, *scopes);
+            if (!prop) {
+              ok = false;
+              break;
+            }
+            props[name] = *prop;
+          }
+        }
+      }
+      if (props.empty())
+        ok = false;
       // An obfuscator's proxy object: a proxy function in it, or keys that
       // are random five-letter names (lIYSe). A plain object of constants
       // (const Prec = {lowest: 4}) is the program's own: it stays.
       bool hasFunction = llvm::any_of(props, [](auto &kv) { return kv.second.kind != Prop::Literal; });
-      bool randomKeys = llvm::all_of(props, [](auto &kv) {
+      bool randomKeys = !props.empty() && llvm::all_of(props, [](auto &kv) {
         const std::string &k = kv.first;
         bool upper = false, lower = false;
         for (char c : k) {
@@ -1201,30 +1328,67 @@ public:
     }
     if (proxies.empty())
       return false;
-    // every use must be P.k (or P.k(...)) read: else P stays as it is
+
+    // Resolve proxy aliases (const Q = P, never written)
+    std::map<const Binding *, const Binding *> aliasOf; // Q -> P
+    std::set<const Node *> aliasInitIds;                // the `P` node in `const Q = P`
+    for (bool grew = true; grew;) {
+      grew = false;
+      for (auto &[q, t] : aliasTarget) {
+        if (aliasOf.count(q) || written.count(q))
+          continue;
+        const Binding *root = aliasOf.count(t) ? aliasOf[t] : t;
+        if (proxies.count(root)) {
+          aliasOf[q] = root;
+          aliasInitIds.insert(aliasDecls[q]->b);
+          grew = true;
+        }
+      }
+    }
+    auto proxyOf = [&](const Binding *b) -> const Binding * {
+      if (!b)
+        return nullptr;
+      if (proxies.count(b))
+        return b;
+      auto it = aliasOf.find(b);
+      return it == aliasOf.end() ? nullptr : it->second;
+    };
+
+    // Init assignment LHS member expressions (P.k = ...) are part of P's setup, not reads/mutations.
+    std::set<const Node *> initMembers;
+    for (auto &[b, assigns] : initAssignNodes)
+      if (proxies.count(b))
+        for (const Node *a : assigns)
+          initMembers.insert(a->a);
+
+    // every use must be P.k (or P.k(...)) read (or alias init, or setup P.k = ...): else P stays as it is
     std::map<const Binding *, unsigned> uses, rewritable;
-    std::set<const Node *> memberUses; // the P.k member expressions
+    std::set<const Node *> memberUses; // the P.k / Q.k member expressions
     std::function<void(Node *, Node *)> scan = [&](Node *n, Node *parent) {
       if (n->is(NodeType::Identifier))
-        if (const Binding *b = scopes->bindingOf(n); b && proxies.count(b) && !b->decls.empty() &&
-                                                     b->decls.front() != n) {
-          ++uses[b];
-          bool member = parent && parent->is(NodeType::MemberExpression) && parent->a == n &&
-                        propertyName(parent->b, parent->has(kComputed));
-          if (member)
-            memberUses.insert(parent);
-          else
-            rewritable[b] += 1000000; // used otherwise: never inline
-        }
+        if (const Binding *orig = scopes->bindingOf(n))
+          if (const Binding *p = proxyOf(orig); p && !orig->decls.empty() && orig->decls.front() != n) {
+            if (aliasInitIds.count(n))
+              return; // `const Q = P`
+            if (parent && initMembers.count(parent) && parent->a == n)
+              return; // setup `P.k = ...`
+            ++uses[p];
+            bool member = parent && parent->is(NodeType::MemberExpression) && parent->a == n &&
+                          propertyName(parent->b, parent->has(kComputed));
+            if (member)
+              memberUses.insert(parent);
+            else
+              rewritable[p] += 1000000; // used otherwise: never inline
+          }
       forEachChild(n, [&](Node *c) { scan(c, n); });
     };
     runWithLargeStack([&] { scan(ast.root, nullptr); });
-    // assignments to P.k or P.k++ make P not a proxy
+    // assignments to P.k or P.k++ (other than setup) make P not a proxy
     std::function<void(Node *)> targets = [&](Node *n) {
       auto mark = [&](const Node *t) {
         if (t && t->is(NodeType::MemberExpression) && memberUses.count(t))
-          if (const Binding *b = scopes->bindingOf(t->a))
-            rewritable[b] += 1000000;
+          if (const Binding *p = proxyOf(scopes->bindingOf(t->a)))
+            rewritable[p] += 1000000;
       };
       if (n->is(NodeType::AssignmentExpression) || n->is(NodeType::UpdateExpression))
         mark(n->a);
@@ -1239,7 +1403,7 @@ public:
       forEachSlot(n, rewrite);
       // P.k(args)
       if (n->is(NodeType::CallExpression) && n->a->is(NodeType::MemberExpression) && memberUses.count(n->a)) {
-        const Binding *b = scopes->bindingOf(n->a->a);
+        const Binding *b = proxyOf(scopes->bindingOf(n->a->a));
         if (!b || rewritable[b] >= 1000000)
           return;
         const Prop *p = lookup(proxies[b], n->a);
@@ -1247,7 +1411,12 @@ public:
             llvm::any_of(n->list, [](const Node *a) { return a->is(NodeType::SpreadElement); }))
           return;
         Node *r = nullptr;
-        if (p->kind == Prop::Binary || p->kind == Prop::Logical) {
+        if (p->kind == Prop::Unary) {
+          r = ast.make(NodeType::UnaryExpression, n->start);
+          r->str = p->op;
+          r->flags |= kPrefix;
+          r->a = n->list[0];
+        } else if (p->kind == Prop::Binary || p->kind == Prop::Logical) {
           if (p->kind == Prop::Logical && !harmless(n->list[1], *scopes))
             return;
           r = ast.make(p->kind == Prop::Binary ? NodeType::BinaryExpression : NodeType::LogicalExpression, n->start);
@@ -1277,7 +1446,7 @@ public:
       }
       // P.k with a literal value
       if (n->is(NodeType::MemberExpression) && memberUses.count(n)) {
-        const Binding *b = scopes->bindingOf(n->a);
+        const Binding *b = proxyOf(scopes->bindingOf(n->a));
         if (!b || rewritable[b] >= 1000000)
           return;
         const Prop *p = lookup(proxies[b], n);
@@ -1297,14 +1466,23 @@ public:
       for (Node *&s : ast.root->list)
         rewrite(s);
     });
-    // objects with every use inlined go
-    std::set<const Node *> dead;
-    for (auto &[b, n] : inlined)
-      if (n == uses[b] && rewritable[b] < 1000000)
-        dead.insert(declarators[b]);
-    if (!dead.empty()) {
-      stats.proxyObjects += unsigned(dead.size());
-      removeDeclarators(dead);
+    // objects with every use inlined (or zero uses, e.g. after dead-branch removal) go
+    std::set<const Node *> deadDecls, deadStmts;
+    std::set<const Binding *> deadProxies;
+    for (auto &[b, props] : proxies)
+      if (inlined[b] == uses[b] && rewritable[b] < 1000000) {
+        deadProxies.insert(b);
+        deadDecls.insert(declarators[b]);
+        if (initStmts.count(b))
+          deadStmts.insert(initStmts[b].begin(), initStmts[b].end());
+      }
+    for (auto &[q, p] : aliasOf)
+      if (deadProxies.count(p))
+        deadDecls.insert(aliasDecls[q]);
+    if (!deadDecls.empty() || !deadStmts.empty()) {
+      stats.proxyObjects += unsigned(deadProxies.size());
+      removeDead(deadDecls, deadStmts);
+      changed = true;
     }
     return changed;
   }
@@ -1315,7 +1493,7 @@ private:
 
   struct Prop {
     const Node *value;
-    enum Kind { Literal, Binary, Logical, Call } kind;
+    enum Kind { Literal, Unary, Binary, Logical, Call } kind;
     std::string op;
     size_t params = 0;
   };
@@ -1353,6 +1531,8 @@ private:
     auto isParam = [&](const Node *x, size_t i) {
       return x->is(NodeType::Identifier) && i < params.size() && scopes.bindingOf(x) == params[i];
     };
+    if (e->is(NodeType::UnaryExpression) && e->str != "delete" && params.size() == 1 && isParam(e->a, 0))
+      return Prop{v, Prop::Unary, e->str, 1};
     if ((e->is(NodeType::BinaryExpression) || e->is(NodeType::LogicalExpression)) && params.size() == 2 &&
         isParam(e->a, 0) && isParam(e->b, 1))
       return Prop{v, e->is(NodeType::BinaryExpression) ? Prop::Binary : Prop::Logical, e->str, 2};
@@ -1366,14 +1546,16 @@ private:
     return std::nullopt;
   }
 
-  void removeDeclarators(const std::set<const Node *> &dead) {
+  void removeDead(const std::set<const Node *> &deadDecls, const std::set<const Node *> &deadStmts) {
     std::function<void(Node *)> prune = [&](Node *n) {
       if (n->is(NodeType::VariableDeclaration))
-        llvm::erase_if(n->list, [&](Node *d) { return dead.count(d) > 0; });
+        llvm::erase_if(n->list, [&](Node *d) { return deadDecls.count(d) > 0; });
       forEachChild(n, [&](Node *c) { prune(c); });
       if (n->is(NodeType::Program) || n->is(NodeType::BlockStatement) || n->is(NodeType::SwitchCase) ||
           n->is(NodeType::StaticBlock))
-        llvm::erase_if(n->list, [](Node *s) { return s && s->is(NodeType::VariableDeclaration) && s->list.empty(); });
+        llvm::erase_if(n->list, [&](Node *s) {
+          return s && (deadStmts.count(s) || (s->is(NodeType::VariableDeclaration) && s->list.empty()));
+        });
     };
     runWithLargeStack([&] { prune(ast.root); });
   }
@@ -1610,38 +1792,1374 @@ private:
 
 } // namespace
 
+//===----------------------------------------------------------------------===//
+// Protection recognisers: self-defending and debug protection (J3)
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+class ProtectionRemover {
+public:
+  ProtectionRemover(AST &ast, DeobfuscateStats &stats) : ast(ast), stats(stats) {}
+
+  bool run() {
+    bool any = false;
+    // Two passes: first disarm self-defending and debug-protection calls/intervals,
+    // then remove unused debug-protection functions and single-call controllers.
+    for (int iter = 0; iter < 4; ++iter) {
+      if (!step())
+        break;
+      any = true;
+    }
+    return any;
+  }
+
+private:
+  AST &ast;
+  DeobfuscateStats &stats;
+
+  static const Scope *scopeOfFn(const ScopeInfo &scopes, const Node *fn) {
+    for (const Scope &s : scopes.scopes)
+      if (s.node == fn && s.kind == Scope::Function)
+        return &s;
+    return nullptr;
+  }
+
+  static void freeRefsOf(const ScopeInfo &scopes, const Node *node, const Scope *own,
+                         std::set<const Binding *> &bindings, std::set<std::string> &globals) {
+    identifiersIn(scopes, node, [&](const Node *id) {
+      const Binding *b = scopes.bindingOf(id);
+      if (!b) {
+        globals.insert(id->str);
+        return;
+      }
+      if (own && within(b->scope, own))
+        return;
+      if (b->kind == Binding::FunctionName && b->scope->node == node)
+        return;
+      bindings.insert(b);
+    });
+  }
+
+  static bool hasString(const Node *root, StringRef needle) {
+    bool found = false;
+    std::function<void(const Node *)> walk = [&](const Node *n) {
+      if (found || !n)
+        return;
+      if (n->is(NodeType::Literal) && n->literalKind() == LiteralKind::String && toUTF8(n->ustr) == needle) {
+        found = true;
+        return;
+      }
+      forEachChild(n, [&](Node *c) { walk(c); });
+    };
+    walk(root);
+    return found;
+  }
+
+  /// SingleCallControllerTemplate:
+  ///   (function() { let first = true; return function(ctx, fn) { ... fn.apply(ctx, arguments) ... }; }())
+  static bool isSingleCallController(const Node *init, const ScopeInfo &scopes) {
+    if (!init || !init->is(NodeType::CallExpression) || !init->list.empty())
+      return false;
+    const Node *fn = init->a;
+    if (!fn->is(NodeType::FunctionExpression) || !fn->list.empty() || fn->has(kAsync) || fn->has(kGenerator))
+      return false;
+    const Scope *own = scopeOfFn(scopes, fn);
+    std::set<const Binding *> bs;
+    std::set<std::string> gs;
+    freeRefsOf(scopes, fn, own, bs, gs);
+    if (!bs.empty() || !gs.empty())
+      return false;
+    bool hasTrue = false, hasApplyArgs = false, hasCond = false;
+    std::function<void(const Node *)> walk = [&](const Node *n) {
+      if (!n)
+        return;
+      if (n->is(NodeType::VariableDeclarator) && n->b && n->b->is(NodeType::Literal) &&
+          n->b->literalKind() == LiteralKind::Boolean && n->b->num != 0)
+        hasTrue = true;
+      if (n->is(NodeType::ConditionalExpression))
+        hasCond = true;
+      if (n->is(NodeType::CallExpression) && n->a->is(NodeType::MemberExpression) && n->list.size() == 2) {
+        auto m = propertyName(n->a->b, n->a->has(kComputed));
+        if (m && *m == "apply" && n->list[1]->is(NodeType::Identifier) && n->list[1]->str == "arguments")
+          hasApplyArgs = true;
+      }
+      forEachChild(n, [&](Node *c) { walk(c); });
+    };
+    walk(fn->d);
+    return hasTrue && hasCond && hasApplyArgs;
+  }
+
+  /// Self-defending callback: only checks fn.toString().search('(((.+)+)+)+$')
+  /// (and optionally fn.bind().toString().indexOf('\n')), with no side effects.
+  static bool isSelfDefendingCallback(const Node *cb, const Binding *fnBinding, const ScopeInfo &scopes) {
+    if (!cb || (!cb->is(NodeType::FunctionExpression) && !cb->is(NodeType::ArrowFunctionExpression)))
+      return false;
+    if (!cb->list.empty() || cb->has(kAsync) || cb->has(kGenerator))
+      return false;
+    if (!hasString(cb, "(((.+)+)+)+$"))
+      return false;
+    const Scope *own = scopeOfFn(scopes, cb);
+    std::set<const Binding *> bs;
+    std::set<std::string> gs;
+    freeRefsOf(scopes, cb, own, bs, gs);
+    bs.erase(fnBinding);
+    if (!bs.empty() || !gs.empty())
+      return false;
+    bool pure = true;
+    std::function<void(const Node *)> check = [&](const Node *n) {
+      if (!pure || !n)
+        return;
+      switch (n->type) {
+      case NodeType::AssignmentExpression:
+      case NodeType::UpdateExpression:
+      case NodeType::ThrowStatement:
+      case NodeType::NewExpression:
+      case NodeType::YieldExpression:
+      case NodeType::AwaitExpression:
+        pure = false;
+        return;
+      case NodeType::CallExpression: {
+        if (!n->a->is(NodeType::MemberExpression)) {
+          pure = false;
+          return;
+        }
+        auto m = propertyName(n->a->b, n->a->has(kComputed));
+        if (!m || (*m != "bind" && *m != "toString" && *m != "indexOf" && *m != "search" && *m != "constructor")) {
+          pure = false;
+          return;
+        }
+        break;
+      }
+      default:
+        break;
+      }
+      forEachChild(n, [&](Node *c) { check(c); });
+    };
+    check(cb->d);
+    return pure;
+  }
+
+  /// DebugProtectionFunctionTemplate:
+  ///   function D(ret) {
+  ///     function inner(counter) {
+  ///       if (typeof counter === 'string') { ... while (true) {} ... }
+  ///       else { ... debugger ... }
+  ///       inner(++counter);
+  ///     }
+  ///     try { if (ret) return inner; else inner(0); } catch (y) {}
+  ///   }
+  static bool isDebugProtectionFn(const Node *fn, const Binding *selfBinding, const ScopeInfo &scopes) {
+    if (!fn || (!fn->is(NodeType::FunctionDeclaration) && !fn->is(NodeType::FunctionExpression)))
+      return false;
+    if (fn->list.size() != 1 || !fn->list[0]->is(NodeType::Identifier) || fn->has(kAsync) || fn->has(kGenerator))
+      return false;
+    const Scope *own = scopeOfFn(scopes, fn);
+    std::set<const Binding *> bs;
+    std::set<std::string> gs;
+    freeRefsOf(scopes, fn, own, bs, gs);
+    bs.erase(selfBinding);
+    if (!bs.empty())
+      return false;
+    for (const std::string &g : gs)
+      if (!Interpreter::isBuiltinGlobal(g) && g != "Function")
+        return false;
+    bool hasWhileTrue = hasString(fn->d, "while (true) {}");
+    bool hasDebugger = hasString(fn->d, "debugger");
+    bool hasTypeofString = false, hasEmptyCatch = false, hasInnerCounter = false;
+    std::function<void(const Node *)> walk = [&](const Node *n) {
+      if (!n)
+        return;
+      if (n->is(NodeType::DebuggerStatement))
+        hasDebugger = true;
+      if (n->is(NodeType::WhileStatement) && n->a->is(NodeType::Literal) &&
+          n->a->literalKind() == LiteralKind::Boolean && n->a->num != 0)
+        hasWhileTrue = true;
+      if (n->is(NodeType::BinaryExpression) && (n->str == "===" || n->str == "==") &&
+          ((n->a->is(NodeType::UnaryExpression) && n->a->str == "typeof" && n->b->is(NodeType::Literal) &&
+            n->b->literalKind() == LiteralKind::String && n->b->ustr == u"string") ||
+           (n->b->is(NodeType::UnaryExpression) && n->b->str == "typeof" && n->a->is(NodeType::Literal) &&
+            n->a->literalKind() == LiteralKind::String && n->a->ustr == u"string")))
+        hasTypeofString = true;
+      if (n->is(NodeType::TryStatement) && n->b && n->b->d && n->b->d->list.empty())
+        hasEmptyCatch = true;
+      if (n->is(NodeType::CallExpression) && n->list.size() == 1 && n->list[0]->is(NodeType::UpdateExpression) &&
+          n->list[0]->str == "++" && n->list[0]->has(kPrefix))
+        hasInnerCounter = true;
+      forEachChild(n, [&](Node *c) { walk(c); });
+    };
+    walk(fn->d);
+    return hasWhileTrue && hasDebugger && hasTypeofString && hasEmptyCatch && hasInnerCounter;
+  }
+
+  /// DebugProtectionFunctionCallTemplate:
+  ///   (function() { ctrl(this, function() { new RegExp('function *\\( *\\)'); ... D('init') ... D() })(); }())
+  static bool isDebugProtectionCallExpr(const Node *call, const std::set<const Binding *> &controllers,
+                                        const std::set<const Binding *> &dbgFns, const ScopeInfo &scopes) {
+    if (!call || !call->is(NodeType::CallExpression) || !call->list.empty())
+      return false;
+    // Unwrap outer IIFE `(function() { ... }())` if present
+    const Node *innerCall = call;
+    if (call->a->is(NodeType::FunctionExpression) && call->a->list.empty() && call->a->d->list.size() == 1 &&
+        call->a->d->list[0]->is(NodeType::ExpressionStatement) &&
+        call->a->d->list[0]->a->is(NodeType::CallExpression) && call->a->d->list[0]->a->list.empty())
+      innerCall = call->a->d->list[0]->a;
+    // Expect `ctrl(this, cb)()`
+    if (!innerCall->a->is(NodeType::CallExpression) || innerCall->a->list.size() != 2)
+      return false;
+    const Node *ctrlCall = innerCall->a;
+    if (!ctrlCall->a->is(NodeType::Identifier) || !controllers.count(scopes.bindingOf(ctrlCall->a)))
+      return false;
+    const Node *cb = ctrlCall->list[1];
+    if (!cb->is(NodeType::FunctionExpression) && !cb->is(NodeType::ArrowFunctionExpression))
+      return false;
+    if (!hasString(cb, "function *\\( *\\)") || !hasString(cb, "init"))
+      return false;
+    const Scope *own = scopeOfFn(scopes, cb);
+    std::set<const Binding *> bs;
+    std::set<std::string> gs;
+    freeRefsOf(scopes, cb, own, bs, gs);
+    bool usesDbg = false;
+    for (const Binding *b : bs) {
+      if (dbgFns.count(b))
+        usesDbg = true;
+      else
+        return false;
+    }
+    if (!usesDbg)
+      return false;
+    for (const std::string &g : gs)
+      if (g != "RegExp")
+        return false;
+    return true;
+  }
+
+  /// DebugProtectionFunctionIntervalTemplate:
+  ///   (function() { ... that.setInterval(D, N); }())
+  static bool isDebugProtectionIntervalExpr(const Node *call, const std::set<const Binding *> &dbgFns,
+                                            const ScopeInfo &scopes) {
+    if (!call || !call->is(NodeType::CallExpression) || !call->list.empty() ||
+        !call->a->is(NodeType::FunctionExpression) || !call->a->list.empty())
+      return false;
+    const Node *fn = call->a;
+    const Scope *own = scopeOfFn(scopes, fn);
+    std::set<const Binding *> bs;
+    std::set<std::string> gs;
+    freeRefsOf(scopes, fn, own, bs, gs);
+    if (bs.size() != 1 || !dbgFns.count(*bs.begin()))
+      return false;
+    const Binding *dbg = *bs.begin();
+    for (const std::string &g : gs)
+      if (g != "Function" && g != "window" && g != "global" && g != "process" && g != "require" && g != "setInterval")
+        return false;
+    // Must contain a setInterval(D, <number>) call and no other side-effecting calls
+    bool hasInterval = false, bad = false;
+    std::function<void(const Node *)> walk = [&](const Node *n) {
+      if (bad || !n)
+        return;
+      if (n->is(NodeType::CallExpression)) {
+        bool ok = false;
+        // setInterval(D, N) or that.setInterval(D, N)
+        if (n->list.size() == 2 && n->list[0]->is(NodeType::Identifier) && scopes.bindingOf(n->list[0]) == dbg &&
+            n->list[1]->is(NodeType::Literal) && n->list[1]->literalKind() == LiteralKind::Number) {
+          if (n->a->is(NodeType::Identifier) && n->a->str == "setInterval")
+            ok = hasInterval = true;
+          else if (n->a->is(NodeType::MemberExpression)) {
+            auto m = propertyName(n->a->b, n->a->has(kComputed));
+            if (m && *m == "setInterval")
+              ok = hasInterval = true;
+          }
+        }
+        // Global-object getter: Function('return (function() {}.constructor("return this")( ));') and its call
+        if (!ok && n->a->is(NodeType::Identifier) && n->a->str == "Function" && n->list.size() == 1 &&
+            hasString(n->list[0], "return (function() {}.constructor(\"return this\")( ));"))
+          ok = true;
+        if (!ok && n->list.empty() && n->a->is(NodeType::Identifier) && scopes.bindingOf(n->a) &&
+            within(scopes.bindingOf(n->a)->scope, own))
+          ok = true;
+        if (!ok && n->list.empty() && n->a->is(NodeType::CallExpression) && n->a->a->is(NodeType::Identifier) &&
+            n->a->a->str == "Function")
+          ok = true;
+        if (!ok)
+          bad = true;
+      }
+      forEachChild(n, [&](Node *c) { walk(c); });
+    };
+    walk(fn->d);
+    return hasInterval && !bad;
+  }
+
+  bool step() {
+    auto scopes = analyzeScopes(ast);
+    std::set<const Binding *> written;
+    std::map<const Binding *, const Node *> declNode, stmtNode, fnNode;
+    std::set<const Binding *> controllers, dbgFns;
+    std::vector<const Node *> allStmts;
+
+    std::function<void(const Node *)> collect = [&](const Node *n) {
+      if (!n)
+        return;
+      if ((n->is(NodeType::AssignmentExpression) || n->is(NodeType::UpdateExpression)) && n->a->is(NodeType::Identifier))
+        if (const Binding *b = scopes->bindingOf(n->a))
+          written.insert(b);
+      if (n->is(NodeType::VariableDeclarator) && n->a->is(NodeType::Identifier) && n->b) {
+        if (const Binding *b = scopes->bindingOf(n->a); b && b->decls.size() == 1) {
+          declNode[b] = n;
+          if (isSingleCallController(n->b, *scopes))
+            controllers.insert(b);
+          if ((n->b->is(NodeType::FunctionExpression) || n->b->is(NodeType::ArrowFunctionExpression)) &&
+              isDebugProtectionFn(n->b, b, *scopes)) {
+            dbgFns.insert(b);
+            fnNode[b] = n->b;
+          }
+        }
+      } else if (n->is(NodeType::FunctionDeclaration) && n->a) {
+        if (const Binding *b = scopes->bindingOf(n->a); b && b->decls.size() == 1) {
+          if (isDebugProtectionFn(n, b, *scopes)) {
+            dbgFns.insert(b);
+            stmtNode[b] = n;
+            fnNode[b] = n;
+          }
+        }
+      }
+      if (n->is(NodeType::ExpressionStatement))
+        allStmts.push_back(n);
+      forEachChild(n, [&](Node *c) { collect(c); });
+    };
+    runWithLargeStack([&] { collect(ast.root); });
+
+    // Remove written controllers/dbgFns (outside their own body)
+    for (auto it = controllers.begin(); it != controllers.end();)
+      it = written.count(*it) ? controllers.erase(it) : std::next(it);
+    for (auto it = dbgFns.begin(); it != dbgFns.end();) {
+      const Binding *b = *it;
+      if (written.count(b))
+        it = dbgFns.erase(it);
+      else
+        ++it;
+    }
+
+    std::set<const Node *> deadDecls, deadStmts, deadCalls;
+
+    // 1. Self-defending wrappers: `const fn = ctrl(this, cb); fn();`
+    std::map<const Node *, const Node *> parentOf;
+    std::function<void(const Node *, const Node *)> buildParents = [&](const Node *n, const Node *p) {
+      parentOf[n] = p;
+      forEachChild(n, [&](Node *c) { buildParents(c, n); });
+    };
+    runWithLargeStack([&] { buildParents(ast.root, nullptr); });
+
+    for (auto &[b, d] : declNode) {
+      if (written.count(b) || !d->b || !d->b->is(NodeType::CallExpression) || d->b->list.size() != 2)
+        continue;
+      const Node *call = d->b;
+      if (!call->a->is(NodeType::Identifier) || !controllers.count(scopes->bindingOf(call->a)))
+        continue;
+      const Node *cb = call->list[1];
+      if (!isSelfDefendingCallback(cb, b, *scopes))
+        continue;
+      // Check every reference to `b` outside `cb`: must be discarded `b()`
+      bool ok = true;
+      std::vector<const Node *> calls;
+      for (const Node *r : b->refs) {
+        if (r->start >= cb->start && r->end <= cb->end)
+          continue;
+        const Node *p = parentOf[r];
+        if (!p || !p->is(NodeType::CallExpression) || p->a != r || !p->list.empty()) {
+          ok = false;
+          break;
+        }
+        const Node *gp = parentOf[p];
+        if (!gp) {
+          ok = false;
+          break;
+        }
+        if (gp->is(NodeType::ExpressionStatement)) {
+          calls.push_back(gp);
+        } else if (gp->is(NodeType::SequenceExpression) && parentOf[gp] &&
+                   parentOf[gp]->is(NodeType::ExpressionStatement)) {
+          calls.push_back(p);
+        } else {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok)
+        continue;
+      deadDecls.insert(d);
+      for (const Node *c : calls) {
+        if (c->is(NodeType::ExpressionStatement))
+          deadStmts.insert(c);
+        else
+          deadCalls.insert(c);
+      }
+      ++stats.protections;
+    }
+
+    // 2. Debug-protection call sites & interval wrappers (standalone or in a SequenceExpression)
+    if (!dbgFns.empty()) {
+      for (const Node *s : allStmts) {
+        if (isDebugProtectionCallExpr(s->a, controllers, dbgFns, *scopes) ||
+            isDebugProtectionIntervalExpr(s->a, dbgFns, *scopes)) {
+          deadStmts.insert(s);
+          ++stats.protections;
+        } else if (s->a->is(NodeType::SequenceExpression)) {
+          for (const Node *e : s->a->list)
+            if (isDebugProtectionCallExpr(e, controllers, dbgFns, *scopes) ||
+                isDebugProtectionIntervalExpr(e, dbgFns, *scopes)) {
+              deadCalls.insert(e);
+              ++stats.protections;
+            }
+        }
+      }
+      // 3. Unused debug-protection functions (0 references outside themselves)
+      for (const Binding *b : dbgFns) {
+        const Node *fn = fnNode[b];
+        bool used = false;
+        for (const Node *r : b->refs)
+          if (r->start < fn->start || r->end > fn->end)
+            used = true;
+        if (!used) {
+          if (stmtNode.count(b))
+            deadStmts.insert(stmtNode[b]);
+          else if (declNode.count(b))
+            deadDecls.insert(declNode[b]);
+          ++stats.protections;
+        }
+      }
+    }
+
+    // 4. Unused single-call controllers
+    for (const Binding *c : controllers) {
+      if (c->refs.empty() && declNode.count(c))
+        deadDecls.insert(declNode[c]);
+    }
+
+    if (deadDecls.empty() && deadStmts.empty() && deadCalls.empty())
+      return false;
+
+    std::function<void(Node *)> prune = [&](Node *n) {
+      if (!n)
+        return;
+      if (n->is(NodeType::VariableDeclaration))
+        llvm::erase_if(n->list, [&](Node *d) { return deadDecls.count(d) > 0; });
+      if (n->is(NodeType::SequenceExpression))
+        llvm::erase_if(n->list, [&](Node *e) { return deadCalls.count(e) > 0; });
+      forEachChild(n, [&](Node *c) { prune(c); });
+      if (n->is(NodeType::ExpressionStatement) && n->a->is(NodeType::SequenceExpression)) {
+        if (n->a->list.size() == 1)
+          n->a = n->a->list[0];
+        else if (n->a->list.empty())
+          deadStmts.insert(n);
+      }
+      if (n->is(NodeType::Program) || n->is(NodeType::BlockStatement) || n->is(NodeType::SwitchCase) ||
+          n->is(NodeType::StaticBlock))
+        llvm::erase_if(n->list, [&](Node *s) {
+          return s && (deadStmts.count(s) || (s->is(NodeType::VariableDeclaration) && s->list.empty()));
+        });
+    };
+    runWithLargeStack([&] { prune(ast.root); });
+    return true;
+  }
+};
+
+} // namespace
+
+//===----------------------------------------------------------------------===//
+// int32 bridge to arith: SiMBA MBA & Z3 opaque predicates (J4)
+//===----------------------------------------------------------------------===//
+
+#ifdef KRAFTWERK_HAVE_SIMBA
+namespace {
+
+class Int32Bridge {
+public:
+  Int32Bridge(AST &ast, DeobfuscateStats &stats) : ast(ast), stats(stats) {
+    ctx.loadDialect<arith::ArithDialect, func::FuncDialect>();
+  }
+
+  bool run() {
+    scopes = analyzeScopes(ast);
+    changed = false;
+    runWithLargeStack([&] {
+      for (Node *&s : ast.root->list)
+        visit(s);
+    });
+    return changed;
+  }
+
+private:
+  AST &ast;
+  DeobfuscateStats &stats;
+  MLIRContext ctx;
+  std::unique_ptr<ScopeInfo> scopes;
+  bool changed = false;
+
+  static constexpr double kMaxExactInt = 9007199254740992.0; // 2^53
+
+  struct I32Val {
+    Value val;
+    double maxMag = 2147483648.0;
+    bool isInt32 = false;  // JS value is guaranteed in [-2^31, 2^31-1]
+    bool isUint32 = false; // JS value is guaranteed in [0, 2^32-1]
+  };
+
+  struct BuilderState {
+    OpBuilder &b;
+    Block *entry;
+    const ScopeInfo &scopes;
+    Type i32;
+    std::map<const Binding *, Value> argOf;
+    std::vector<std::string> argNames;
+    unsigned ops = 0;
+    bool hasArith = false, hasBitwise = false;
+
+    BuilderState(OpBuilder &b, Block *entry, const ScopeInfo &scopes, Type i32)
+        : b(b), entry(entry), scopes(scopes), i32(i32) {}
+
+    Value argFor(const Binding *binding) {
+      auto it = argOf.find(binding);
+      if (it != argOf.end())
+        return it->second;
+      Value v = entry->addArgument(i32, b.getUnknownLoc());
+      argOf[binding] = v;
+      argNames.push_back(binding->name);
+      return v;
+    }
+
+    Value c32(int32_t k) {
+      return arith::ConstantIntOp::create(b, b.getUnknownLoc(), k, 32);
+    }
+
+    /// Lowers `n` to an exact i32 value. When `coerced` is true, the caller
+    /// applies ToInt32 (so a pure local identifier `x` lowers to ToInt32(x)).
+    /// When `coerced` is false, `n` must already evaluate to an exact integer
+    /// (with |val| < 2^53) without string concatenation or coercion.
+    std::optional<I32Val> lower(const Node *n, bool coerced) {
+      if (!n || ops > 300)
+        return std::nullopt;
+      Location loc = b.getUnknownLoc();
+      if (n->is(NodeType::Literal) && n->literalKind() == LiteralKind::Number) {
+        double d = n->num;
+        if (!std::isfinite(d) || d != std::floor(d))
+          return std::nullopt;
+        if (coerced) {
+          int32_t k = toInt32(d);
+          return I32Val{c32(k), std::fabs(double(k)), true, k >= 0};
+        }
+        if (d >= -2147483648.0 && d <= 4294967295.0) {
+          int32_t k = toInt32(d);
+          return I32Val{c32(k), std::fabs(d), d >= -2147483648.0 && d <= 2147483647.0, d >= 0 && d <= 4294967295.0};
+        }
+        return std::nullopt;
+      }
+      if (n->is(NodeType::Identifier)) {
+        if (!coerced)
+          return std::nullopt; // could be a string or non-int32 double unless coerced
+        const Binding *bind = scopes.bindingOf(n);
+        if (!bind || bind->global || bind->dynamic)
+          return std::nullopt;
+        return I32Val{argFor(bind), 2147483648.0, true, false};
+      }
+      if (n->is(NodeType::UnaryExpression)) {
+        if (n->str == "~") {
+          auto x = lower(n->a, /*coerced=*/true);
+          if (!x)
+            return std::nullopt;
+          ++ops;
+          hasBitwise = true;
+          return I32Val{arith::XOrIOp::create(b, loc, x->val, c32(-1)), 2147483648.0, true, false};
+        }
+        if (n->str == "-") {
+          auto x = lower(n->a, /*coerced=*/false);
+          if (!x || x->maxMag >= kMaxExactInt)
+            return std::nullopt;
+          ++ops;
+          hasArith = true;
+          bool i32ok = x->maxMag <= 2147483647.0;
+          return I32Val{arith::SubIOp::create(b, loc, c32(0), x->val), x->maxMag, i32ok, false};
+        }
+        if (n->str == "+")
+          return lower(n->a, /*coerced=*/false);
+        return std::nullopt;
+      }
+      // Math.imul(a, b) -> exact i32 muli
+      if (n->is(NodeType::CallExpression) && !n->has(kOptional) && n->list.size() == 2 &&
+          n->a->is(NodeType::MemberExpression) && n->a->a->is(NodeType::Identifier) && n->a->a->str == "Math" &&
+          !scopes.bindingOf(n->a->a)) {
+        auto m = propertyName(n->a->b, n->a->has(kComputed));
+        if (m && *m == "imul") {
+          auto l = lower(n->list[0], /*coerced=*/true);
+          auto r = lower(n->list[1], /*coerced=*/true);
+          if (!l || !r)
+            return std::nullopt;
+          ++ops;
+          hasArith = true;
+          return I32Val{arith::MulIOp::create(b, loc, l->val, r->val), 2147483648.0, true, false};
+        }
+      }
+      if (n->is(NodeType::BinaryExpression)) {
+        StringRef op = n->str;
+        if (op == "&" || op == "|" || op == "^") {
+          auto l = lower(n->a, /*coerced=*/true);
+          auto r = lower(n->b, /*coerced=*/true);
+          if (!l || !r)
+            return std::nullopt;
+          ++ops;
+          hasBitwise = true;
+          // `x | 0`, `x ^ 0`, `x & -1` are pure ToInt32 coercions: keep the
+          // underlying arith value directly so SiMBA sees one arithmetic slice.
+          auto isConst = [](Value v, int32_t k) {
+            APInt c;
+            return matchPattern(v, m_ConstantInt(&c)) && c.getSExtValue() == k;
+          };
+          if ((op == "|" || op == "^") && isConst(r->val, 0))
+            return I32Val{l->val, 2147483648.0, true, false};
+          if ((op == "|" || op == "^") && isConst(l->val, 0))
+            return I32Val{r->val, 2147483648.0, true, false};
+          if (op == "&" && isConst(r->val, -1))
+            return I32Val{l->val, 2147483648.0, true, false};
+          if (op == "&" && isConst(l->val, -1))
+            return I32Val{r->val, 2147483648.0, true, false};
+          Value v = op == "&"   ? Value(arith::AndIOp::create(b, loc, l->val, r->val))
+                    : op == "|" ? Value(arith::OrIOp::create(b, loc, l->val, r->val))
+                                : Value(arith::XOrIOp::create(b, loc, l->val, r->val));
+          double mag = 2147483648.0;
+          bool u32 = false;
+          if (op == "&") {
+            APInt c;
+            if (matchPattern(l->val, m_ConstantInt(&c)) && c.isNonNegative()) {
+              mag = double(c.getZExtValue());
+              u32 = true;
+            } else if (matchPattern(r->val, m_ConstantInt(&c)) && c.isNonNegative()) {
+              mag = double(c.getZExtValue());
+              u32 = true;
+            }
+          }
+          return I32Val{v, mag, true, u32};
+        }
+        if (op == "<<" || op == ">>" || op == ">>>") {
+          if (!n->b->is(NodeType::Literal) || n->b->literalKind() != LiteralKind::Number)
+            return std::nullopt;
+          auto l = lower(n->a, /*coerced=*/true);
+          if (!l)
+            return std::nullopt;
+          uint32_t sh = toUint32(n->b->num) & 31u;
+          ++ops;
+          hasBitwise = true;
+          if (sh == 0) {
+            if (op == ">>>")
+              return I32Val{l->val, 4294967295.0, false, true};
+            return I32Val{l->val, l->maxMag <= 2147483648.0 ? l->maxMag : 2147483648.0, true, l->isUint32 && l->isInt32};
+          }
+          Value sc = c32(int32_t(sh));
+          if (op == "<<")
+            return I32Val{arith::ShLIOp::create(b, loc, l->val, sc), 2147483648.0, true, false};
+          if (op == ">>")
+            return I32Val{arith::ShRSIOp::create(b, loc, l->val, sc), 2147483648.0, true, false};
+          double mag = double(0xFFFFFFFFu >> sh);
+          return I32Val{arith::ShRUIOp::create(b, loc, l->val, sc), mag, true, true};
+        }
+        if (op == "+" || op == "-" || op == "*") {
+          auto l = lower(n->a, /*coerced=*/false);
+          auto r = lower(n->b, /*coerced=*/false);
+          if (!l || !r)
+            return std::nullopt;
+          double mag = op == "*" ? l->maxMag * r->maxMag : l->maxMag + r->maxMag;
+          if (mag >= kMaxExactInt)
+            return std::nullopt; // could lose low bits in IEEE-754 double
+          ++ops;
+          hasArith = true;
+          Value v = op == "+"   ? Value(arith::AddIOp::create(b, loc, l->val, r->val))
+                    : op == "-" ? Value(arith::SubIOp::create(b, loc, l->val, r->val))
+                                : Value(arith::MulIOp::create(b, loc, l->val, r->val));
+          bool i32ok = mag <= 2147483647.0;
+          return I32Val{v, mag, i32ok, false};
+        }
+      }
+      return std::nullopt;
+    }
+  };
+
+  Node *makeNum(double d, uint32_t pos) {
+    if (d < 0) {
+      Node *u = ast.make(NodeType::UnaryExpression, pos);
+      u->str = "-";
+      u->flags |= kPrefix;
+      u->a = makeNum(-d, pos);
+      u->end = pos;
+      return u;
+    }
+    Node *l = ast.make(NodeType::Literal, pos);
+    l->op = uint8_t(LiteralKind::Number);
+    l->num = d;
+    l->end = pos;
+    return l;
+  }
+
+  Node *makeIdent(const std::string &name, uint32_t pos) {
+    Node *id = ast.make(NodeType::Identifier, pos);
+    id->str = name;
+    id->end = pos;
+    return id;
+  }
+
+  Node *makeBin(StringRef op, Node *a, Node *b, uint32_t pos) {
+    Node *n = ast.make(NodeType::BinaryExpression, pos);
+    n->str = op.str();
+    n->a = a;
+    n->b = b;
+    n->end = pos;
+    return n;
+  }
+
+  Node *makeImul(Node *a, Node *b, uint32_t pos) {
+    Node *m = ast.make(NodeType::MemberExpression, pos);
+    m->a = makeIdent("Math", pos);
+    m->b = makeIdent("imul", pos);
+    m->end = pos;
+    Node *c = ast.make(NodeType::CallExpression, pos);
+    c->a = m;
+    c->list = {a, b};
+    c->end = pos;
+    return c;
+  }
+
+  /// Raises a simplified MLIR arith i32 value back to an exact JS AST expression.
+  /// Returns {node, alreadyInt32, maxMag}.
+  std::tuple<Node *, bool, double> raiseArith(Value v, const std::vector<std::string> &argNames, bool coercedContext,
+                                              uint32_t pos) {
+    APInt c;
+    if (matchPattern(v, m_ConstantInt(&c))) {
+      int32_t k = int32_t(c.getSExtValue());
+      return {makeNum(double(k), pos), true, std::fabs(double(k))};
+    }
+    if (auto arg = dyn_cast<BlockArgument>(v)) {
+      Node *id = makeIdent(argNames[arg.getArgNumber()], pos);
+      if (coercedContext)
+        return {id, true, 2147483648.0};
+      return {makeBin("|", id, makeNum(0, pos), pos), true, 2147483648.0};
+    }
+    Operation *op = v.getDefiningOp();
+    if (auto x = dyn_cast<arith::XOrIOp>(op)) {
+      APInt k;
+      if (matchPattern(x.getRhs(), m_ConstantInt(&k)) && k.isAllOnes()) {
+        auto [a, _, __] = raiseArith(x.getLhs(), argNames, true, pos);
+        Node *u = ast.make(NodeType::UnaryExpression, pos);
+        u->str = "~";
+        u->flags |= kPrefix;
+        u->a = a;
+        u->end = pos;
+        return {u, true, 2147483648.0};
+      }
+      if (matchPattern(x.getLhs(), m_ConstantInt(&k)) && k.isAllOnes()) {
+        auto [a, _, __] = raiseArith(x.getRhs(), argNames, true, pos);
+        Node *u = ast.make(NodeType::UnaryExpression, pos);
+        u->str = "~";
+        u->flags |= kPrefix;
+        u->a = a;
+        u->end = pos;
+        return {u, true, 2147483648.0};
+      }
+      auto [a, _1, _2] = raiseArith(x.getLhs(), argNames, true, pos);
+      auto [b, _3, _4] = raiseArith(x.getRhs(), argNames, true, pos);
+      return {makeBin("^", a, b, pos), true, 2147483648.0};
+    }
+    if (isa<arith::AndIOp, arith::OrIOp, arith::ShLIOp, arith::ShRSIOp, arith::ShRUIOp>(op)) {
+      StringRef sym = isa<arith::AndIOp>(op)     ? "&"
+                      : isa<arith::OrIOp>(op)    ? "|"
+                      : isa<arith::ShLIOp>(op)   ? "<<"
+                      : isa<arith::ShRSIOp>(op)  ? ">>"
+                                                 : ">>>";
+      auto [a, _1, _2] = raiseArith(op->getOperand(0), argNames, true, pos);
+      auto [b, _3, _4] = raiseArith(op->getOperand(1), argNames, true, pos);
+      bool isI32 = !isa<arith::ShRUIOp>(op);
+      return {makeBin(sym, a, b, pos), isI32, isI32 ? 2147483648.0 : 4294967295.0};
+    }
+    if (isa<arith::AddIOp, arith::SubIOp>(op)) {
+      APInt k;
+      if (isa<arith::SubIOp>(op) && matchPattern(op->getOperand(0), m_ConstantInt(&k)) && k.isZero()) {
+        auto [b, _1, bm] = raiseArith(op->getOperand(1), argNames, false, pos);
+        Node *u = ast.make(NodeType::UnaryExpression, pos);
+        u->str = "-";
+        u->flags |= kPrefix;
+        u->a = b;
+        u->end = pos;
+        return {u, false, bm};
+      }
+      auto [a, _1, am] = raiseArith(op->getOperand(0), argNames, false, pos);
+      auto [b, _2, bm] = raiseArith(op->getOperand(1), argNames, false, pos);
+      if (am + bm >= kMaxExactInt) {
+        a = makeBin("|", a, makeNum(0, pos), pos);
+        b = makeBin("|", b, makeNum(0, pos), pos);
+        am = bm = 2147483648.0;
+      }
+      return {makeBin(isa<arith::AddIOp>(op) ? "+" : "-", a, b, pos), false, am + bm};
+    }
+    if (auto m = dyn_cast<arith::MulIOp>(op)) {
+      APInt k;
+      if (matchPattern(m.getLhs(), m_ConstantInt(&k)) && std::abs(k.getSExtValue()) <= 1024) {
+        auto [b, _1, bm] = raiseArith(m.getRhs(), argNames, false, pos);
+        double mag = std::fabs(double(k.getSExtValue())) * bm;
+        if (mag < kMaxExactInt)
+          return {makeBin("*", makeNum(double(k.getSExtValue()), pos), b, pos), false, mag};
+      }
+      if (matchPattern(m.getRhs(), m_ConstantInt(&k)) && std::abs(k.getSExtValue()) <= 1024) {
+        auto [a, _1, am] = raiseArith(m.getLhs(), argNames, false, pos);
+        double mag = std::fabs(double(k.getSExtValue())) * am;
+        if (mag < kMaxExactInt)
+          return {makeBin("*", a, makeNum(double(k.getSExtValue()), pos), pos), false, mag};
+      }
+      auto [a, _1, _2] = raiseArith(m.getLhs(), argNames, true, pos);
+      auto [b, _3, _4] = raiseArith(m.getRhs(), argNames, true, pos);
+      return {makeImul(a, b, pos), true, 2147483648.0};
+    }
+    return {nullptr, false, 0};
+  }
+
+  /// Tries to simplify an int32-coerced root expression with SiMBA.
+  Node *trySimplifyMBA(Node *n) {
+    bool isBitwiseRoot = (n->is(NodeType::BinaryExpression) &&
+                          (n->str == "|" || n->str == "&" || n->str == "^" || n->str == "<<" || n->str == ">>")) ||
+                         (n->is(NodeType::UnaryExpression) && n->str == "~");
+    if (!isBitwiseRoot)
+      return nullptr;
+    ModuleOp mod = ModuleOp::create(UnknownLoc::get(&ctx));
+    OpBuilder b(&ctx);
+    b.setInsertionPointToEnd(mod.getBody());
+    Type i32 = b.getI32Type();
+    auto fn = func::FuncOp::create(b, b.getUnknownLoc(), "mba", b.getFunctionType({}, {i32}));
+    Block *entry = fn.addEntryBlock();
+    b.setInsertionPointToEnd(entry);
+    BuilderState st{b, entry, *scopes, i32};
+    auto res = st.lower(n, /*coerced=*/true);
+    if (!res || !res->isInt32 || st.argNames.empty() || !st.hasArith || !st.hasBitwise || st.ops < 4) {
+      mod->erase();
+      return nullptr;
+    }
+    func::ReturnOp::create(b, b.getUnknownLoc(), res->val);
+    SmallVector<Type> argTypes(entry->getNumArguments(), i32);
+    fn.setFunctionType(b.getFunctionType(argTypes, {i32}));
+
+    mba::SimplifyOptions mo;
+    mo.requireProof = true;
+    mo.minNodes = 5;
+    mba::SimplifyStats ms;
+    PassManager pm(&ctx);
+    pm.addNestedPass<func::FuncOp>(mba::createSimplifyMBAPass(mo, &ms));
+    pm.addPass(createCSEPass());
+    pm.addPass(createCanonicalizerPass());
+    Node *out = nullptr;
+    if (succeeded(pm.run(mod)) && ms.simplified > 0) {
+      Value ret = cast<func::ReturnOp>(entry->getTerminator()).getOperand(0);
+      auto [raised, alreadyI32, _] = raiseArith(ret, st.argNames, false, n->start);
+      if (raised) {
+        if (!alreadyI32)
+          raised = makeBin("|", raised, makeNum(0, n->start), n->start);
+        raised->start = n->start;
+        raised->end = n->end;
+        out = raised;
+        ++stats.mbaSimplified;
+      }
+    }
+    mod->erase();
+    return out;
+  }
+
+  /// Tries to prove a comparison over int32/uint32 expressions constant via Z3.
+  Node *tryProveOpaque(Node *n) {
+    if (!n->is(NodeType::BinaryExpression))
+      return nullptr;
+    StringRef op = n->str;
+    if (op != "===" && op != "!==" && op != "==" && op != "!=" && op != "<" && op != "<=" && op != ">" && op != ">=")
+      return nullptr;
+    ModuleOp mod = ModuleOp::create(UnknownLoc::get(&ctx));
+    OpBuilder b(&ctx);
+    b.setInsertionPointToEnd(mod.getBody());
+    Type i32 = b.getI32Type();
+    auto fn = func::FuncOp::create(b, b.getUnknownLoc(), "opaque", b.getFunctionType({}, {b.getI1Type()}));
+    Block *entry = fn.addEntryBlock();
+    b.setInsertionPointToEnd(entry);
+    BuilderState st{b, entry, *scopes, i32};
+    auto l = st.lower(n->a, /*coerced=*/false);
+    auto r = st.lower(n->b, /*coerced=*/false);
+    if (!l || !r || st.argNames.empty()) {
+      mod->erase();
+      return nullptr;
+    }
+    bool signedCmp = l->isInt32 && r->isInt32;
+    bool unsignedCmp = l->isUint32 && r->isUint32;
+    if (!signedCmp && !unsignedCmp) {
+      mod->erase();
+      return nullptr;
+    }
+    arith::CmpIPredicate pred;
+    if (op == "===" || op == "==")
+      pred = arith::CmpIPredicate::eq;
+    else if (op == "!==" || op == "!=")
+      pred = arith::CmpIPredicate::ne;
+    else if (op == "<")
+      pred = signedCmp ? arith::CmpIPredicate::slt : arith::CmpIPredicate::ult;
+    else if (op == "<=")
+      pred = signedCmp ? arith::CmpIPredicate::sle : arith::CmpIPredicate::ule;
+    else if (op == ">")
+      pred = signedCmp ? arith::CmpIPredicate::sgt : arith::CmpIPredicate::ugt;
+    else
+      pred = signedCmp ? arith::CmpIPredicate::sge : arith::CmpIPredicate::uge;
+    Value cmp = arith::CmpIOp::create(b, b.getUnknownLoc(), pred, l->val, r->val);
+    func::ReturnOp::create(b, b.getUnknownLoc(), cmp);
+    SmallVector<Type> argTypes(entry->getNumArguments(), i32);
+    fn.setFunctionType(b.getFunctionType(argTypes, {b.getI1Type()}));
+
+    Node *out = nullptr;
+    if (auto proved = mba::proveConstantCondition(cmp)) {
+      Node *lit = ast.make(NodeType::Literal, n->start);
+      lit->op = uint8_t(LiteralKind::Boolean);
+      lit->num = *proved ? 1 : 0;
+      lit->str = *proved ? "true" : "false";
+      lit->end = n->end;
+      out = lit;
+      ++stats.opaqueProved;
+    }
+    mod->erase();
+    return out;
+  }
+
+  void visit(Node *&n) {
+    if (!n)
+      return;
+    if (n->is(NodeType::IfStatement) && n->a && !n->a->is(NodeType::Literal)) {
+      if (Node *p = tryProveOpaque(n->a)) {
+        n->a = p;
+        changed = true;
+      } else {
+        // Also prove pure int32 truthiness tests like `if (x & ~x)`
+        ModuleOp mod = ModuleOp::create(UnknownLoc::get(&ctx));
+        OpBuilder b(&ctx);
+        b.setInsertionPointToEnd(mod.getBody());
+        Type i32 = b.getI32Type();
+        auto fn = func::FuncOp::create(b, b.getUnknownLoc(), "opaque_if", b.getFunctionType({}, {b.getI1Type()}));
+        Block *entry = fn.addEntryBlock();
+        b.setInsertionPointToEnd(entry);
+        BuilderState st{b, entry, *scopes, i32};
+        auto v = st.lower(n->a, /*coerced=*/false);
+        if (v && (v->isInt32 || v->isUint32) && !st.argNames.empty()) {
+          Value cmp = arith::CmpIOp::create(b, b.getUnknownLoc(), arith::CmpIPredicate::ne, v->val, st.c32(0));
+          func::ReturnOp::create(b, b.getUnknownLoc(), cmp);
+          SmallVector<Type> argTypes(entry->getNumArguments(), i32);
+          fn.setFunctionType(b.getFunctionType(argTypes, {b.getI1Type()}));
+          if (auto proved = mba::proveConstantCondition(cmp)) {
+            Node *lit = ast.make(NodeType::Literal, n->a->start);
+            lit->op = uint8_t(LiteralKind::Boolean);
+            lit->num = *proved ? 1 : 0;
+            lit->str = *proved ? "true" : "false";
+            lit->end = n->a->end;
+            n->a = lit;
+            ++stats.opaqueProved;
+            changed = true;
+          }
+        }
+        mod->erase();
+      }
+    }
+    if (Node *p = tryProveOpaque(n)) {
+      n = p;
+      changed = true;
+      return;
+    }
+    if (Node *m = trySimplifyMBA(n)) {
+      n = m;
+      changed = true;
+      return;
+    }
+    forEachSlot(n, [&](Node *&c) { visit(c); });
+  }
+};
+
+} // namespace
+#endif
+
+//===----------------------------------------------------------------------===//
+// Unpacking: eval, new Function, setTimeout (J3)
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+/// Imports `n` from `sub` into `dst`, shifting all source offsets by `base`
+/// (after appending `sub.source` to `dst.source`).
+Node *importTree(AST &dst, const Node *n, uint32_t base) {
+  if (!n)
+    return nullptr;
+  Node *copy = dst.make(n->type, n->start + base);
+  copy->op = n->op;
+  copy->flags = n->flags;
+  copy->end = n->end + base;
+  copy->str = n->str;
+  copy->ustr = n->ustr;
+  copy->num = n->num;
+  copy->a = importTree(dst, n->a, base);
+  copy->b = importTree(dst, n->b, base);
+  copy->c = importTree(dst, n->c, base);
+  copy->d = importTree(dst, n->d, base);
+  copy->list.reserve(n->list.size());
+  for (const Node *c : n->list)
+    copy->list.push_back(importTree(dst, c, base));
+  copy->list2.reserve(n->list2.size());
+  for (const Node *c : n->list2)
+    copy->list2.push_back(importTree(dst, c, base));
+  return copy;
+}
+
+class Unpacker {
+public:
+  Unpacker(AST &ast, DeobfuscateStats &stats) : ast(ast), stats(stats) {}
+
+  bool run() {
+    scopes = analyzeScopes(ast);
+    changed = false;
+    runWithLargeStack([&] {
+      for (Node *&s : ast.root->list)
+        s = visitStmt(s, /*enclosingScope=*/&scopes->scopes.front(), /*inStrict=*/false);
+      Folder::spliceSynthetic(ast.root->list);
+    });
+    return changed;
+  }
+
+private:
+  AST &ast;
+  DeobfuscateStats &stats;
+  std::unique_ptr<ScopeInfo> scopes;
+  bool changed = false;
+
+  /// Whether `expr` uses only its own local bindings and built-in globals.
+  bool isSelfContained(const Node *expr) const {
+    bool ok = true;
+    std::function<void(const Node *)> check = [&](const Node *n) {
+      if (!ok || !n)
+        return;
+      if (n->is(NodeType::ThisExpression) || n->is(NodeType::Super) || n->is(NodeType::YieldExpression) ||
+          n->is(NodeType::AwaitExpression) || n->is(NodeType::ImportExpression) || n->is(NodeType::MetaProperty)) {
+        ok = false;
+        return;
+      }
+      forEachChild(n, [&](Node *c) { check(c); });
+    };
+    check(expr);
+    if (!ok)
+      return false;
+    identifiersIn(*scopes, expr, [&](const Node *id) {
+      if (!ok)
+        return;
+      const Binding *b = scopes->bindingOf(id);
+      if (!b) {
+        if (!Interpreter::isBuiltinGlobal(id->str))
+          ok = false;
+        return;
+      }
+      // Binding must be declared inside `expr`
+      if (b->decls.empty() || b->decls.front()->start < expr->start || b->decls.front()->end > expr->end)
+        ok = false;
+    });
+    return ok;
+  }
+
+  /// Evaluates a self-contained expression to a string in the sandboxed interpreter.
+  std::optional<std::string> evalToString(const Node *expr) {
+    if (!expr || !isSelfContained(expr))
+      return std::nullopt;
+    if (expr->is(NodeType::Literal) && expr->literalKind() == LiteralKind::String)
+      return toUTF8(expr->ustr);
+    Interpreter interp(ast, *scopes);
+    auto v = interp.evaluate(expr);
+    if (!v) {
+      llvm::consumeError(v.takeError());
+      return std::nullopt;
+    }
+    if (v->kind != JsValue::String)
+      return std::nullopt;
+    return toUTF8(v->string);
+  }
+
+  /// Whether any global referenced by `sub` is shadowed by a local binding in `scope`.
+  static bool shadowedIn(const ScopeInfo &subScopes, const Scope *scope) {
+    for (const Node *g : subScopes.globals()) {
+      for (const Scope *s = scope; s && s->kind != Scope::Global; s = s->parent)
+        if (s->bindings.count(g->str))
+          return true;
+    }
+    return false;
+  }
+
+  static bool hasTopLevelThis(const Node *n) {
+    if (!n)
+      return false;
+    if (n->is(NodeType::ThisExpression))
+      return true;
+    if (n->is(NodeType::FunctionDeclaration) || n->is(NodeType::FunctionExpression) ||
+        n->is(NodeType::ClassDeclaration) || n->is(NodeType::ClassExpression))
+      return false;
+    bool found = false;
+    forEachChild(n, [&](Node *c) { found |= hasTopLevelThis(c); });
+    return found;
+  }
+
+  static bool isStrictBody(const std::vector<Node *> &stmts) {
+    for (const Node *s : stmts) {
+      if (s->is(NodeType::ExpressionStatement) && s->has(kDirective)) {
+        if (s->str == "use strict")
+          return true;
+      } else {
+        break;
+      }
+    }
+    return false;
+  }
+
+  const Scope *scopeForNode(const Node *n, const Scope *fallback) const {
+    for (const Scope &s : scopes->scopes)
+      if (s.node == n)
+        return &s;
+    return fallback;
+  }
+
+  Node *appendAndImport(const AST &sub, const Node *root) {
+    if (ast.source.empty() || ast.source.back() != '\n')
+      ast.source.push_back('\n');
+    uint32_t base = uint32_t(ast.source.size());
+    ast.source += sub.source;
+    return importTree(ast, root, base);
+  }
+
+  Node *visitStmt(Node *n, const Scope *scope, bool strict) {
+    if (!n)
+      return nullptr;
+    if (n->is(NodeType::ExpressionStatement) && !n->has(kDirective)) {
+      // Direct `eval(expr);` in statement position
+      if (n->a->is(NodeType::CallExpression) && !n->a->has(kOptional) && n->a->a->is(NodeType::Identifier) &&
+          n->a->a->str == "eval" && !scopes->bindingOf(n->a->a) && n->a->list.size() == 1 &&
+          !n->a->list[0]->is(NodeType::SpreadElement)) {
+        if (auto code = evalToString(n->a->list[0])) {
+          if (code->size() <= (4u << 20)) {
+            ParseOptions po;
+            po.module = false;
+            auto parsed = parse(*code, po);
+            if (parsed) {
+              Node *prog = appendAndImport(**parsed, (*parsed)->root);
+              Node *block = ast.make(NodeType::BlockStatement, prog->start);
+              block->end = prog->end;
+              block->list = std::move(prog->list);
+              // Splicing into enclosing block is safe if there are no top-level
+              // lexical declarations (let/const/class) or strict directive mismatch.
+              if (!Folder::declaresLexically(block) && !isStrictBody(block->list))
+                block->flags |= kSynthetic;
+              ++stats.unpacked;
+              changed = true;
+              return block;
+            }
+            llvm::consumeError(parsed.takeError());
+          }
+        }
+      }
+    }
+    return visitNode(n, scope, strict);
+  }
+
+  Node *visitNode(Node *n, const Scope *scope, bool strict) {
+    if (!n)
+      return nullptr;
+    const Scope *childScope = scopeForNode(n, scope);
+    bool childStrict = strict;
+    if (n->is(NodeType::ClassDeclaration) || n->is(NodeType::ClassExpression))
+      childStrict = true;
+    else if ((n->is(NodeType::FunctionDeclaration) || n->is(NodeType::FunctionExpression) ||
+              n->is(NodeType::ArrowFunctionExpression)) &&
+             !n->has(kExpression) && n->d && isStrictBody(n->d->list))
+      childStrict = true;
+    else if (n->is(NodeType::Program) && (ast.root->str == "module" || isStrictBody(n->list)))
+      childStrict = true;
+
+    // Recurse into children first (bottom-up)
+    auto visitSlot = [&](Node *&c, bool stmtList) {
+      if (c)
+        c = stmtList ? visitStmt(c, childScope, childStrict) : visitNode(c, childScope, childStrict);
+    };
+    bool isStmtList = n->is(NodeType::Program) || n->is(NodeType::BlockStatement) || n->is(NodeType::SwitchCase) ||
+                      n->is(NodeType::StaticBlock);
+    visitSlot(n->a, false);
+    visitSlot(n->b, n->is(NodeType::IfStatement));
+    visitSlot(n->c, n->is(NodeType::IfStatement));
+    visitSlot(n->d, n->is(NodeType::WhileStatement) || n->is(NodeType::DoWhileStatement) ||
+                        n->is(NodeType::ForStatement) || n->is(NodeType::ForInStatement) ||
+                        n->is(NodeType::ForOfStatement) || n->is(NodeType::LabeledStatement) ||
+                        n->is(NodeType::WithStatement));
+    for (Node *&c : n->list)
+      visitSlot(c, isStmtList);
+    for (Node *&c : n->list2)
+      visitSlot(c, false);
+    if (isStmtList)
+      Folder::spliceSynthetic(n->list);
+
+    // 1. Expression-position `eval(expr)` -> single expression
+    if (n->is(NodeType::CallExpression) && !n->has(kOptional) && n->a->is(NodeType::Identifier) &&
+        n->a->str == "eval" && !scopes->bindingOf(n->a) && n->list.size() == 1 &&
+        !n->list[0]->is(NodeType::SpreadElement)) {
+      if (auto code = evalToString(n->list[0])) {
+        if (code->size() <= (1u << 20)) {
+          ParseOptions po;
+          po.module = false;
+          auto parsed = parse(*code, po);
+          if (parsed) {
+            Node *r = (*parsed)->root;
+            if (r->list.size() == 1 && r->list[0]->is(NodeType::ExpressionStatement) && !r->list[0]->has(kDirective)) {
+              Node *expr = appendAndImport(**parsed, r->list[0]->a);
+              ++stats.unpacked;
+              changed = true;
+              return expr;
+            }
+          } else {
+            llvm::consumeError(parsed.takeError());
+          }
+        }
+      }
+    }
+
+    // 2. `new Function(p1, ..., body)` or `Function(p1, ..., body)`
+    if ((n->is(NodeType::NewExpression) || (n->is(NodeType::CallExpression) && !n->has(kOptional))) &&
+        n->a->is(NodeType::Identifier) && n->a->str == "Function" && !scopes->bindingOf(n->a) && !n->list.empty() &&
+        llvm::none_of(n->list, [](const Node *a) { return a->is(NodeType::SpreadElement); })) {
+      std::vector<std::string> parts;
+      bool allStr = true;
+      for (const Node *a : n->list) {
+        if (auto s = evalToString(a))
+          parts.push_back(std::move(*s));
+        else {
+          allStr = false;
+          break;
+        }
+      }
+      if (allStr) {
+        std::string body = parts.back();
+        // Leave global-this probes (`{}.constructor("return this")`) intact.
+        if (body.find("return this") == std::string::npos && body.size() <= (4u << 20)) {
+          std::string params;
+          for (size_t i = 0; i + 1 < parts.size(); ++i) {
+            if (i)
+              params += ", ";
+            params += parts[i];
+          }
+          std::string src = "(function(" + params + ") {\n" + body + "\n})";
+          ParseOptions po;
+          po.module = false;
+          auto parsed = parse(src, po);
+          if (parsed) {
+            Node *r = (*parsed)->root;
+            if (r->list.size() == 1 && r->list[0]->is(NodeType::ExpressionStatement) &&
+                r->list[0]->a->is(NodeType::FunctionExpression)) {
+              auto subScopes = analyzeScopes(**parsed);
+              Node *fnExpr = r->list[0]->a;
+              if (!shadowedIn(*subScopes, childScope) && !(childStrict && hasTopLevelThis(fnExpr->d))) {
+                Node *imported = appendAndImport(**parsed, fnExpr);
+                ++stats.unpacked;
+                changed = true;
+                return imported;
+              }
+            }
+          } else {
+            llvm::consumeError(parsed.takeError());
+          }
+        }
+      }
+    }
+
+    // 3. `setTimeout(codeStr, ...)` / `setInterval(codeStr, ...)` -> `setTimeout(function() { code }, ...)`
+    if (n->is(NodeType::CallExpression) && !n->has(kOptional) && n->a->is(NodeType::Identifier) &&
+        (n->a->str == "setTimeout" || n->a->str == "setInterval") && !scopes->bindingOf(n->a) && !n->list.empty() &&
+        !n->list[0]->is(NodeType::SpreadElement)) {
+      if (auto code = evalToString(n->list[0])) {
+        if (code->size() <= (1u << 20)) {
+          std::string src = "(function() {\n" + *code + "\n})";
+          ParseOptions po;
+          po.module = false;
+          auto parsed = parse(src, po);
+          if (parsed) {
+            Node *r = (*parsed)->root;
+            if (r->list.size() == 1 && r->list[0]->is(NodeType::ExpressionStatement) &&
+                r->list[0]->a->is(NodeType::FunctionExpression)) {
+              auto subScopes = analyzeScopes(**parsed);
+              Node *fnExpr = r->list[0]->a;
+              if (!shadowedIn(*subScopes, childScope) && !(childStrict && hasTopLevelThis(fnExpr->d))) {
+                n->list[0] = appendAndImport(**parsed, fnExpr);
+                ++stats.unpacked;
+                changed = true;
+              }
+            }
+          } else {
+            llvm::consumeError(parsed.takeError());
+          }
+        }
+      }
+    }
+
+    return n;
+  }
+};
+
+} // namespace
+
 DeobfuscateStats kraftwerk::js::deobfuscate(AST &ast, const DeobfuscateOptions &opts, std::string *irDump) {
   DeobfuscateStats stats;
-  if (opts.strings) // the interpreter recurses: on the large stack
-    runWithLargeStack([&] { StringArrayDecoder(ast, stats).run(); });
-  // Proxies feed the unflattener (the order string is a proxy property);
-  // repeat while something changes.
-  for (int round = 0; round < 8; ++round) {
-    bool changed = false;
-    if (opts.proxies)
-      changed |= ProxyInliner(ast, stats).run();
-    if (opts.unflatten) {
-      // the loop test (!![]) and the order string need folding first
+  bool dumpedIR = false;
+  for (int unpackRound = 0; unpackRound < 6; ++unpackRound) {
+    if (opts.strings) { // the interpreter recurses: on the large stack
+      DeobfuscateStats strScratch;
+      runWithLargeStack([&] { StringArrayDecoder(ast, strScratch).run(); });
+      stats.decoded += strScratch.decoded;
+      stats.decoders += strScratch.decoders;
+      stats.machineryRemoved |= strScratch.machineryRemoved;
+      if (unpackRound == 0 && stats.decodeNote.empty())
+        stats.decodeNote = strScratch.decodeNote;
+    }
+    // Folding feeds proxies (split strings inside proxy objects), proxies feed
+    // folding (dead-code injection), unflattening, and protection recognisers;
+    // repeat while something changes.
+    for (int round = 0; round < 16; ++round) {
+      bool changed = false;
       if (opts.fold) {
         DeobfuscateStats scratch;
         DeobfuscateOptions foldOnly;
         foldOnly.normalizeLiterals = false;
         auto sc = analyzeScopes(ast);
-        Folder f(ast, *sc, foldOnly, scratch, nullptr);
+        std::string *dump = (!dumpedIR && irDump) ? irDump : nullptr;
+        dumpedIR |= (dump != nullptr);
+        Folder f(ast, *sc, foldOnly, scratch, dump);
         runWithLargeStack([&] {
           for (Node *&s : ast.root->list)
             s = f.visit(s);
           Folder::spliceSynthetic(ast.root->list);
         });
         stats.deadBranches += scratch.deadBranches;
+        stats.folded += scratch.folded;
+        if (scratch.folded || scratch.deadBranches)
+          changed = true;
       }
-      changed |= Unflattener(ast, stats).run();
+      if (opts.proxies)
+        changed |= ProxyInliner(ast, stats).run();
+      if (opts.unflatten)
+        changed |= Unflattener(ast, stats).run();
+      if (opts.protections)
+        changed |= ProtectionRemover(ast, stats).run();
+#ifdef KRAFTWERK_HAVE_SIMBA
+      if (opts.mba)
+        changed |= Int32Bridge(ast, stats).run();
+#endif
+      if (!changed)
+        break;
     }
-    if (!changed)
+    if (!opts.unpack || !Unpacker(ast, stats).run())
       break;
   }
   auto scopes = analyzeScopes(ast);
-  Folder f(ast, *scopes, opts, stats, irDump);
+  Folder f(ast, *scopes, opts, stats, dumpedIR ? nullptr : irDump);
   {
     size_t numbers = 0, hex = 0;
     std::function<void(const Node *)> count = [&](const Node *n) {

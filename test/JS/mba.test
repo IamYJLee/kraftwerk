@@ -1,0 +1,26 @@
+# int32 bridge to arith (J4): SiMBA simplifies int32 MBA expressions and Z3
+# proves int32 opaque predicates, preserving exact JavaScript semantics even
+# for strings, floats, NaN, undefined, and INT32 boundary values.
+# REQUIRES: simba, node
+# RUN: kraftwerk-js %s.js --deobfuscate --deobfuscate-stats 2> %t.stats > %t.out.js
+# RUN: FileCheck %s < %t.out.js
+# RUN: FileCheck %s --check-prefix=STATS < %t.stats
+# RUN: node %S/../../utils/js-run.js %s.js > %t.before
+# RUN: node %S/../../utils/js-run.js %t.out.js > %t.after
+# RUN: diff %t.before %t.after
+#
+# STATS: 3 MBA simplified, 2 opaque predicates proved
+# CHECK: function mbaAdd(a, b) {
+# CHECK-NEXT: return (a | 0) + (b | 0) | 0;
+# CHECK: function mbaXor(a, b) {
+# CHECK-NEXT: return a ^ b;
+# CHECK: function mbaZero(x, y) {
+# CHECK-NEXT: return 0;
+# CHECK: function opaqueEven(x) {
+# CHECK-NEXT: return 1;
+# CHECK: function opaqueZero(x) {
+# CHECK-NEXT: return 'live';
+# CHECK: function notOpaque(x) {
+# CHECK-NEXT: if ((x & 1) === 0)
+# CHECK: function overflowNotProved(x) {
+# CHECK-NEXT: if (((x | 0) * ((x | 0) + 1) & 1) === 0)

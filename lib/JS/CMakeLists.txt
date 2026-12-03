@@ -15,6 +15,10 @@ else()
 endif()
 
 # The passes over the js dialect (MLIR); the front end above stays free of it.
+set(_js_mba_libs)
+if(KRAFTWERK_HAVE_SIMBA)
+  set(_js_mba_libs KraftwerkMBA)
+endif()
 add_llvm_library(KraftwerkJSDeobfuscate PARTIAL_SOURCES_INTENDED
   Deobfuscate.cpp
 
@@ -24,7 +28,11 @@ add_llvm_library(KraftwerkJSDeobfuscate PARTIAL_SOURCES_INTENDED
   LINK_LIBS
   KraftwerkJS
   KraftwerkJSDialect
+  MLIRArithDialect
   MLIRIR
   MLIRFuncDialect
+  MLIRPass
+  MLIRTransforms
   MLIRTransformUtils
+  ${_js_mba_libs}
   )
