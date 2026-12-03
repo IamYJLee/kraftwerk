@@ -1,6 +1,6 @@
 # VM devirtualization: the `vm` dialect (design, with a sample)
 
-Status: design. The sample and its tests exist; the dialect does not yet.
+Status: first cut implemented (see "Status" below); the pipeline after it is the design.
 
 - Sample: `test/Inputs/vm/vm.c`, a stack VM with the parts of a virtualizing
   protector: a context (virtual stack, its pointer, the arguments), a virtual
@@ -11,7 +11,8 @@ Status: design. The sample and its tests exist; the dialect does not yet.
   `--resolve` (difftest against Unicorn on random bytecode); `vm_run` is a
   loop over a resolved handler switch and `vm_mix` a call into it.
 - `test/Lift/vm-devirt.test`: the goal, now passing. Devirtualized, `vm_mix` is
-  `(x * 3 + y) ^ 0x55`: no loop, no switch, no call into `vm_run`.
+  `(x * 3 + y) ^ 0x55` and `vm_keyed` is `((x - y) << 4) ^ (x * y) + 1`: no
+  loop, no switch, no call into the interpreter.
 
 ## Status (implemented, first cut)
 
@@ -29,18 +30,39 @@ Status: design. The sample and its tests exist; the dialect does not yet.
   emitted after it. Anything inexact refuses with a reason (branch on input
   data, stack address escaping to non-stack memory, unwritten stack bytes,
   indirect calls, budget).
+- Writable globals: stores to constant addresses outside the stack are
+  emitted (the side effect stays) and remembered byte by byte, so bytecode a
+  run-once initializer decrypted into a global reads back as constants. If
+  the exact evaluation fails, it runs again with **stated assumptions**:
+  writable bytes read before any store wrote them hold their initial image
+  value. Every such byte is listed (`DevirtualizeStats::assumptions`, the
+  note "devirtualized assuming writable memory held its initial value at
+  entry: [ADDR, N bytes] = VALUE", the function attribute
+  `kraftwerk.vm.assumes`, and a line of `kraftwerk-difftest`). A store
+  through an unknown address ends both the remembered bytes and the
+  assumptions. With `--snapshot` the image is a dump, so "initial" means the
+  dumped state.
+- `vm.insn` marks dispatches through a table indexed by a fetched byte.
+  `opcode` is that byte as fetched (before decoding, for encrypted
+  bytecode). A handler the compiler moved out of the table into a compare
+  (vm_keyed's SHL) has no `vm.insn` of its own: its code follows the
+  previous one.
 - Wiring: `LiftRequest::devirtualize`; `"devirtualize": true` in the lift tool
   and `/api/lift`; the Studio toolbar's "devirt" checkbox (`?devirt=1`);
   `kraftwerk-difftest --devirtualize`. The outcome is a Diagnostics note.
 - `test/Lift/vm-devirt.test`: vm_mix becomes `(rdi * 3 + rsi) ^ 0x55`, the
   trace is the 8-instruction program with muli/addi/xori interleaved, and the
-  difftest passes 200 trials. vm_keyed is refused: its bytecode is decrypted
-  by a run-once initializer guarded by a writable global.
+  difftest passes 200 trials. vm_keyed (bytecode decrypted by a run-once
+  initializer behind the writable flag `keyed_ready`, then a rolling-key
+  interpreter) devirtualizes under one assumption, `keyed_ready` = 0 at
+  entry; its difftest passes too (every trial starts from the initial
+  state).
 
-Next: writable-global state (as an assumption the output states), handler
-summaries so long programs need not re-evaluate handler bodies, branches on
-user data inside the program (fork the trace into `vm` regions), and the
-protected AArch64 dispatcher once an emulator supplies the table state.
+Next: handler summaries so long programs need not re-evaluate handler
+bodies, branches on user data inside the program (fork the trace into `vm`
+regions), dispatches that are compares rather than tables (follow the
+fetched byte), and the protected AArch64 dispatcher once an emulator
+supplies the table state.
 
 ## Pipeline
 

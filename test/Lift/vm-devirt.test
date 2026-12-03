@@ -38,11 +38,37 @@
 # DIFF: PASS vm_mix
 
 # vm_keyed decrypts its bytecode in a run-once initializer guarded by a
-# writable global: what it runs depends on state the evaluation does not
-# assume, so it is left as it was (with the reason).
+# writable global (keyed_ready), then runs a second interpreter whose fetch
+# decodes each byte with a rolling key. Exactly, the guard is a branch on
+# memory the evaluation does not know; assuming writable memory held its
+# initial value at entry (keyed_ready = 0, a byte after compilation, stated in the note, and the only
+# assumption: the decrypted bytecode is read after the initializer wrote
+# it), it evaluates through the initializer and the keyed interpreter. The
+# initializer's stores stay (17 bytecode bytes and the flag), so a second
+# call finds the same state. The program has 11 instructions; the compiler
+# moved SHL out of the jump table into a compare, so 10 go through the table
+# dispatch and become vm.insn (SHL's code follows the one before it). The
+# recorded opcodes are the encrypted bytes as fetched.
 # RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_keyed","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=KEYED
-# KEYED: ; not devirtualized: a branch on input data
-# KEYED: vm_run_keyed(
+# KEYED: ; devirtualized: 10 virtual instructions in 1 interpreter run(s)
+# KEYED: ; devirtualized assuming writable memory held its initial value at entry: [{{0x[0-9a-f]+}}, 1 byte] = 0x00
+# KEYED: uint64_t vm_keyed(
+# KEYED-NOT: vm_run_keyed
+# KEYED-NOT: for (
+# KEYED-NOT: switch
+# KEYED: return (((rdi - rsi) << 4) ^ (rsi * rdi)) + 1;
+
+# The IR records the assumption on the function.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_keyed","view":"mach","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=KEYED-IR
+# KEYED-IR: kraftwerk.vm.assumes = ["[{{0x[0-9a-f]+}}, 1 byte] = 0x00"]
+# KEYED-IR: vm.enter
+
+# The difftest runs every trial from the program's initial state, which is
+# what the assumption says.
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --trials=200 --func=vm_keyed 2>&1 | FileCheck %s --check-prefix=KEYED-DIFF
+# KEYED-DIFF: vm_keyed: devirtualized, 10 virtual instructions
+# KEYED-DIFF: vm_keyed: assuming [{{0x[0-9a-f]+}}, 1 byte] = 0x00 at entry
+# KEYED-DIFF: PASS vm_keyed
 
 # The interpreter itself has no fixed program (its bytecode is an argument):
 # the note says so and points at its callers.

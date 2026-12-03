@@ -28,6 +28,16 @@
 // stack address used as data or stored elsewhere, a read of stack bytes no
 // store wrote, an indirect jump or call, system calls, the budget.
 //
+// Writable globals: stores to constant addresses outside the stack are
+// emitted (the side effect stays) and remembered byte by byte, so a later
+// load of those bytes is the stored value (bytecode a run-once initializer
+// decrypted into a global). A load of writable bytes no store wrote reads
+// the memory token, unless the evaluation runs with assumptions: then such
+// bytes hold their initial value from the image, and each one is recorded
+// (`DevirtualizeStats::assumptions`) and stated with the result. Assumptions
+// are only tried when the exact evaluation fails, and stop as soon as a
+// store through an unknown address could have changed a global.
+//
 //===----------------------------------------------------------------------===//
 
 #include "kraftwerk/VM/Devirtualize.h"
@@ -47,6 +57,7 @@
 #include "llvm/Support/FormatVariadic.h"
 
 #include <map>
+#include <vector>
 
 using namespace mlir;
 using namespace kraftwerk;
@@ -76,7 +87,9 @@ struct Byte {
   unsigned idx = 0;
 };
 struct Memory {
-  std::map<int64_t, Byte> bytes;
+  std::map<int64_t, Byte> bytes;    // the stack: entry sp + offset
+  std::map<uint64_t, Byte> globals; // stored at constant addresses
+  bool unknownStore = false;        // a store through an unknown address
   Value token;
 };
 using MemoryPtr = std::shared_ptr<const Memory>;
@@ -100,8 +113,8 @@ struct Failure {
 class Evaluator {
 public:
   Evaluator(const BinaryImage &image, const DevirtualizeOptions &opts,
-            DevirtualizeStats &stats, OpBuilder &b)
-      : image(image), opts(opts), stats(stats), b(b),
+            DevirtualizeStats &stats, OpBuilder &b, bool assume)
+      : image(image), opts(opts), stats(stats), b(b), assume(assume),
         callees(ModuleOp::create(b.getUnknownLoc())) {}
 
   /// Evaluates `f` from its entry with `args`; the returned state.
@@ -190,6 +203,7 @@ private:
   const DevirtualizeOptions &opts;
   DevirtualizeStats &stats;
   OpBuilder &b;
+  bool assume; // writable bytes not yet written hold their image value
   OwningOpRef<ModuleOp> callees;
   std::map<uint64_t, func::FuncOp> lifted;
   // The last byte fetched from read-only memory (the opcode before a
@@ -287,14 +301,11 @@ private:
         return fail("a load through an untracked address", &op), false;
       if (auto a = constOf(addr)) {
         uint64_t at = a->getZExtValue();
-        ArrayRef<uint8_t> bytes = image.readOnlyBytes(at, w / 8);
-        if (bytes.size() == w / 8) {
-          APInt v(w, 0);
-          for (unsigned i = 0; i < w / 8; ++i)
-            v.insertBits(APInt(8, bytes[i]), 8 * i);
-          if (w == 8)
-            lastFetch = {at, v.getZExtValue()};
-          env[ld.getResult()] = LV::val(constant(v, loc));
+        if (auto v = readGlobal(*mem.mem, at, w / 8, ld.getType(), loc)) {
+          APInt k;
+          if (w == 8 && matchPattern(v->v, m_ConstantInt(&k)))
+            lastFetch = {at, k.getZExtValue()};
+          env[ld.getResult()] = *v;
           return true;
         }
       }
@@ -324,6 +335,15 @@ private:
                                       : Byte{};
       } else if (addr.kind == LV::Val) {
         next->token = mach::StoreOp::create(b, loc, next->token.getType(), val.v, next->token, addr.v);
+        if (auto a = constOf(addr)) {
+          for (unsigned i = 0; i < w / 8; ++i)
+            next->globals[a->getZExtValue() + i] = Byte{val.v, std::nullopt, i};
+        } else {
+          // It may have written any global: what was stored is no longer
+          // known, and initial values can no longer be assumed.
+          next->globals.clear();
+          next->unknownStore = true;
+        }
       } else {
         return fail("a store through an untracked address", &op), false;
       }
@@ -454,7 +474,6 @@ private:
   /// the stores left there (slices of them, concatenated low bytes first).
   std::optional<LV> readStack(const Memory &m, int64_t off, unsigned n,
                               Type type, Location loc, Operation *at) {
-    SmallVector<std::pair<Value, unsigned>> bytes;
     SmallVector<Byte> raw;
     for (unsigned i = 0; i < n; ++i) {
       auto it = m.bytes.find(off + int64_t(i));
@@ -464,8 +483,59 @@ private:
                         .str(),
                     at);
       raw.push_back(it->second);
-      bytes.push_back({it->second.v, it->second.idx});
     }
+    return compose(raw, type, loc);
+  }
+
+  /// `n` bytes at the constant address `at` outside the stack, if known:
+  /// read-only image bytes, bytes a store left there, or (with assumptions)
+  /// writable image bytes no store wrote yet. Else nullopt: the caller
+  /// emits a load from the memory token, which every store went to.
+  std::optional<LV> readGlobal(const Memory &m, uint64_t at, unsigned n,
+                               Type type, Location loc) {
+    bool stored = false;
+    for (unsigned i = 0; i < n && !stored; ++i)
+      stored = m.globals.count(at + i);
+    if (!stored) {
+      ArrayRef<uint8_t> ro = image.readOnlyBytes(at, n);
+      if (ro.size() == n) {
+        APInt v(n * 8, 0);
+        for (unsigned i = 0; i < n; ++i)
+          v.insertBits(APInt(8, ro[i]), 8 * i);
+        return LV::val(constant(v, loc));
+      }
+    }
+    SmallVector<Byte> raw;
+    SmallVector<std::pair<uint64_t, uint8_t>> assumed;
+    for (unsigned i = 0; i < n; ++i) {
+      if (auto it = m.globals.find(at + i); it != m.globals.end()) {
+        raw.push_back(it->second);
+        continue;
+      }
+      ArrayRef<uint8_t> init = image.readOnlyBytes(at + i, 1);
+      if (init.empty()) {
+        if (!assume || m.unknownStore)
+          return std::nullopt;
+        init = image.mappedBytes(at + i, 1);
+        if (init.size() != 1)
+          return std::nullopt;
+        assumed.push_back({at + i, init[0]});
+      }
+      raw.push_back(Byte{constant(APInt(8, init[0]), loc), std::nullopt, 0});
+    }
+    for (auto [a, v] : assumed)
+      stats.assumptions.try_emplace(a, v);
+    return compose(raw, type, loc);
+  }
+
+  /// A value of `type` from bytes (low byte first): slices of the values
+  /// they came from, concatenated; untracked if any byte is not a value
+  /// (a stack address read back whole is that address).
+  std::optional<LV> compose(ArrayRef<Byte> raw, Type type, Location loc) {
+    unsigned n = raw.size();
+    SmallVector<std::pair<Value, unsigned>> bytes;
+    for (const Byte &x : raw)
+      bytes.push_back({x.v, x.idx});
     // A stack address read back whole; anything else mixed with stack
     // address or untracked bytes is untracked.
     if (llvm::any_of(raw, [](const Byte &x) { return !x.v; })) {
@@ -556,20 +626,12 @@ struct StripVMPass : PassWrapper<StripVMPass, OperationPass<>> {
 
 } // namespace
 
-LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
-                               const DevirtualizeOptions &options,
-                               DevirtualizeStats &stats) {
-  MLIRContext *ctx = fn.getContext();
-  ctx->loadDialect<VMDialect>();
-  const common::ArchInfo *arch = common::archOf(fn);
-  if (!arch || fn.getBody().empty()) {
-    stats.failure = "not a lifted function";
-    return failure();
-  }
-  uint64_t entryAddr = 0;
-  if (auto e = fn->getAttrOfType<IntegerAttr>("kraftwerk.entry"))
-    entryAddr = e.getValue().getZExtValue();
+namespace {
 
+LogicalResult attempt(func::FuncOp fn, const BinaryImage &image,
+                      const DevirtualizeOptions &options,
+                      DevirtualizeStats &stats, const common::ArchInfo *arch,
+                      uint64_t entryAddr, bool assume) {
   OpBuilder mb(fn);
   auto out = func::FuncOp::create(mb, fn.getLoc(), (fn.getName() + ".devirt").str(),
                                   fn.getFunctionType());
@@ -588,7 +650,7 @@ LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
       args.push_back(LV::val(a));
     }
   }
-  Evaluator ev(image, options, stats, b);
+  Evaluator ev(image, options, stats, b, assume);
   auto res = ev.run(fn, args, 0, entryAddr);
   auto giveUp = [&](const std::string &why) {
     stats.failure = why;
@@ -645,6 +707,68 @@ LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
   fn.getBody().takeBody(out.getBody());
   out.erase();
   return success();
+}
+
+} // namespace
+
+LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
+                               const DevirtualizeOptions &options,
+                               DevirtualizeStats &stats) {
+  MLIRContext *ctx = fn.getContext();
+  ctx->loadDialect<VMDialect>();
+  const common::ArchInfo *arch = common::archOf(fn);
+  if (!arch || fn.getBody().empty()) {
+    stats.failure = "not a lifted function";
+    return failure();
+  }
+  uint64_t entryAddr = 0;
+  if (auto e = fn->getAttrOfType<IntegerAttr>("kraftwerk.entry"))
+    entryAddr = e.getValue().getZExtValue();
+
+  // Exact first; then, if allowed, with writable memory read before it is
+  // written holding its initial value (stated in stats.assumptions).
+  stats = DevirtualizeStats();
+  LogicalResult exactResult =
+      attempt(fn, image, options, stats, arch, entryAddr, false);
+  if (succeeded(exactResult) || !options.assumeInitialGlobals)
+    return exactResult;
+  DevirtualizeStats exact = stats;
+  stats = DevirtualizeStats();
+  if (succeeded(attempt(fn, image, options, stats, arch, entryAddr, true))) {
+    if (!stats.assumptions.empty()) {
+      // Recorded on the function too, for anyone reading the IR.
+      SmallVector<Attribute> as;
+      for (const auto &r : assumedRanges(stats))
+        as.push_back(StringAttr::get(ctx, r));
+      fn->setAttr("kraftwerk.vm.assumes", ArrayAttr::get(ctx, as));
+    }
+    return success();
+  }
+  // Both failed: the reason of whichever got further.
+  if (stats.assumptions.empty())
+    stats = exact;
+  else
+    stats.failure += " (assuming the initial values of writable memory)";
+  return failure();
+}
+
+std::vector<std::string> vm::assumedRanges(const DevirtualizeStats &stats) {
+  std::vector<std::string> out;
+  auto &m = stats.assumptions;
+  for (auto it = m.begin(); it != m.end();) {
+    uint64_t lo = it->first;
+    std::string hex;
+    uint64_t next = lo;
+    while (it != m.end() && it->first == next) {
+      hex.insert(0, llvm::formatv("{0:x-2}", it->second).str()); // low byte last
+      ++next;
+      ++it;
+    }
+    out.push_back(llvm::formatv("[{0:x}, {1} byte{2}] = 0x{3}", lo, next - lo,
+                                next - lo == 1 ? "" : "s", hex)
+                      .str());
+  }
+  return out;
 }
 
 std::unique_ptr<Pass> vm::createStripVMPass() {

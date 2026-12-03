@@ -28,6 +28,8 @@
 #include <functional>
 #include <unordered_map>
 #include <cstdlib>
+#include "llvm/Support/raw_ostream.h"
+
 #include <fstream>
 #include <mutex>
 #include <random>
@@ -597,7 +599,11 @@ private:
   }
 
   void load(llvm::StringRef path) {
-    auto buf = llvm::MemoryBuffer::getFile(path);
+    // Volatile: other lifts may append while this one reads (parallel
+    // training), so read it instead of mapping it, and need no terminator.
+    auto buf = llvm::MemoryBuffer::getFile(path, /*IsText=*/false,
+                                           /*RequiresNullTerminator=*/false,
+                                           /*IsVolatile=*/true);
     if (!buf)
       return;
     llvm::SmallVector<llvm::StringRef> lines, f, parts, mv;
@@ -644,7 +650,14 @@ private:
       llvm::sys::fs::create_directories(llvm::sys::path::parent_path(userPath));
       dirMade = true;
     }
-    std::ofstream out(userPath, std::ios::app);
+    // One unbuffered write per line on an append-mode file: lines from
+    // lifts running in parallel do not interleave.
+    int fd;
+    if (llvm::sys::fs::openFileForWrite(userPath, fd,
+                                        llvm::sys::fs::CD_OpenAlways,
+                                        llvm::sys::fs::OF_Append))
+      return;
+    llvm::raw_fd_ostream out(fd, /*shouldClose=*/true, /*unbuffered=*/true);
     out << line;
   }
 };

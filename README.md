@@ -22,12 +22,15 @@ virtual-machine protection.
   differentially tested against Unicorn and real hardware.
 - **Deobfuscation that proves what it does.** Jump tables and computed jumps
   are resolved exactly (unresolved edges stay visible), MBA expressions are
-  simplified with SiMBA++ and proven equivalent, DEX strings are decrypted
+  simplified with [SiMBA++](https://github.com/pgarba/SiMBA-) and proven equivalent, DEX strings are decrypted
   and flattened methods un-flattened.
 - **VM devirtualization** (first cut): a function that runs an interpreter
   over constant bytecode is evaluated through it; the recovered program is
   kept in the IR as a `vm` dialect.
 - **Kraftwerk Studio**, a local web UI with a built-in LLM agent.
+
+How it is built, and why on MLIR, is the subject of a blog series:
+[reversing.software](https://reversing.software/).
 
 ![Kraftwerk Studio](docs/images/studio.png)
 <sub>Kraftwerk Studio on an obfuscated AArch64 function from an Android
@@ -146,6 +149,21 @@ vm.insn {opcode = 7, …}            // RET
 vm.exit {insns = 8 : i64}
 ```
 
+`vm_keyed` decrypts its bytecode in a run-once initializer behind a
+writable flag and decodes each fetched byte with a rolling key. The exact
+evaluation cannot decide the flag, so it is evaluated again under an
+assumption that the output states (and the stores the initializer makes
+stay):
+
+```c
+; devirtualized: 10 virtual instructions in 1 interpreter run(s), 1 callee(s) evaluated, 850 operations
+; devirtualized assuming writable memory held its initial value at entry: [0x2025b0, 1 byte] = 0x00
+uint64_t vm_keyed(uint64_t rdi, uint64_t rsi) {
+    ...
+    return (((rdi - rsi) << 4) ^ (rsi * rdi)) + 1;
+}
+```
+
 ![Devirtualization in Studio](docs/images/devirt.png)
 <sub>The same in Studio: the listing still shows the call into the
 interpreter, the pseudo C shows what it computes.</sub>
@@ -220,7 +238,7 @@ serves the UI; nothing leaves your machine.
 ## Building from source
 
 The build scripts do everything: the Studio frontend, LLVM/MLIR 23.1.6
-(built once into `deps/`), SiMBA++ and the tools.
+(built once into `deps/`), [SiMBA++](https://github.com/pgarba/SiMBA-) and the tools.
 
 **Linux**
 
@@ -279,6 +297,9 @@ that is not devirtualized, with the reason) instead of being guessed.
 
 ## Documentation
 
+- [reversing.software](https://reversing.software/): the blog series on
+  Kraftwerk (MLIR for lifting, the `mach` dialect, differential testing,
+  deobfuscation, VM devirtualization, Studio)
 - [`docs/design.md`](docs/design.md): the design
 - [`docs/vm-dialect.md`](docs/vm-dialect.md): VM devirtualization
 - [`docs/dex-design.md`](docs/dex-design.md): the Android DEX front end

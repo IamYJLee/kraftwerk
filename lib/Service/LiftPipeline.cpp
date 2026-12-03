@@ -3012,7 +3012,7 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
     if (conv)
       dvo.resolve.stack.convention = *conv;
     vm::DevirtualizeStats dvs;
-    if (fn && succeeded(vm::devirtualize(fn, image, dvo, dvs)))
+    if (fn && succeeded(vm::devirtualize(fn, image, dvo, dvs))) {
       res.diagnostics.push_back(
           {0, "note",
            llvm::formatv("devirtualized: {0} virtual instructions in {1} "
@@ -3021,7 +3021,13 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
                          dvs.insns, dvs.interpreters, dvs.callees,
                          dvs.evaluated)
                .str()});
-    else
+      if (!dvs.assumptions.empty())
+        res.diagnostics.push_back(
+            {0, "note",
+             "devirtualized assuming writable memory held its initial value "
+             "at entry: " +
+                 llvm::join(vm::assumedRanges(dvs), ", ")});
+    } else
       res.diagnostics.push_back(
           {0, "note", "not devirtualized: " +
                           (fn ? dvs.failure : std::string("no function"))});

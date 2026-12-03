@@ -1232,6 +1232,8 @@ Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
       return createStringError("not devirtualized: " + dvs.failure);
     errs() << name << ": devirtualized, " << dvs.insns
            << " virtual instructions\n";
+    for (const std::string &r : kraftwerk::vm::assumedRanges(dvs))
+      errs() << name << ": assuming " << r << " at entry\n";
   }
   mlir::PassManager pm(&ctx);
   pm.addPass(mlir::createCanonicalizerPass());
