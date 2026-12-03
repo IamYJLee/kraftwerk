@@ -59,6 +59,27 @@ jobs:
           path: deps/llvm-install
           key: ${{ env.LLVM_CACHE }}-${{ matrix.name }}
 
+      # Permanent fallback if the 7-day Actions cache expired or was evicted.
+      - name: Restore LLVM/MLIR from release
+        id: llvm-release
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="deps-$LLVM_CACHE"
+          asset="$LLVM_CACHE-${{ matrix.name }}.tar.zst"
+          mkdir -p deps
+          if gh release download "$tag" --pattern "$asset" --repo "$GITHUB_REPOSITORY" --dir deps; then
+            if ! command -v zstd >/dev/null 2>&1; then
+              if [ "$RUNNER_OS" = Windows ]; then choco install -y zstandard --no-progress
+              else sudo apt-get update && sudo apt-get install -y zstd; fi
+            fi
+            zstd -d -c "deps/$asset" | tar -xf - -C deps
+            rm -f "deps/$asset"
+            echo "restored=true" >> "$GITHUB_OUTPUT"
+          fi
+
       # Z3 built from source once on Linux (Ubuntu 22.04's libz3-dev has no
       # Z3Config.cmake, and vcpkg's newer Z3 needs C++20 <format>).
       - name: Restore Z3 (Linux)
@@ -84,11 +105,11 @@ jobs:
       # rerun continues where the last one stopped instead of starting over
       # (a full LLVM build can take longer than one job may run).
       - name: Install sccache
-        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        if: steps.llvm-cache.outputs.cache-hit != 'true' && steps.llvm-release.outputs.restored != 'true'
         uses: mozilla-actions/sccache-action@v0.0.11
 
       - name: Restore sccache
-        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        if: steps.llvm-cache.outputs.cache-hit != 'true' && steps.llvm-release.outputs.restored != 'true'
         uses: actions/cache/restore@v6
         with:
           path: deps/sccache
@@ -100,7 +121,7 @@ jobs:
         run: |
           mkdir -p deps/vcpkg-cache
           echo "VCPKG_DEFAULT_BINARY_CACHE=$GITHUB_WORKSPACE/deps/vcpkg-cache" >> "$GITHUB_ENV"
-          if [ "${{ steps.llvm-cache.outputs.cache-hit }}" != true ]; then
+          if [ "${{ steps.llvm-cache.outputs.cache-hit }}" != true ] && [ "${{ steps.llvm-release.outputs.restored }}" != true ]; then
             {
               echo "SCCACHE_DIR=$GITHUB_WORKSPACE/deps/sccache"
               echo "SCCACHE_CACHE_SIZE=6G"
@@ -144,6 +165,33 @@ jobs:
           path: deps/llvm-install
           key: ${{ env.LLVM_CACHE }}-${{ matrix.name }}
 
+      # Permanent copy on a deps-* GitHub pre-release so LLVM/MLIR never has to
+      # be rebuilt if the Actions cache expires (7 days) or gets evicted.
+      - name: Archive LLVM/MLIR to release
+        if: always() && hashFiles('deps/llvm-install/lib/cmake/mlir/MLIRConfig.cmake') != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="deps-$LLVM_CACHE"
+          asset="$LLVM_CACHE-${{ matrix.name }}.tar.zst"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' 2>/dev/null | grep -Fxq "$asset"; then
+            echo "Release asset $asset already exists on $tag; skipping."
+            exit 0
+          fi
+          if ! command -v zstd >/dev/null 2>&1; then
+            if [ "$RUNNER_OS" = Windows ]; then choco install -y zstandard --no-progress
+            else sudo apt-get update && sudo apt-get install -y zstd; fi
+          fi
+          tar -cf - -C deps llvm-install | zstd -T0 -o "deps/$asset"
+          ls -lh "deps/$asset"
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --prerelease \
+              --title "Prebuilt LLVM/MLIR ($LLVM_CACHE)" \
+              --notes "Prebuilt LLVM/MLIR trees archived by CI so Linux and Windows builds do not have to recompile LLVM from source." || true
+          gh release upload "$tag" "deps/$asset" --repo "$GITHUB_REPOSITORY" --clobber
+          rm -f "deps/$asset"
+
       - name: Save Z3 (Linux)
         if: always() && runner.os == 'Linux' && steps.z3-cache.outputs.cache-hit != 'true' && hashFiles('deps/z3-install/lib/cmake/z3/Z3Config.cmake') != ''
         uses: actions/cache/save@v6
@@ -160,12 +208,12 @@ jobs:
 
       # Only while LLVM/MLIR is unfinished; once it is cached sccache is unused.
       - name: Stop sccache
-        if: always() && steps.llvm-cache.outputs.cache-hit != 'true'
+        if: always() && steps.llvm-cache.outputs.cache-hit != 'true' && steps.llvm-release.outputs.restored != 'true'
         shell: bash
         run: sccache --stop-server || true
 
       - name: Save sccache
-        if: always() && steps.llvm-cache.outputs.cache-hit != 'true' && hashFiles('deps/llvm-install/lib/cmake/mlir/MLIRConfig.cmake') == '' && hashFiles('deps/sccache/**') != ''
+        if: always() && steps.llvm-cache.outputs.cache-hit != 'true' && steps.llvm-release.outputs.restored != 'true' && hashFiles('deps/llvm-install/lib/cmake/mlir/MLIRConfig.cmake') == '' && hashFiles('deps/sccache/**') != ''
         uses: actions/cache/save@v6
         with:
           path: deps/sccache
