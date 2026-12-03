@@ -246,8 +246,9 @@ export function AgentPane() {
           {agent?.model || reach?.models?.[0] || 'default model'} @ {agent?.endpoint}
           {reach && !reach.local && <span style={{ color: 'var(--warn)' }}> (not local)</span>}
         </span>
-        {!isDex && !isJs && <button className="btn small" disabled={!session || naming?.running}
-                title="Let the model name every function (bottom-up, callees first) from its lifted code, strings and imports"
+        {!isDex && <button className="btn small" disabled={!session || naming?.running}
+                title={isJs ? 'Let the model name functions and their variables (innermost first) from the formatted code'
+                            : 'Let the model name every function (bottom-up, callees first) from its lifted code, strings and imports'}
                 onClick={() => setState({ dialog: { kind: 'nameAll' } })}>Name functions…</button>}
         {isDex && <button className="btn small" disabled={!session || naming?.running}
                 title="Let the model find names for obfuscated classes and methods: methods callees first from their deobfuscated pseudo-Java, then classes from their methods, fields and strings"
@@ -339,7 +340,9 @@ function NamingPanel({ dex }: { dex: boolean }) {
             <div key={i} title={e.comment ?? e.error ?? ''}>
               {e.sym
                 ? <a className="addr-link" title={e.sym} onClick={() => e.sym!.includes('->') && openMethod(e.sym!)}>{dexOriginal(e.sym)}</a>
-                : <a className="addr-link" onClick={() => navigate(big(e.addr ?? '0'))}>{(e.addr ?? '').replace(/^0x/, '')}</a>}{' '}
+                : e.line !== undefined
+                  ? <a className="addr-link" onClick={() => gotoLine(e.line!)}>line {e.line}</a>
+                  : <a className="addr-link" onClick={() => navigate(big(e.addr ?? '0'))}>{(e.addr ?? '').replace(/^0x/, '')}</a>}{' '}
               {e.error ? <span style={{ color: 'var(--danger)' }}>{e.error.slice(0, 80)}</span>
                 : <><span style={{ color: e.skipped || e.kept ? 'var(--fg-dim)' : 'var(--func)' }}>{e.name}{e.kept ? ' (kept)' : ''}</span>
                     {e.variables ? <span style={{ color: 'var(--ok)' }}> +{e.variables} variable{e.variables > 1 ? 's' : ''}</span> : null}

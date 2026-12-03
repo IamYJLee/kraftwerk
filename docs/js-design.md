@@ -276,5 +276,14 @@ JavaScript highlighter, functions, agent; `n` renames), renames in the
 project database keyed by declaration offset and original name. Test:
 `test/JS/session.test`.
 
-**Next:** the naming job for JavaScript functions and variables, comments,
-then J2 (the `js` dialect).
+**Naming job (2026-12-03):** "Name functions…" for JavaScript
+(`runJsNaming`, docs/webui.md), comments above functions in the view.
+Test: `test/JS/naming.test`.
+
+**Samples:** `/home/adam/javascript-obfuscator` (javascript-obfuscator
+5.11.0, source checkout) cannot run without its dependencies (`yarn
+install && yarn build` needs the network). Its 600 test fixtures parse to
+the same trees as Babel's. Its string-array and decoder templates
+(`src/custom-code-helpers`) are the reference for J3's recognisers.
+
+**Next:** J2 (the `js` dialect).

@@ -1536,6 +1536,210 @@ const char *kDexClassPrompt =
     "Client, Config, Activity, Adapter, Util, Decryptor, ...). If unsure, "
     "give the best guess with a low confidence.";
 
+const char *kJsNamingPrompt =
+    "You name functions and variables in a reverse-engineering tool. You get one JavaScript function "
+    "(formatted; names may be minified or obfuscated, e.g. _0x3a1f, a, t; functions it calls may have "
+    "been named already) and reply with ONLY a JSON object:\n"
+    "{\"name\": \"descriptiveCamelCaseName\", \"comment\": \"one short sentence: what it does\", "
+    "\"confidence\": 0.0-1.0, \"variables\": {\"current name\": \"newName\", ...}}\n"
+    "Rules: function names in camelCase, starting with a verb when it acts (parseHeader, decodeString, "
+    "initState, ...), describe behaviour not syntax; variables in camelCase (buf, index, key, result, "
+    "options, ...) for the parameters and locals whose meaning you can tell, leave out the rest; no "
+    "JavaScript keywords; unique within the function. Known library routines get their usual name. If "
+    "unsure, still give the best guess with a low confidence.";
+
+/// A name that looks minified or obfuscated (_0x3a1f, a, t1, $).
+bool looksObfuscatedJs(llvm::StringRef n) {
+  if (n.size() <= 2)
+    return true;
+  if (n.starts_with_insensitive("_0x"))
+    return true;
+  return false;
+}
+
+/// "Name functions…" for a JavaScript file: functions (innermost first, so
+/// callers see their helpers' new names) get a name, a comment and names
+/// for their variables from the model; every rename goes through the scope
+/// checks (a name that would change the program is skipped or numbered).
+void runJsNaming(std::shared_ptr<JsSession> js, std::shared_ptr<NamingJob> job, NamingOptions no) {
+  auto setPhase = [&](const std::string &p) {
+    std::lock_guard<std::mutex> g(job->mu);
+    job->phase = p;
+  };
+  AgentConfig cfg;
+  {
+    std::lock_guard<std::mutex> g(state.mu);
+    cfg = state.agent;
+  }
+  auto logEntry = [&](json::Object e) {
+    std::lock_guard<std::mutex> g(job->mu);
+    job->log.push_back(std::move(e));
+    if (job->log.size() > 200)
+      job->log.erase(job->log.begin());
+  };
+  setPhase("ordering");
+  // Innermost first, then in source order.
+  std::vector<JsSession::Function> todo;
+  for (const auto &f : js->functions()) {
+    const js::Binding *b = js->functionBinding(f.node);
+    // A function without a variable of its own (anonymous, a method or a
+    // property) cannot get a name: only its variables count.
+    bool named = b ? !looksObfuscatedJs(js->nameOf(b)) : true;
+    bool varsToName = false;
+    if (no.variables)
+      for (const js::Binding *v : js->functionVariables(f.node))
+        varsToName |= looksObfuscatedJs(js->nameOf(v)) || !no.onlyObfuscated;
+    if (no.onlyObfuscated && named && !varsToName)
+      continue;
+    todo.push_back(f);
+  }
+  std::vector<std::pair<unsigned, size_t>> order;
+  for (size_t i = 0; i < todo.size(); ++i)
+    order.push_back({js->functionDepth(todo[i].node), i});
+  std::stable_sort(order.begin(), order.end(), [](auto &x, auto &y) { return x.first > y.first; });
+  if (no.maxFunctions && order.size() > no.maxFunctions)
+    order.resize(no.maxFunctions);
+  job->total = unsigned(order.size());
+  if (order.empty()) {
+    std::lock_guard<std::mutex> g(job->mu);
+    job->phase = "done";
+    job->error = "nothing to name: every function and variable has a readable name already "
+                 "(clear \"only minified names\" to name them anyway)";
+    job->running = false;
+    return;
+  }
+  setPhase("naming");
+  std::atomic<bool> useJsonMode{true};
+  for (auto [depth, idx] : order) {
+    if (job->cancel)
+      break;
+    const JsSession::Function &f = todo[idx];
+    // where the function is now (earlier renames moved nothing, but the
+    // view is printed again with the new names)
+    auto v = js->view();
+    unsigned line = f.line;
+    for (const auto &[node, l] : v->functions)
+      if (node == f.node)
+        line = l;
+    {
+      std::lock_guard<std::mutex> g(job->mu);
+      job->current = f.label;
+    }
+    // the function's text: from its line to the closing brace at its indent
+    llvm::SmallVector<llvm::StringRef, 0> lines;
+    llvm::StringRef(v->text).split(lines, '\n');
+    std::string code;
+    if (line >= 1 && line <= lines.size()) {
+      llvm::StringRef first = lines[line - 1];
+      size_t indent = first.size() - first.ltrim().size();
+      for (size_t i = line - 1; i < lines.size(); ++i) {
+        llvm::StringRef l = lines[i];
+        code += (l.size() >= indent ? l.drop_front(indent) : l.ltrim()).str() + "\n";
+        if (i > line - 1 && (l.size() - l.ltrim().size()) == indent && l.ltrim().starts_with("}"))
+          break;
+        if (code.size() > no.maxCodeChars) {
+          code += "... (cut)\n";
+          break;
+        }
+      }
+    }
+    std::string user = "Function at line " + std::to_string(line) + ":\n" + code;
+    json::Array msgs{json::Object{{"role", "system"}, {"content", kJsNamingPrompt}},
+                     json::Object{{"role", "user"}, {"content", json::fixUTF8(user)}}};
+    std::string err;
+    std::optional<std::string> reply;
+    if (useJsonMode) {
+      reply = complete(cfg, msgs, err, /*jsonMode=*/true);
+      if (!reply && err.rfind("cannot reach", 0) != 0) {
+        useJsonMode = false;
+        reply = complete(cfg, msgs, err, false);
+      }
+    } else {
+      reply = complete(cfg, msgs, err, false);
+    }
+    ++job->done;
+    if (!reply) {
+      ++job->failed;
+      logEntry(json::Object{{"line", int64_t(line)}, {"error", err}});
+      if (err.rfind("cannot reach", 0) == 0) {
+        std::lock_guard<std::mutex> g(job->mu);
+        job->error = err;
+        break;
+      }
+      continue;
+    }
+    auto obj = extractJson(*reply);
+    if (!obj) {
+      ++job->failed;
+      logEntry(json::Object{{"line", int64_t(line)},
+                            {"error", "no JSON in reply: " + json::fixUTF8(llvm::StringRef(*reply).take_front(200))}});
+      continue;
+    }
+    double conf = obj->getNumber("confidence").value_or(0.5);
+    if (conf < no.minConfidence) {
+      ++job->skipped;
+      logEntry(json::Object{{"line", int64_t(line)}, {"name", f.label}, {"confidence", conf}, {"skipped", true}});
+      continue;
+    }
+    // A rename, numbered (name2, name3) when the plain name is taken.
+    auto renameTo = [&](const js::Binding *b, std::string to) {
+      to = sanitizeName(to);
+      // numbering resolves clashes; a keyword or other non-identifier is dropped
+      if (to.empty() || !js::isValidIdentifierName(to, true))
+        return false;
+      for (unsigned k = 1; k <= 5; ++k) {
+        std::string cand = k == 1 ? to : to + std::to_string(k);
+        if (llvm::Error e = js->rename(b, cand))
+          llvm::consumeError(std::move(e));
+        else
+          return true;
+      }
+      return false;
+    };
+    std::string newName;
+    const js::Binding *fb = js->functionBinding(f.node);
+    if (fb && looksObfuscatedJs(js->nameOf(fb)) == true) {
+      if (auto n = obj->getString("name"); n && renameTo(fb, n->str())) {
+        newName = js->nameOf(fb);
+        ++job->renamed;
+      }
+    } else if (fb && !no.onlyObfuscated) {
+      if (auto n = obj->getString("name"); n && renameTo(fb, n->str())) {
+        newName = js->nameOf(fb);
+        ++job->renamed;
+      }
+    }
+    unsigned varsNamed = 0;
+    if (no.variables)
+      if (const json::Object *vo = obj->getObject("variables")) {
+        std::vector<const js::Binding *> vars = js->functionVariables(f.node);
+        for (const auto &[from, to] : *vo) {
+          auto t = to.getAsString();
+          if (!t)
+            continue;
+          for (const js::Binding *b : vars)
+            if (js->nameOf(b) == from.str() && (!no.onlyObfuscated || looksObfuscatedJs(js->nameOf(b)))) {
+              if (renameTo(b, t->str()))
+                ++varsNamed;
+              break;
+            }
+        }
+      }
+    job->variables += varsNamed;
+    std::string comment = obj->getString("comment").value_or("").str();
+    if (no.comments && !comment.empty())
+      js->setComment(f.node, comment + llvm::formatv(" [AI, {0:f2}]", conf).str());
+    logEntry(json::Object{{"line", int64_t(line)},
+                          {"name", json::fixUTF8(newName.empty() ? f.label : newName)},
+                          {"kept", newName.empty()},
+                          {"comment", json::fixUTF8(comment)},
+                          {"confidence", conf},
+                          {"variables", varsNamed}});
+  }
+  setPhase("done");
+  job->running = false;
+}
+
 void runDexNaming(std::shared_ptr<DexSession> d, std::shared_ptr<NamingJob> job,
                   NamingOptions no, bool classes, bool methods) {
   auto setPhase = [&](const std::string &p) {
@@ -2923,6 +3127,25 @@ void addRoutes(httplib::Server &svr) {
   });
 
   svr.Post("/api/agent/name-all", [](const httplib::Request &req, httplib::Response &res) {
+    // A JavaScript file: functions and their variables (see runJsNaming).
+    if (auto j = state.currentJs()) {
+      auto body = parseBody(req, res);
+      if (!body)
+        return;
+      std::lock_guard<std::mutex> g(state.mu);
+      if (state.naming && state.naming->running)
+        return sendError(res, "naming is already running", 409);
+      NamingOptions no;
+      no.onlyObfuscated = body->getBoolean("onlyObfuscated").value_or(true);
+      no.comments = body->getBoolean("comments").value_or(true);
+      no.variables = body->getBoolean("variables").value_or(true);
+      no.maxFunctions = unsigned(body->getInteger("maxFunctions").value_or(0));
+      no.minConfidence = body->getNumber("minConfidence").value_or(0.0);
+      auto job = std::make_shared<NamingJob>();
+      state.naming = job;
+      std::thread([j, job, no] { runJsNaming(j, job, no); }).detach();
+      return sendJson(res, json::Object{{"ok", true}});
+    }
     // A DEX/APK session: classes and methods (see runDexNaming).
     if (auto d = state.currentDex()) {
       auto body = parseBody(req, res);
@@ -3236,6 +3459,49 @@ int main(int argc, char **argv) {
     if (inputFile.empty()) {
       llvm::errs() << "need BINARY\n";
       return 1;
+    }
+    if (oneNameAll && JsSession::looksLikeJs(inputFile)) {
+      auto opened = JsSession::open(inputFile);
+      if (!opened) {
+        llvm::errs() << inputFile << ": " << llvm::toString(opened.takeError()) << "\n";
+        return 1;
+      }
+      std::shared_ptr<JsSession> jp(std::move(*opened));
+      json::Object args;
+      if (!oneToolArgs.empty()) {
+        auto v = json::parse(oneToolArgs);
+        if (!v || !v->getAsObject()) {
+          llvm::errs() << "--tool-args must be a JSON object\n";
+          return 1;
+        }
+        args = *v->getAsObject();
+      }
+      NamingOptions no;
+      no.onlyObfuscated = args.getBoolean("onlyObfuscated").value_or(true);
+      no.comments = args.getBoolean("comments").value_or(true);
+      no.variables = args.getBoolean("variables").value_or(true);
+      no.maxFunctions = unsigned(args.getInteger("maxFunctions").value_or(0));
+      no.minConfidence = args.getNumber("minConfidence").value_or(0.0);
+      auto job = std::make_shared<NamingJob>();
+      runJsNaming(jp, job, no);
+      for (const json::Value &e : job->log)
+        if (const json::Object *o = e.getAsObject()) {
+          llvm::outs() << "line " << o->getInteger("line").value_or(0) << " -> ";
+          if (auto err = o->getString("error"))
+            llvm::outs() << "error: " << *err;
+          else
+            llvm::outs() << o->getString("name").value_or("")
+                         << (o->getBoolean("kept").value_or(false) ? " (kept)" : "")
+                         << (o->getBoolean("skipped").value_or(false) ? " (skipped)" : "");
+          if (auto nv = o->getInteger("variables"); nv && *nv)
+            llvm::outs() << " (" << *nv << " variables)";
+          llvm::outs() << "\n";
+        }
+      llvm::outs() << job->renamed << " renamed, " << job->variables << " variables named, "
+                   << job->failed << " failed, " << job->skipped << " skipped of " << job->total << "\n";
+      if (!job->error.empty())
+        llvm::errs() << job->error << "\n";
+      return job->error.empty() ? 0 : 1;
     }
     if (oneNameAll && !DexSession::looksLikeDex(inputFile)) {
       // Native: the same job as Studio's "Name functions…", printed.

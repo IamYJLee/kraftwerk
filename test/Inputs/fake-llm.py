@@ -33,6 +33,23 @@ class Handler(BaseHTTPRequestHandler):
         user = req["messages"][1]["content"]
         with open(log_path, "a") as f:
             f.write(user + "\n=====\n")
+        if "JavaScript function" in system:
+            # name the function doWork and its parameters param1, param2, ...
+            # (from the first parameter list); one unknown variable and one
+            # keyword, which must be dropped
+            import re
+            m = re.search(r"\(([^)]*)\)", user)
+            params = [x.strip() for x in m.group(1).split(",")] if m else []
+            params = [x for x in params if re.fullmatch(r"[A-Za-z_$][\w$]*", x)]
+            vars_ = {p: "param%d" % (i + 1) for i, p in enumerate(params)}
+            vars_["noSuchVariable"] = "x"
+            if params:
+                vars_[params[0]] = vars_[params[0]]
+            ans = {"name": "doWork", "comment": "fake: doWork", "confidence": 0.8, "variables": vars_}
+            if len(params) > 1:
+                ans["variables"][params[1]] = "class"  # a keyword: refused
+            self.reply({"choices": [{"message": {"content": json.dumps(ans)}}]})
+            return
         if "name classes" in system:
             name = "StringDecryptor" if "decryptString" in user else "Helper"
         else:

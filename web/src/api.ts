@@ -74,13 +74,13 @@ export interface NamingStatus {
   variables?: number;
   /** Native sessions log `addr`, DEX sessions `sym` (class or method). */
   log?: { addr?: Hex; sym?: string; name?: string; comment?: string; confidence?: number; error?: string; skipped?: boolean;
-          variables?: number; kept?: boolean }[];
+          variables?: number; kept?: boolean; line?: number }[];
 }
 export interface NamingOptions {
   onlyUnnamed: boolean; comments: boolean; maxFunctions: number; parallel: number; minConfidence: number;
   /** Also name parameters and local variables in the pseudo C. */
   variables?: boolean;
-  /** DEX: only names that look obfuscated; which kinds to name. */
+  /** DEX and JavaScript: only names that look obfuscated; DEX: which kinds to name. */
   onlyObfuscated?: boolean; classes?: boolean; methods?: boolean;
 }
 export interface PatchFunction { addr: Hex; name: string; status: string; patched: boolean; wiped: boolean; trampoline: string; verification: string; verified: boolean }

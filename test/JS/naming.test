@@ -1,0 +1,25 @@
+# "Name functions…" for JavaScript (runJsNaming): innermost functions first,
+# a name, a comment (printed above the function) and variable names from the
+# model, every rename checked by the scope analysis (an unknown variable and
+# a keyword in the answer are dropped; a taken name is numbered). The fake
+# endpoint (test/Inputs/fake-llm.py) names every function doWork and its
+# parameters param1, param2, ...
+# RUN: rm -rf %t && mkdir -p %t && cp %S/../Inputs/js/obfuscated.js %t/o.js
+# RUN: %python %S/../Inputs/fake-llm.py %t/log -- kraftwerk-server %t/o.js --name-all --llm=http://127.0.0.1:{port}/v1 | FileCheck %s --check-prefix=JOB
+# JOB: line 3 -> doWork (1 variables)
+# JOB: 3 renamed, {{[0-9]+}} variables named, 0 failed, 0 skipped of 5
+# RUN: kraftwerk-server %t/o.js --tool=view_code --tool-args='{"from_line":1,"to_line":25}' | FileCheck %s --check-prefix=VIEW
+# VIEW: 2  // fake: doWork [AI, 0.80]
+# VIEW-NEXT: 3  (function(_0x1b2c3d, param1) {
+# VIEW: 13  var doWork = function(param1, _0x4e2a1f) {
+# VIEW: 19  function doWork2(param1) {
+# VIEW: 22      'aBcDe': function(param1, _0x4c5b6a) {
+# The model saw the code with the names given before it (callees first).
+# RUN: FileCheck %s --check-prefix=PROMPT < %t/log
+# PROMPT: Function at line 3:
+# PROMPT: var _0x5f1a = function(_0x2c1d4e) {
+# PROMPT: function _0x3c4d(_0x6a7b8c) {
+# PROMPT: 'fGhIj': doWork('0x3')
+# Nothing left to name: said at once.
+# RUN: not %python %S/../Inputs/fake-llm.py %t/log2 -- kraftwerk-server %t/o.js --name-all --tool-args='{"variables":false}' --llm=http://127.0.0.1:{port}/v1 2>&1 | FileCheck %s --check-prefix=NOTHING
+# NOTHING: nothing to name

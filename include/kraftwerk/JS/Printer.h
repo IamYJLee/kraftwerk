@@ -16,6 +16,7 @@
 
 #include "kraftwerk/JS/AST.h"
 
+#include <map>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,9 @@ class ScopeInfo;
 struct PrintOptions {
   unsigned indent = 2;
   const ScopeInfo *names = nullptr; // renamed bindings
+  /// Comments for functions (the function node): printed as // lines
+  /// above the statement or class member the function is in.
+  const std::map<const Node *, std::string> *comments = nullptr;
 };
 
 struct PrintResult {

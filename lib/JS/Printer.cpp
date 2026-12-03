@@ -3,6 +3,7 @@
 #include "kraftwerk/JS/Printer.h"
 #include "kraftwerk/JS/Scope.h"
 
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/Format.h"
@@ -190,10 +191,61 @@ private:
 
   // --- statements ---
 
+  /// The function a statement or member defines, if it has a comment:
+  /// the statement itself, a declarator's or assignment's function, an
+  /// IIFE's callee, a method's or property's function.
+  const std::string *commentOf(const Node *n) const {
+    if (!opts.comments || !n)
+      return nullptr;
+    auto find = [&](const Node *x) -> const std::string * {
+      if (!x)
+        return nullptr;
+      auto it = opts.comments->find(x);
+      return it == opts.comments->end() ? nullptr : &it->second;
+    };
+    if (auto *c = find(n))
+      return c;
+    switch (n->type) {
+    case NodeType::VariableDeclaration:
+      for (const Node *d : n->list)
+        if (auto *c = find(d->b))
+          return c;
+      return nullptr;
+    case NodeType::ExpressionStatement: {
+      const Node *e = n->a;
+      if (e->is(NodeType::AssignmentExpression))
+        return find(e->b);
+      if (e->is(NodeType::CallExpression))
+        return find(e->a);
+      return find(e);
+    }
+    case NodeType::MethodDefinition:
+    case NodeType::Property:
+      return find(n->b);
+    case NodeType::ExportNamedDeclaration:
+    case NodeType::ExportDefaultDeclaration:
+      return commentOf(n->a);
+    default:
+      return nullptr;
+    }
+  }
+  void comment(const Node *n) {
+    const std::string *c = commentOf(n);
+    if (!c)
+      return;
+    SmallVector<StringRef> lines;
+    StringRef(*c).split(lines, '\n');
+    for (StringRef l : lines) {
+      write("// " + l.rtrim().str());
+      newline();
+    }
+  }
+
   void statement(const Node *n) {
     uint32_t saveSource = curSource;
     curSource = n->start;
     newline();
+    comment(n);
     statementInline(n);
     newline();
     curSource = saveSource;
@@ -673,6 +725,7 @@ private:
       uint32_t save = curSource;
       curSource = m->start;
       newline();
+      comment(m);
       switch (m->type) {
       case NodeType::MethodDefinition:
         method(m->a, m->b, m->str, m->has(kComputed), m->has(kStatic));
@@ -942,6 +995,7 @@ private:
         uint32_t save = curSource;
         curSource = p->start;
         newline();
+        comment(p);
         property(p);
         write(i + 1 < n->list.size() ? "," : "");
         newline();

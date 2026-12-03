@@ -320,4 +320,12 @@ Agent tools (`lib/Service/JsTools.cpp`):
 
 The context sent with each question is the cursor line and the function around it. `kraftwerk-server FILE.js --tool=NAME --tool-args=JSON` runs one tool (`test/JS/session.test`).
 
-Not yet: comments, the naming job ("Name functions…") for JavaScript, deobfuscation (J2/J3).
+**"Name functions…" for JavaScript** (`runJsNaming`; one-shot `kraftwerk-server FILE.js --name-all --llm=URL`; `test/JS/naming.test` with the fake endpoint):
+- **Order:** innermost functions first, so callers see their helpers' new names.
+- **What the model gets:** a function's formatted code with the current names.
+- **What it answers:** `{name, comment, confidence, variables: {current: new}}`.
+- **Checks:** every rename goes through the scope analysis. A taken name gets a number (`doWork2`); a keyword or a name that would change the program is dropped.
+- **Which functions:** only minified or obfuscated names (`_0x3a1f`, one or two letters) by default; a function that has no variable of its own (anonymous, method, property) is only visited for its variables.
+- **Comments:** saved in `js_comments(fn)` by the function's source offset, and printed as `// …` above the statement or member the function is in (`PrintOptions::comments`).
+
+Not yet: comments by the user, deobfuscation (J2/J3).

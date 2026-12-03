@@ -71,6 +71,7 @@ void JsSession::openDatabase() {
   if (sqlite3_exec(db,
                    "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
                    "CREATE TABLE IF NOT EXISTS js_names(decl INTEGER PRIMARY KEY, original TEXT, name TEXT);"
+                   "CREATE TABLE IF NOT EXISTS js_comments(fn INTEGER PRIMARY KEY, text TEXT);"
                    "CREATE TABLE IF NOT EXISTS extra(key TEXT PRIMARY KEY, json TEXT);",
                    nullptr, nullptr, &err) != SQLITE_OK) {
     errs() << dbPath << ": " << (err ? err : "error") << "\n";
@@ -96,6 +97,23 @@ void JsSession::openDatabase() {
     consumeError(scopeInfo->rename(it->second, reinterpret_cast<const char *>(nm)));
   }
   sqlite3_finalize(st);
+  // Comments: by the function's source offset.
+  std::map<uint32_t, const Node *> fnAt;
+  std::function<void(const Node *)> findFns = [&](const Node *n) {
+    if (n->is(NodeType::FunctionDeclaration) || n->is(NodeType::FunctionExpression) ||
+        n->is(NodeType::ArrowFunctionExpression))
+      fnAt.emplace(n->start, n);
+    forEachChild(n, [&](Node *c) { findFns(c); });
+  };
+  runWithLargeStack([&] { findFns(tree->root); });
+  sqlite3_prepare_v2(db, "SELECT fn, text FROM js_comments", -1, &st, nullptr);
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    auto it = fnAt.find(uint32_t(sqlite3_column_int64(st, 0)));
+    const unsigned char *t = sqlite3_column_text(st, 1);
+    if (it != fnAt.end() && t)
+      comments[it->second] = reinterpret_cast<const char *>(t);
+  }
+  sqlite3_finalize(st);
   sqlite3_prepare_v2(db, "SELECT key, json FROM extra", -1, &st, nullptr);
   while (sqlite3_step(st) == SQLITE_ROW) {
     const unsigned char *k = sqlite3_column_text(st, 0), *v = sqlite3_column_text(st, 1);
@@ -110,6 +128,7 @@ std::shared_ptr<const PrintResult> JsSession::view() {
   if (!cachedView) {
     PrintOptions po;
     po.names = scopeInfo.get();
+    po.comments = &comments;
     PrintResult r;
     runWithLargeStack([&] { r = printJS(tree->root, po); });
     cachedView = std::make_shared<const PrintResult>(std::move(r));
@@ -286,4 +305,96 @@ void JsSession::setExtra(const std::string &key, const std::string &json) {
   }
   sqlite3_step(st);
   sqlite3_finalize(st);
+}
+
+void JsSession::setComment(const Node *fn, const std::string &text) {
+  std::lock_guard<std::mutex> g(mu);
+  if (text.empty())
+    comments.erase(fn);
+  else
+    comments[fn] = text;
+  cachedView.reset();
+  if (!db)
+    return;
+  sqlite3_stmt *st = nullptr;
+  if (text.empty()) {
+    sqlite3_prepare_v2(db, "DELETE FROM js_comments WHERE fn=?", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, fn->start);
+  } else {
+    sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO js_comments VALUES(?,?)", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, fn->start);
+    sqlite3_bind_text(st, 2, text.c_str(), -1, SQLITE_TRANSIENT);
+  }
+  sqlite3_step(st);
+  sqlite3_finalize(st);
+}
+
+std::string JsSession::comment(const Node *fn) {
+  std::lock_guard<std::mutex> g(mu);
+  auto it = comments.find(fn);
+  return it == comments.end() ? std::string() : it->second;
+}
+
+void JsSession::buildParents() {
+  // under mu
+  if (!parentFunction.empty())
+    return;
+  std::function<void(const Node *, const Node *)> walk = [&](const Node *n, const Node *fn) {
+    bool isFn = n->is(NodeType::FunctionDeclaration) || n->is(NodeType::FunctionExpression) ||
+                n->is(NodeType::ArrowFunctionExpression);
+    if (isFn)
+      parentFunction[n] = fn;
+    forEachChild(n, [&](Node *c) { walk(c, isFn ? n : fn); });
+  };
+  runWithLargeStack([&] { walk(tree->root, nullptr); });
+  parentFunction[nullptr] = nullptr; // built (also for files without functions)
+}
+
+unsigned JsSession::functionDepth(const Node *fn) {
+  std::lock_guard<std::mutex> g(mu);
+  buildParents();
+  unsigned d = 0;
+  for (auto it = parentFunction.find(fn); it != parentFunction.end() && it->second; it = parentFunction.find(it->second))
+    ++d;
+  return d;
+}
+
+const Binding *JsSession::functionBinding(const Node *fn) {
+  if ((fn->is(NodeType::FunctionDeclaration) || fn->is(NodeType::FunctionExpression)) && fn->a)
+    return scopeInfo->bindingOf(fn->a);
+  std::lock_guard<std::mutex> g(mu);
+  if (assignedTo.empty()) {
+    // var f = function () {}, f = () => {}: the variable it is assigned to
+    std::function<void(const Node *)> walk = [&](const Node *n) {
+      if (n->is(NodeType::VariableDeclarator) && n->b && n->a->is(NodeType::Identifier))
+        assignedTo.emplace(n->b, scopeInfo->bindingOf(n->a));
+      if (n->is(NodeType::AssignmentExpression) && n->str == "=" && n->a->is(NodeType::Identifier))
+        assignedTo.emplace(n->b, scopeInfo->bindingOf(n->a));
+      forEachChild(n, [&](Node *c) { walk(c); });
+    };
+    runWithLargeStack([&] { walk(tree->root); });
+    assignedTo.emplace(nullptr, nullptr); // built
+  }
+  auto it = assignedTo.find(fn);
+  return it == assignedTo.end() ? nullptr : it->second;
+}
+
+std::vector<const Binding *> JsSession::functionVariables(const Node *fn) {
+  std::vector<const Binding *> out;
+  const Scope *fs = nullptr;
+  for (const Scope &s : scopeInfo->scopes)
+    if (s.node == fn && s.kind == Scope::Function)
+      fs = &s;
+  if (!fs)
+    return out;
+  std::function<void(const Scope *)> collect = [&](const Scope *s) {
+    for (const auto &[name, b] : s->bindings)
+      if (b->scope == s && b->kind != Binding::Arguments)
+        out.push_back(b);
+    for (const Scope *c : s->children)
+      if (c->kind == Scope::Block || c->kind == Scope::Catch)
+        collect(c);
+  };
+  collect(fs);
+  return out;
 }

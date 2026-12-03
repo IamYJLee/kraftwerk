@@ -554,8 +554,11 @@ renaming, printer (round trip exact on the corpus, V8 accepts the output),
 `web/node_modules`: lit feature `babel`). Studio: JavaScript sessions
 (`JsSession`, `JsTools`, `JsPanes.tsx`; `n` renames variables, saved in
 the project database; agent tools view_code, list_functions, variables,
-rename). Not looked at in a browser yet. Next: the naming job for
-JavaScript, then J2.
+rename; "Name functions…" names functions and variables and adds comments,
+`runJsNaming`). Not looked at in a browser yet. Samples: the public
+javascript-obfuscator checkout at `/home/adam/javascript-obfuscator`
+needs `yarn install && yarn build` (network) before it can produce
+obfuscated files. Next: J2.
 
 ## Next items (in priority order)
 

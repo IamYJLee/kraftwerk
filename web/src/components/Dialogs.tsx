@@ -222,6 +222,40 @@ function AgentSettingsDialog() {
   );
 }
 
+/** "Name functions…" for a JavaScript file (runJsNaming). */
+function NameAllJsDialog() {
+  const [onlyObfuscated, setOnlyObfuscated] = useState(true);
+  const [comments, setComments] = useState(true);
+  const [variables, setVariables] = useState(true);
+  const [maxFunctions, setMaxFunctions] = useState(0);
+  const [minConfidence, setMinConfidence] = useState(0);
+  const [err, setErr] = useState('');
+  const start = async () => {
+    try {
+      await api.nameAll({ onlyUnnamed: true, onlyObfuscated, comments, variables, maxFunctions, parallel: 1, minConfidence });
+      close();
+      pollNaming();
+    } catch (e: any) { setErr(String(e.message ?? e)); }
+  };
+  return (
+    <Modal title="Name functions and variables with the agent" onClose={close}>
+      <div className="hint">
+        Goes through the functions, innermost first (so callers see their helpers' new names), and asks the model for a name,
+        a one-line comment and names for the variables from each function's formatted code. Every rename is checked by the
+        scope analysis: a name that would change what an identifier refers to is skipped (a taken name gets a number).
+        Names are saved in the project database as they come; you can stop at any time.
+      </div>
+      <label><input type="checkbox" checked={onlyObfuscated} onChange={(e) => setOnlyObfuscated(e.target.checked)} /> only minified or obfuscated names (_0x3a1f, a, t)</label>
+      <label><input type="checkbox" checked={variables} onChange={(e) => setVariables(e.target.checked)} /> also name parameters and local variables</label>
+      <label><input type="checkbox" checked={comments} onChange={(e) => setComments(e.target.checked)} /> add the model's one-line description as a comment above the function</label>
+      <div className="row"><label>At most</label><input type="number" min={0} value={maxFunctions} onChange={(e) => setMaxFunctions(Number(e.target.value))} /><span className="hint">functions (0 = all)</span></div>
+      <div className="row"><label>Min. confidence</label><input type="number" min={0} max={1} step={0.05} value={minConfidence} onChange={(e) => setMinConfidence(Number(e.target.value))} /><span className="hint">skip less certain answers</span></div>
+      {err && <div className="error-box">{err}</div>}
+      <div className="actions"><button className="btn" onClick={close}>Cancel</button><button className="btn primary" onClick={start}>Start</button></div>
+    </Modal>
+  );
+}
+
 function NameAllDialog() {
   const functions = useStore((s) => s.functions);
   const names = useStore((s) => s.names);
@@ -314,7 +348,7 @@ export function Dialogs() {
     case 'renameVar': return <VarDialog func={d.addr ?? 0n} word={d.word ?? ''} />;
     case 'loader': return <LoaderDialog />;
     case 'agentSettings': return <AgentSettingsDialog />;
-    case 'nameAll': return <NameAllDialog />;
+    case 'nameAll': return getState().session?.kind === 'js' ? <NameAllJsDialog /> : <NameAllDialog />;
     case 'nameAllDex': return <NameAllDexDialog />;
   }
 }

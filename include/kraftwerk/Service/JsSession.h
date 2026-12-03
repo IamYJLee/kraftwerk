@@ -61,6 +61,19 @@ public:
   std::string nameOf(const js::Binding *b);
   const js::ScopeInfo &scopes() const { return *scopeInfo; }
 
+  /// A function's comment (shown as // lines above it); empty removes it.
+  void setComment(const js::Node *fn, const std::string &text);
+  std::string comment(const js::Node *fn);
+
+  /// The variable a function is known by (its own name, or the variable it
+  /// is assigned to); nullptr for methods, properties and anonymous ones.
+  const js::Binding *functionBinding(const js::Node *fn);
+  /// The parameters and locals of a function (its scope and the blocks in
+  /// it, not nested functions).
+  std::vector<const js::Binding *> functionVariables(const js::Node *fn);
+  /// How deeply a function is nested in other functions (0: top level).
+  unsigned functionDepth(const js::Node *fn);
+
   /// Free-form project data (the Studio's agent conversation, UI state).
   std::string extra(const std::string &key);
   void setExtra(const std::string &key, const std::string &json);
@@ -79,6 +92,10 @@ private:
   std::vector<Function> cachedFunctions;
   const js::PrintResult *functionsFor = nullptr; // the view cachedFunctions belong to
   std::map<std::string, std::string> extras;
+  std::map<const js::Node *, std::string> comments; // by function node
+  std::map<const js::Node *, const js::Node *> parentFunction; // built on demand
+  std::map<const js::Node *, const js::Binding *> assignedTo;  // built on demand
+  void buildParents();
   std::string dbPath;
   ::sqlite3 *db = nullptr;
 };

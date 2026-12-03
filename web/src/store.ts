@@ -8,7 +8,7 @@ import {
   type CveResult,
 } from './api';
 import { loadDexSession, refreshDexAnnotations } from './components/DexPanes';
-import { loadJsSession } from './components/JsPanes';
+import { loadJsSession, refreshJsView } from './components/JsPanes';
 
 export type ThemeName =
   | 'dark' | 'light' | 'solarized-dark' | 'solarized-light' | 'nord' | 'monokai' | 'classic'
@@ -541,7 +541,9 @@ export function pollNaming() {
     setState({ naming: n });
     if ((n.renamed ?? 0) + (n.variables ?? 0) !== lastRenamed) {
       lastRenamed = (n.renamed ?? 0) + (n.variables ?? 0);
-      if (getState().session?.kind === 'dex') {
+      if (getState().session?.kind === 'js') {
+        await refreshJsView();
+      } else if (getState().session?.kind === 'dex') {
         await refreshDexAnnotations();
       } else {
         await refreshAnnotations();
