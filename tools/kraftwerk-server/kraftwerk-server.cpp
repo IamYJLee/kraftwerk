@@ -31,6 +31,10 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include "httplib.h"
+#ifdef _WIN32
+#undef pascal
+#undef small
+#endif
 #include "llvm/Demangle/Demangle.h"
 #include "kraftwerk/Service/Prototypes.h"
 
@@ -3028,7 +3032,8 @@ int main(int argc, char **argv) {
   // must fail instead of silently sharing connections with the first.
   svr.set_socket_options([](socket_t sock) {
     int yes = 1;
-    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR,
+               reinterpret_cast<const char *>(&yes), sizeof(yes));
   });
   svr.set_payload_max_length(512ull << 20);
   svr.set_read_timeout(60);
@@ -3053,7 +3058,10 @@ int main(int argc, char **argv) {
       }
   }
   if (!web.empty() && llvm::sys::fs::is_directory(web)) {
-    svr.set_mount_point("/", web);
+    // Revalidate on every load: after a rebuild of the frontend, a plain
+    // reload gets the new index.html (and through it the new hashed
+    // assets) instead of a heuristically cached old one.
+    svr.set_mount_point("/", web, {{"Cache-Control", "no-cache"}});
   } else {
     svr.Get("/", [](const httplib::Request &, httplib::Response &res) {
       res.set_content(
