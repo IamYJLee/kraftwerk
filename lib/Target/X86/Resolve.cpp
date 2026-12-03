@@ -1102,7 +1102,8 @@ public:
     Affine a;
     if (!decompose(ld.getAddr(), 1, a) || a.terms.size() != 1)
       return {};
-    auto [idx, scale] = a.terms[0];
+    Value idx = a.terms[0].first;
+    int64_t scale = a.terms[0].second;
     if (scale <= 0)
       return {};
     std::optional<ChainWrites> writes;
