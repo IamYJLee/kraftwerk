@@ -107,6 +107,8 @@ Run cmake -G Ninja -S $Root -B $Build -DCMAKE_BUILD_TYPE=Release @Compilers `
   "-DMLIR_DIR=$(Fwd "$Llvm\lib\cmake\mlir")" "-DCMAKE_PREFIX_PATH=$(Fwd $Prefix)" `
   "-DKRAFTWERK_WITH_UNICORN=$UnicornFlag" @SimbaArgs
 Run cmake --build $Build --target kraftwerk-server kraftwerk-lift kraftwerk-dex
+# Copy vcpkg runtime DLLs next to the built tools so they run from $Build\bin.
+Copy-Item "$Prefix\bin\*.dll" "$Build\bin\"
 Run "$Build\bin\kraftwerk-lift.exe" --version
 
 if ($Package) {
@@ -121,6 +123,7 @@ if ($Package) {
   Copy-Item "$Root\packaging\README-release.txt" "$Stage\README.txt"
   # The DLLs the tools load (z3, sqlite3, zlib, ...) from vcpkg.
   Copy-Item "$Prefix\bin\*.dll" "$Stage\bin\"
+  Run "$Stage\bin\kraftwerk-lift.exe" --version
   $Zip = "$Root\$Name.zip"
   if (Test-Path $Zip) { Remove-Item $Zip }
   Compress-Archive -Path $Stage -DestinationPath $Zip
