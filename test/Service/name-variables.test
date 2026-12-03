@@ -13,7 +13,7 @@
 #
 # RUN: python3 %S/../Inputs/fake-llm.py %t/log -- kraftwerk-server %t/m --name-all --llm=http://127.0.0.1:{port}/v1 | FileCheck %s --check-prefix=JOB
 # JOB: 0x2014a0 -> do_work_{{[0-9]+}} (1 variables)
-# JOB: renamed, 0 failed
+# JOB: renamed, {{[0-9]+}} variables named, 0 failed
 # RUN: FileCheck %s --check-prefix=PROMPT < %t/log
 # PROMPT: uint64_t sub_2014a0(uint64_t rdi, uint64_t mine) {
 #
@@ -25,3 +25,15 @@
 # NOVARS-NOT: variables)
 # RUN: FileCheck %s --check-prefix=IRPROMPT < %t/log2
 # IRPROMPT: define
+#
+# Functions with names (symbols here) keep them and get variable names.
+# RUN: python3 %S/../Inputs/fake-llm.py %t/log3 -- kraftwerk-server %t/full --name-all --llm=http://127.0.0.1:{port}/v1 | FileCheck %s --check-prefix=KEEP
+# KEEP: minilib_write (2 variables)
+# KEEP: 0 renamed, {{[1-9][0-9]*}} variables named
+# RUN: kraftwerk-server %t/full --tool=lift --tool-args='{"addr":"minilib_write","view":"c"}' | FileCheck %s --check-prefix=KEEP-SHOWN
+# KEEP-SHOWN: uint64_t minilib_write(uint64_t first_arg, uint64_t second_arg, uint64_t rdx) {
+#
+# Nothing to name (every function named, variables off): said at once.
+# RUN: rm -f %t/full.kraftwerk.db
+# RUN: not python3 %S/../Inputs/fake-llm.py %t/log4 -- kraftwerk-server %t/full --name-all --tool-args='{"variables":false}' --llm=http://127.0.0.1:{port}/v1 2>&1 | FileCheck %s --check-prefix=NOTHING
+# NOTHING: nothing to name: every function has a name already

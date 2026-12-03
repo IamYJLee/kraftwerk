@@ -36,7 +36,8 @@ export interface LiftResult {
   done: true; ok: boolean; error: string; addr: Hex;
   mach: TextView; llvm: TextView; llvmOpt: TextView; asm: TextView;
   /** Pseudo C of the C view (empty without an ABI). */
-  pseudoC?: TextView;
+  /** `variables`: its parameters and locals as shown (the ones n renames). */
+  pseudoC?: TextView & { variables?: string[] };
   diagnostics: Diagnostic[];
   stats: { iterations: number; tables: number; constantTargets: number; foldedBranches: number; revoked: number; provenBranches?: number; unresolved?: number };
   resolution?: Resolution | null;
@@ -67,8 +68,11 @@ export interface AnalysisStatus { running: boolean; phase?: string; total?: numb
 export interface NamingStatus {
   running: boolean; phase?: string; current?: string; error?: string;
   total?: number; done?: number; renamed?: number; skipped?: number; failed?: number; seconds?: number;
+  /** Parameters and locals named (native). */
+  variables?: number;
   /** Native sessions log `addr`, DEX sessions `sym` (class or method). */
-  log?: { addr?: Hex; sym?: string; name?: string; comment?: string; confidence?: number; error?: string; skipped?: boolean }[];
+  log?: { addr?: Hex; sym?: string; name?: string; comment?: string; confidence?: number; error?: string; skipped?: boolean;
+          variables?: number; kept?: boolean }[];
 }
 export interface NamingOptions {
   onlyUnnamed: boolean; comments: boolean; maxFunctions: number; parallel: number; minConfidence: number;
@@ -145,7 +149,7 @@ export const api = {
     return data as SessionInfo;
   },
   /** CVE matching: {id} fetched (OSV and the fix commit), or local files. */
-  cve: (body: { id?: string; advisory_file?: string; patch_file?: string }) =>
+  cve: (body: { id?: string; advisory_file?: string; patch_file?: string; advisory_text?: string; patch_text?: string }) =>
     req<CveResult>('POST', '/api/cve', body),
   loader: (args: string, stopAt: string, anyway: boolean) =>
     req<any>('POST', '/api/loader', { args, stopAt, anyway }),

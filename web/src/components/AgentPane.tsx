@@ -244,7 +244,7 @@ export function AgentPane() {
         <button className="btn small" onClick={() => setState({ dialog: { kind: 'agentSettings' } })}>Settings</button>
         <button className="btn small" disabled={busy} onClick={() => { setState({ chat: [], agentItems: [] }); saveConversation(); }}>Clear</button>
       </div>
-      {naming && (naming.running || (naming.log?.length ?? 0) > 0) && <NamingPanel dex={isDex} />}
+      {naming && (naming.running || (naming.log?.length ?? 0) > 0 || !!naming.error) && <NamingPanel dex={isDex} />}
       <div className="agent-log" ref={log}
            onScroll={(e) => { const t = e.currentTarget; stick.current = t.scrollTop + t.clientHeight > t.scrollHeight - 40; }}>
         {items.length === 0 && (
@@ -311,7 +311,7 @@ function NamingPanel({ dex }: { dex: boolean }) {
       <div className="naming-head">
         <b>{dex ? 'Naming classes and methods' : 'Naming functions'}</b>
         <span style={{ color: 'var(--fg-dim)' }}>
-          {n.phase}{n.total ? ` · ${n.done}/${n.total} · ${n.renamed} renamed` : ''}{n.failed ? ` · ${n.failed} failed` : ''}
+          {n.phase}{n.total ? ` · ${n.done}/${n.total} · ${n.renamed} renamed` : ''}{n.variables ? ` · ${n.variables} variables` : ''}{n.failed ? ` · ${n.failed} failed` : ''}
           {n.running && n.current ? ` · ${dex ? symLabel(n.current) : n.current}` : ''} · {(n.seconds ?? 0).toFixed(0)}s
         </span>
         <span style={{ flex: 1 }} />
@@ -330,7 +330,8 @@ function NamingPanel({ dex }: { dex: boolean }) {
                 ? <a className="addr-link" title={e.sym} onClick={() => e.sym!.includes('->') && openMethod(e.sym!)}>{dexOriginal(e.sym)}</a>
                 : <a className="addr-link" onClick={() => navigate(big(e.addr ?? '0'))}>{(e.addr ?? '').replace(/^0x/, '')}</a>}{' '}
               {e.error ? <span style={{ color: 'var(--danger)' }}>{e.error.slice(0, 80)}</span>
-                : <><span style={{ color: e.skipped ? 'var(--fg-dim)' : 'var(--func)' }}>{e.name}</span>
+                : <><span style={{ color: e.skipped || e.kept ? 'var(--fg-dim)' : 'var(--func)' }}>{e.name}{e.kept ? ' (kept)' : ''}</span>
+                    {e.variables ? <span style={{ color: 'var(--ok)' }}> +{e.variables} variable{e.variables > 1 ? 's' : ''}</span> : null}
                     <span style={{ color: 'var(--fg-dim)' }}> {e.confidence !== undefined ? `(${e.confidence.toFixed(2)})` : ''} {e.comment && e.comment !== 'thunk' ? '— ' + e.comment : e.comment === 'thunk' ? '— thunk' : ''}</span></>}
             </div>
           ))}

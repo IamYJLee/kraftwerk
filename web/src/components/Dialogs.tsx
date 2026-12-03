@@ -254,6 +254,10 @@ function NameAllDialog() {
       <div className="row"><label>At most</label><input type="number" min={0} value={maxFunctions} onChange={(e) => setMaxFunctions(Number(e.target.value))} /><span className="hint">functions (0 = all)</span></div>
       <div className="row"><label>Parallel requests</label><input type="number" min={1} max={16} value={parallel} onChange={(e) => setParallel(Number(e.target.value))} /><span className="hint">needs llama-server -np N</span></div>
       <div className="row"><label>Min. confidence</label><input type="number" min={0} max={1} step={0.05} value={minConfidence} onChange={(e) => setMinConfidence(Number(e.target.value))} /><span className="hint">skip less certain names</span></div>
+      {onlyUnnamed && unnamed === 0 &&
+        <div className="hint">{variables
+          ? 'Every function has a name already: they keep it and get names for their parameters and variables.'
+          : 'Every function has a name already: there is nothing to name with these options.'}</div>}
       {err && <div className="error-box">{err}</div>}
       <div className="actions"><button className="btn" onClick={close}>Cancel</button><button className="btn primary" onClick={start}>Start</button></div>
     </Modal>

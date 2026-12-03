@@ -124,14 +124,16 @@ struct FixGuard {
 
 std::vector<FixGuard> fixGuards(const PatchHunk &hunk);
 
-/// The advisory and the fix's hunks: from local files (an OSV .json, a
-/// .patch / .diff; at most 4 MB each) or fetched (the advisory for `id`
-/// from OSV, the patches of its FIX commit references when `fetchPatch`).
-/// `notes` collects what could not be fetched.
+/// The advisory and the fix's hunks: given as text (`advisoryText`,
+/// `patchText`: a file the user picked in Studio), from local files (an OSV
+/// .json, a .patch / .diff; at most 4 MB each) or fetched (the advisory for
+/// `id` from OSV, the patches of its FIX commit references when
+/// `fetchPatch`). `notes` collects what could not be fetched.
 llvm::Error loadCveInputs(llvm::StringRef id, llvm::StringRef advisoryFile,
                           llvm::StringRef patchFile, bool fetchPatch,
                           CveAdvisory &adv, std::vector<PatchHunk> &hunks,
-                          std::string &notes);
+                          std::string &notes, llvm::StringRef advisoryText = {},
+                          llvm::StringRef patchText = {});
 
 /// The package a file belongs to, from the local package database (dpkg,
 /// rpm, pacman), and the distribution (/etc/os-release).

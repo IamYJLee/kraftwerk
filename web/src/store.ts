@@ -530,8 +530,8 @@ export function pollNaming() {
   window.clearTimeout(namingTimer);
   api.naming().then(async (n) => {
     setState({ naming: n });
-    if ((n.renamed ?? 0) !== lastRenamed) {
-      lastRenamed = n.renamed ?? 0;
+    if ((n.renamed ?? 0) + (n.variables ?? 0) !== lastRenamed) {
+      lastRenamed = (n.renamed ?? 0) + (n.variables ?? 0);
       if (getState().session?.kind === 'dex') {
         await refreshDexAnnotations();
       } else {
@@ -542,6 +542,6 @@ export function pollNaming() {
       }
     }
     if (n.running) namingTimer = window.setTimeout(pollNaming, 1000);
-    else if (n.phase) setStatus(`naming ${n.phase}: ${n.renamed} renamed, ${n.failed} failed, ${n.skipped} skipped of ${n.total}${n.error ? ' — ' + n.error : ''}`);
+    else if (n.phase) setStatus(`naming ${n.phase}: ${n.renamed} renamed${n.variables ? `, ${n.variables} variables named` : ''}, ${n.failed} failed, ${n.skipped} skipped of ${n.total}${n.error ? ' — ' + n.error : ''}`);
   }).catch(() => {});
 }

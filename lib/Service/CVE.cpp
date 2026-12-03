@@ -185,7 +185,10 @@ std::string service::patchUrlFor(StringRef fixUrl) {
 
 Error service::loadCveInputs(StringRef id, StringRef advisoryFile,
                              StringRef patchFile, bool fetchPatch, CveAdvisory &adv,
-                             std::vector<PatchHunk> &hunks, std::string &notes) {
+                             std::vector<PatchHunk> &hunks, std::string &notes,
+                             StringRef advisoryText, StringRef patchText) {
+  if (advisoryText.size() > (4u << 20) || patchText.size() > (4u << 20))
+    return createStringError("an advisory or patch over 4 MB");
   auto readLocal = [](StringRef path, std::initializer_list<const char *> exts) -> Expected<std::string> {
     if (!llvm::any_of(exts, [&](const char *e) { return path.ends_with(e); }))
       return createStringError("expected a " + join(exts.begin(), exts.end(), " / ") +
@@ -195,7 +198,12 @@ Error service::loadCveInputs(StringRef id, StringRef advisoryFile,
       return createStringError("cannot read " + path.str() + " (missing or over 4 MB)");
     return (*buf)->getBuffer().str();
   };
-  if (!advisoryFile.empty()) {
+  if (!advisoryText.empty()) {
+    auto parsed = parseOsv(advisoryText);
+    if (!parsed)
+      return parsed.takeError();
+    adv = std::move(*parsed);
+  } else if (!advisoryFile.empty()) {
     auto text = readLocal(advisoryFile, {".json"});
     if (!text)
       return text.takeError();
@@ -211,11 +219,15 @@ Error service::loadCveInputs(StringRef id, StringRef advisoryFile,
       return fetched.takeError();
     adv = std::move(*fetched);
   }
-  if (!patchFile.empty()) {
-    auto text = readLocal(patchFile, {".patch", ".diff"});
-    if (!text)
-      return text.takeError();
-    hunks = parsePatch(*text);
+  if (!patchText.empty() || !patchFile.empty()) {
+    std::string text = patchText.str();
+    if (text.empty()) {
+      auto t = readLocal(patchFile, {".patch", ".diff"});
+      if (!t)
+        return t.takeError();
+      text = std::move(*t);
+    }
+    hunks = parsePatch(text);
     // A local diff of the advisory's one fix commit: its source files come
     // from that commit.
     if (adv.fixUrls.size() == 1)

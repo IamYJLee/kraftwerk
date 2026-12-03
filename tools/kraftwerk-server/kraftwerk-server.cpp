@@ -896,6 +896,7 @@ void runAgent(json::Object body, httplib::DataSink &sink) {
 struct NamingJob {
   std::atomic<bool> running{true}, cancel{false};
   std::atomic<unsigned> total{0}, done{0}, renamed{0}, skipped{0}, failed{0};
+  std::atomic<unsigned> variables{0}; // parameters and locals named
   std::mutex mu;
   std::string phase, error, current;
   json::Array log; // recent {addr, name, comment, confidence|error}
@@ -1035,6 +1036,22 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
   }
   x86::Convention conv =
       s->defaultConvention();
+  // Functions that keep their name (a symbol or a user name) are still
+  // visited when variables are named: they get variable names only.
+  auto keepsName = [&](uint64_t a) { return no.onlyUnnamed && !s->nameAt(a).empty(); };
+  if (!no.variables) {
+    bool any = false;
+    for (const FunctionInfo &f : s->functions())
+      any |= !keepsName(f.addr);
+    if (!any) {
+      std::lock_guard<std::mutex> g(job->mu);
+      job->phase = "done";
+      job->error = "nothing to name: every function has a name already (clear \"only functions "
+                   "without a name\", or name parameters and variables)";
+      job->running = false;
+      return;
+    }
+  }
   // Signatures first: they make the code the model sees much clearer.
   if (s->summaries(conv).empty()) {
     setPhase("analyzing signatures");
@@ -1060,7 +1077,7 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
   for (uint64_t a : order) {
     if (!img->isExecutable(a))
       continue;
-    if (no.onlyUnnamed && !s->nameAt(a).empty())
+    if (keepsName(a) && !no.variables)
       continue;
     todo.push_back(a);
     if (no.maxFunctions && todo.size() >= no.maxFunctions)
@@ -1125,6 +1142,11 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
     // Variables are named in the pseudo C: the model sees that (its
     // names are what it answers with), the IR otherwise.
     bool namingVars = no.variables && r.ok && !pseudoVariables(r.pseudoC.text).empty();
+    bool keepName = keepsName(a);
+    if (keepName && !namingVars) { // named, and no variables to name
+      ++job->skipped;
+      return;
+    }
     if (namingVars) {
       llvm::StringRef t = r.pseudoC.text;
       size_t inc = t.rfind("#include");
@@ -1164,6 +1186,7 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
       }
     }
     std::string user = "Function " + s->displayName(a) + " at " + hex(a) +
+                       (keepName ? " (it keeps this name; give it anyway, the variables are what is needed)" : "") +
                        "\n" + (sigLine.empty() ? "" : sigLine + "\n");
     if (!imps.empty()) {
       user += "Imports used:";
@@ -1208,6 +1231,8 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
     }
     auto obj = extractJson(*reply);
     std::string n = obj ? sanitizeName(obj->getString("name").value_or("")) : "";
+    if (n.empty() && obj && keepName)
+      n = s->displayName(a);
     if (n.empty()) {
       ++job->failed;
       logEntry(json::Object{{"addr", hex(a)},
@@ -1222,11 +1247,15 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
                             {"confidence", conf}, {"skipped", true}});
       return;
     }
-    n = uniqueName(n, a);
-    s->setName(a, n);
     std::string comment = obj->getString("comment").value_or("").str();
-    if (no.comments && !comment.empty())
-      s->setComment(a, comment + formatv(" [AI, {0:f2}]", conf).str());
+    if (keepName) {
+      n = s->displayName(a);
+    } else {
+      n = uniqueName(n, a);
+      s->setName(a, n);
+      if (no.comments && !comment.empty())
+        s->setComment(a, comment + formatv(" [AI, {0:f2}]", conf).str());
+    }
     // Variables: checked like the rename_variables tool; the user's own
     // names stay.
     unsigned varsNamed = 0;
@@ -1248,10 +1277,12 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
             ++varsNamed;
           }
       }
-    ++job->renamed;
+    if (!keepName)
+      ++job->renamed;
+    job->variables += varsNamed;
     logEntry(json::Object{{"addr", hex(a)}, {"name", n},
-                          {"comment", comment}, {"confidence", conf},
-                          {"variables", varsNamed}});
+                          {"comment", keepName ? std::string() : comment}, {"confidence", conf},
+                          {"variables", varsNamed}, {"kept", keepName}});
   };
 
   // With parallel requests a function waits for its callees that come
@@ -2136,7 +2167,9 @@ void addRoutes(httplib::Server &svr) {
             body->getString("id").value_or("").trim(),
             body->getString("advisory_file").value_or(""),
             body->getString("patch_file").value_or(""),
-            body->getBoolean("fetch_patch").value_or(true), adv, hunks, notes))
+            body->getBoolean("fetch_patch").value_or(true), adv, hunks, notes,
+            body->getString("advisory_text").value_or(""),
+            body->getString("patch_text").value_or("")))
       return sendError(res, llvm::toString(std::move(e)));
     json::Object result;
     CvePackageHint hint{body->getString("package").value_or("").str(),
@@ -2538,17 +2571,22 @@ void addRoutes(httplib::Server &svr) {
       return sendJson(res, std::move(o));
     }
     // The user's variable names in the pseudo C (stored lifts keep the
-    // printer's names).
+    // printer's names), and its variables as shown: only they can be
+    // renamed (n in the C tab).
     auto withVarNames = [&](json::Object &o) {
       std::shared_ptr<Session> s = state.current();
-      if (!s)
+      auto *pc = o.getObject("pseudoC");
+      if (!s || !pc)
         return;
-      auto names = s->varNames(job->addr);
-      if (names.empty())
+      auto t = pc->getString("text");
+      if (!t)
         return;
-      if (auto *pc = o.getObject("pseudoC"))
-        if (auto t = pc->getString("text"))
-          (*pc)["text"] = applyVarNames(*t, names);
+      std::string text = applyVarNames(*t, s->varNames(job->addr));
+      json::Array vars;
+      for (const std::string &v : pseudoVariables(text))
+        vars.push_back(v);
+      (*pc)["text"] = std::move(text);
+      (*pc)["variables"] = std::move(vars);
     };
     if (!job->stored.empty()) {
       auto v = json::parse(job->stored);
@@ -2694,7 +2732,6 @@ void addRoutes(httplib::Server &svr) {
       no.onlyUnnamed = body->getBoolean("onlyUnnamed").value_or(true);
       no.onlyObfuscated = body->getBoolean("onlyObfuscated").value_or(true);
       no.comments = body->getBoolean("comments").value_or(true);
-    no.variables = body->getBoolean("variables").value_or(true);
       no.maxFunctions = unsigned(body->getInteger("maxFunctions").value_or(0));
       no.parallel = unsigned(std::clamp<int64_t>(body->getInteger("parallel").value_or(1), 1, 16));
       no.minConfidence = body->getNumber("minConfidence").value_or(0.0);
@@ -2744,6 +2781,7 @@ void addRoutes(httplib::Server &svr) {
                       {"total", j->total.load()},
                       {"done", j->done.load()},
                       {"renamed", j->renamed.load()},
+                      {"variables", j->variables.load()},
                       {"skipped", j->skipped.load()},
                       {"failed", j->failed.load()},
                       {"seconds", std::chrono::duration<double>(
@@ -3029,8 +3067,8 @@ int main(int argc, char **argv) {
             llvm::outs() << " (" << *nv << " variables)";
           llvm::outs() << "\n";
         }
-      llvm::outs() << job->renamed << " renamed, " << job->failed << " failed, "
-                   << job->skipped << " skipped of " << job->total << "\n";
+      llvm::outs() << job->renamed << " renamed, " << job->variables << " variables named, "
+                   << job->failed << " failed, " << job->skipped << " skipped of " << job->total << "\n";
       if (!job->error.empty())
         llvm::errs() << job->error << "\n";
       return job->error.empty() ? 0 : 1;

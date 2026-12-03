@@ -1,10 +1,10 @@
-# Kraftwerk handover (2026-12-02, session 10)
+# Kraftwerk handover (2026-12-03, session 11)
 
 Start here in a new session, then read `docs/design.md`.
 
 ## Status in one paragraph
 
-Kraftwerk (formerly Heber) is an MLIR-based x86-64 lifter for obfuscated code. Milestone 1 is done: compiled x86-64 functions (487 mnemonics with their own semantics, incl. SSE up to 4.2, AVX/AVX2, FMA, F16C, BMI1/2 and scalar/packed FP, plus 194 VEX mnemonics lifted through their legacy SSE semantics) lift to the `mach` dialect, export to LLVM IR and match Unicorn or, for VEX code, the host CPU on random state; 99.99% of the functions in the locally built LLVM tools and 99.95% in unprotected Windows binaries lift without gaps, and all four protected samples lift without gaps. Cleanup passes make the output readable: stack promotion, calling-convention pruning (`--abi=sysv|win64`), read-only image constants and lane vectorization (`clz32` matches Saturn exactly after LLVM -O2; `guarded` is 228 instructions against Saturn's 282). Milestone 2 is well under way: `--resolve` iterates lift and simplify to resolve jump tables (bounded, unbounded, two-level), constant computed jumps, merges of constant targets and constant conditional branches, always exactly (unresolved edges stay `mach.jump_indirect`). Milestone 3 has started: SiMBA (the user's own project) is linked as a library; `--mba` simplifies linear MBAs exactly and nonlinear ones at 64 bits through a 16-bit candidate plus an exact proof. For PE files, `--emulate-loader` runs the loader stub in Unicorn with a minimal Windows environment and lifts from the state it hands over; the difftest runs Windows functions in that environment, with callees bridged to Unicorn. Since then: front ends for AArch64, i386, ARMv7 and Android DEX (sessions 7-9), Kraftwerk Studio, and a first cut of VM devirtualization as a `vm` dialect (session 10, docs/vm-dialect.md). 82 lit tests pass in `build` and `build-arm` (SiMBA tests need `-DKRAFTWERK_SIMBA_DIR`, one needs a host with AVX2 and FMA, the DEX tests need the Android SDK tools).
+Kraftwerk (formerly Heber) is an MLIR-based x86-64 lifter for obfuscated code. Milestone 1 is done: compiled x86-64 functions (487 mnemonics with their own semantics, incl. SSE up to 4.2, AVX/AVX2, FMA, F16C, BMI1/2 and scalar/packed FP, plus 194 VEX mnemonics lifted through their legacy SSE semantics) lift to the `mach` dialect, export to LLVM IR and match Unicorn or, for VEX code, the host CPU on random state; 99.99% of the functions in the locally built LLVM tools and 99.95% in unprotected Windows binaries lift without gaps, and all four protected samples lift without gaps. Cleanup passes make the output readable: stack promotion, calling-convention pruning (`--abi=sysv|win64`), read-only image constants and lane vectorization (`clz32` matches Saturn exactly after LLVM -O2; `guarded` is 228 instructions against Saturn's 282). Milestone 2 is well under way: `--resolve` iterates lift and simplify to resolve jump tables (bounded, unbounded, two-level), constant computed jumps, merges of constant targets and constant conditional branches, always exactly (unresolved edges stay `mach.jump_indirect`). Milestone 3 has started: SiMBA (the user's own project) is linked as a library; `--mba` simplifies linear MBAs exactly and nonlinear ones at 64 bits through a 16-bit candidate plus an exact proof. For PE files, `--emulate-loader` runs the loader stub in Unicorn with a minimal Windows environment and lifts from the state it hands over; the difftest runs Windows functions in that environment, with callees bridged to Unicorn. Since then: front ends for AArch64, i386, ARMv7 and Android DEX (sessions 7-9), Kraftwerk Studio, a first cut of VM devirtualization as a `vm` dialect (session 10, docs/vm-dialect.md), and in session 11 Mach-O, a security review, CVE matching against a binary (guards proven with Z3, struct layouts from DWARF, source or the code itself) and names for parameters and variables in the pseudo C. 86 lit tests pass in `build-arm` (85 and 1 unsupported in `build`) (SiMBA tests need `-DKRAFTWERK_SIMBA_DIR`, one needs a host with AVX2 and FMA, the DEX tests need the Android SDK tools).
 
 ## Starting a new session
 
@@ -508,7 +508,72 @@ Plan and status: `docs/dex-design.md`. Committed on branch `android-dex` (no rem
   fixed a use-after-free (StringRef to a temporary) in the i386 import
   convention lookup.
 
-## Next steps
+## Session 11, continued: Studio and the agent
+
+- **Variable names** (`lib/Service/VarNames.cpp`, table `var_names`):
+  parameters and locals of the pseudo C get names, keyed by the lift
+  address and the printer's name (`rdi`, `local_18`, `t3`), applied when
+  the pseudo C is shown (the `lift` tool's view c, `/api/jobs/N`; stored
+  lifts keep the printer's names, so no relift). Agent tool
+  `rename_variables` (checks: a variable of the function, a C identifier,
+  no clash; `planVarRenames`); Studio: `n` on a variable in the C tab (the
+  server sends the shown variables with the pseudo C; other words, e.g.
+  `return`, only get a status message); the "Name functions…" job names
+  variables too (option, on by default; the model gets the pseudo C;
+  functions that keep their name are visited for their variables; "nothing
+  to name" ends the job at once; native one-shot `--name-all`). Tests:
+  `test/Service/var-names.test`, `name-variables.test` (fake LLM in
+  `test/Inputs/fake-llm.py`). **Known limit:** a temporary's printer name
+  depends on the lift options (MBA, optimisation, callee summaries), so a
+  name given under one set of options can land on another temporary under
+  others; parameters and stack slots are stable.
+- **Stored lifts survive rebuilds**: derived data is tied to the binary,
+  the Kraftwerk version and `kLiftFormat` (`Session::openDatabase`), no
+  longer to the executable's mtime (every rebuild used to drop all stored
+  lifts). Bump `kLiftFormat` when stored output must not survive.
+- The naming job lifts with the binary's ABI (it was win64/sysv also on
+  AArch64). AArch64 in the toolbar: returns `x0 (C)`, ABI menu aapcs64
+  only, a remembered ABI of the other architecture is reset on open.
+- Code views take keyboard focus (read-only CodeMirror content did not, so
+  keys reached the page shortcuts). Version printed at server start and
+  shown in the toolbar (`/api/state` `version`). Starfield is the default
+  theme.
+- CVE pane: Open per function, "where it matches" lists every evidence
+  instruction as a link; with local files a click on a field opens a file
+  dialog and the text is sent (`advisory_text`, `patch_text`).
+- Not looked at in a browser this session (no automation available here):
+  `n` on variables, the CVE file dialog and locations, the naming panel's
+  new counters. Checked through the API, the tools and the TypeScript build.
+
+## Next items (in priority order)
+
+1. **Look at this session's Studio changes in a browser**: `n` on a
+   variable (and on a keyword: status message only), the CVE pane's file
+   dialog and "where it matches", the naming panel with "(kept)" and
+   variable counts, the AArch64 toolbar labels.
+2. **Variable names, robust keys**: key temporaries by the instruction
+   that defines them (the line's address plus position) instead of the
+   printer's `tN`, so names survive other lift options; then variable
+   types (retype a parameter as `char *`, a struct pointer), names in the
+   mach/LLVM views, and locals in the DEX pseudo-Java.
+3. **CVE matching**: use the removed (vulnerable) guard as evidence for
+   "vulnerable", also under inferred layouts; locate changed functions in
+   stripped binaries without strings (call-graph and constant
+   fingerprints); C++ members (`this->len`); fetch the full fixed file
+   when the hunk header cuts off the signature; a test of the live fetch
+   path (needs network, so outside lit).
+4. **Security open items** (`docs/security.md`): a per-run API token for
+   Studio (other local users, LAN use); fuzz the ELF, PE and DEX loaders
+   like Mach-O; a warning from `kraftwerk-difftest` on untrusted inputs.
+5. **Git history**: two early commits (f48799f, and file contents in
+   41b457d..bb6bf66) hold names that must not be public; rewriting them
+   needs a force-push, waiting for the user's explicit approval.
+6. **Mach-O gaps**: Apple's variadic convention (stack arguments to
+   printf-like imports); Objective-C selectors for objc_msgSend.
+7. **VM devirtualization, instruction gaps, MBA, signatures**: as in the
+   numbered list below.
+
+## Next steps (by area)
 
 **ARMv7** is complete for compiled code (soft and hard float, see
 `docs/x86-armv7-plan.md`); obfuscation work on ARM waits for samples.

@@ -4,7 +4,7 @@
 import { useMemo } from 'react';
 import { big, hex, type LiftOptions } from '../api';
 import { asmLanguage, cLanguage, llvmLanguage, mlirLanguage } from '../lang/languages';
-import { cancelLift, liftCurrent, navigate, setLiftOptions, setState, useStore, displayName, type State } from '../store';
+import { cancelLift, liftCurrent, navigate, setLiftOptions, setState, setStatus, useStore, displayName, type State } from '../store';
 import { CodeView, type LineBadge } from './CodeView';
 import { bubbleKind, bubbleTitle, openCveDiff } from './CveBubble';
 
@@ -163,7 +163,12 @@ export function OutputPane() {
                   highlight={cursor !== null ? hex(cursor) : null}
                   onAddrClick={(a) => navigate(big(a), false)}
                   lineBadges={cveBadges}
-                  onRenameWord={tab === 'c' && lift ? (word) => setState({ dialog: { kind: 'renameVar', addr: lift.addr, word } }) : undefined} />
+                  onRenameWord={tab === 'c' && lift ? (word) => {
+                    // Only parameters and locals: not keywords, types,
+                    // functions or globals.
+                    if (r.pseudoC?.variables?.includes(word)) setState({ dialog: { kind: 'renameVar', addr: lift.addr, word } });
+                    else setStatus(`${word} is not a parameter or local variable of this function (n renames those here)`);
+                  } : undefined} />
       );
     }
   }

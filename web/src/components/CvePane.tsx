@@ -3,7 +3,7 @@
 // and looks for the fix's fingerprints in their lifted code
 // (lib/Service/CVE.cpp). Addresses open the function; the agent can take it
 // from there (it has the same tools: cve_lookup, cve_match).
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { api, big } from '../api';
 import { navigate, openFunction, setCveResult, useStore } from '../store';
 
@@ -15,8 +15,19 @@ const verdictColor = (v: string) =>
 export function CvePane() {
   const session = useStore((s) => s.session);
   const [id, setId] = useState('');
+  // Local files: picked in a file dialog (their content is sent), or a
+  // path on the server's machine (deep links: ?cve_advisory=…).
   const [advisory, setAdvisory] = useState('');
   const [patch, setPatch] = useState('');
+  const [advisoryFile, setAdvisoryFile] = useState<{ name: string; text: string } | null>(null);
+  const [patchFile, setPatchFile] = useState<{ name: string; text: string } | null>(null);
+  const advisoryInput = useRef<HTMLInputElement>(null);
+  const patchInput = useRef<HTMLInputElement>(null);
+  const pick = async (f: File | undefined, set: (v: { name: string; text: string } | null) => void) => {
+    if (!f) return;
+    if (f.size > 4 << 20) { setError(f.name + ': over 4 MB'); return; }
+    set({ name: f.name, text: await f.text() });
+  };
   const [local, setLocal] = useState(false);
   const [busyLocal, setBusy] = useState(false);
   const [errorLocal, setError] = useState('');
@@ -33,8 +44,13 @@ export function CvePane() {
   const run = async () => {
     setBusy(true); setError(''); setCveResult(null);
     try {
-      const r = await api.cve(local ? { id, advisory_file: advisory, patch_file: patch || undefined }
-                                    : { id: id.trim() });
+      const r = await api.cve(local
+        ? {
+            id,
+            ...(advisoryFile ? { advisory_text: advisoryFile.text } : { advisory_file: advisory }),
+            ...(patchFile ? { patch_text: patchFile.text } : patch ? { patch_file: patch } : {}),
+          }
+        : { id: id.trim() });
       setCveResult(r); // shown here, and as markers in the listing, graph and code views
     } catch (e: any) {
       setError(String(e.message ?? e));
@@ -49,15 +65,26 @@ export function CvePane() {
         <input type="text" placeholder="CVE-2024-12345" value={id} spellCheck={false}
                onChange={(e) => setId(e.target.value)}
                onKeyDown={(e) => { if (e.key === 'Enter' && !busy) run(); }} />
-        <button className="btn primary" disabled={busy || (!id.trim() && !(local && advisory))} onClick={run}>
+        <button className="btn primary" disabled={busy || (!id.trim() && !(local && (advisory || advisoryFile)))} onClick={run}>
           {busy ? 'Checking…' : 'Check'}
         </button>
         <label title="Use a local OSV advisory and patch instead of fetching them">
           <input type="checkbox" checked={local} onChange={(e) => setLocal(e.target.checked)} /> local files
         </label>
         {local && <>
-          <input type="text" placeholder="advisory.json (OSV)" value={advisory} onChange={(e) => setAdvisory(e.target.value)} />
-          <input type="text" placeholder="fix.patch (optional)" value={patch} onChange={(e) => setPatch(e.target.value)} />
+          <input type="text" readOnly className="file-field" title="Click to choose the OSV advisory (.json)"
+                 placeholder="advisory.json (OSV) — click to choose" value={advisoryFile?.name ?? advisory}
+                 onClick={() => advisoryInput.current?.click()} />
+          <input type="text" readOnly className="file-field" title="Click to choose the fix (.patch / .diff)"
+                 placeholder="fix.patch (optional) — click to choose" value={patchFile?.name ?? patch}
+                 onClick={() => patchInput.current?.click()} />
+          {(advisoryFile || patchFile || advisory || patch) &&
+            <button className="btn small" title="Forget the chosen files"
+                    onClick={() => { setAdvisoryFile(null); setPatchFile(null); setAdvisory(''); setPatch(''); }}>×</button>}
+          <input ref={advisoryInput} type="file" hidden accept=".json,application/json"
+                 onChange={(e) => { void pick(e.target.files?.[0], (v) => { setAdvisoryFile(v); setAdvisory(''); }); e.target.value = ''; }} />
+          <input ref={patchInput} type="file" hidden accept=".patch,.diff,text/x-patch,text/x-diff,text/plain"
+                 onChange={(e) => { void pick(e.target.files?.[0], (v) => { setPatchFile(v); setPatch(''); }); e.target.value = ''; }} />
         </>}
       </div>
       <div className="pane-body" style={{ padding: 8 }}>
