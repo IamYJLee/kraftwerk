@@ -190,6 +190,7 @@ export function App() {
       if (saved) { e.api.fromJSON(JSON.parse(saved)); restored = e.api.panels.length > 0; }
     } catch { restored = false; }
     if (!restored) defaultLayout(e.api);
+    else e.api.getPanel('disasm')?.api.setTitle('Disassembly View');
     e.api.onDidLayoutChange(() => {
       try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(e.api.toJSON())); } catch { /* ignore */ }
     });

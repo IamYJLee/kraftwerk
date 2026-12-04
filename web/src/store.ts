@@ -127,7 +127,10 @@ export interface State {
 }
 
 const savedTheme = (() => {
-  try { return (localStorage.getItem('kw.theme') as ThemeName) || 'starfield'; } catch { return 'starfield'; }
+  try {
+    const raw = localStorage.getItem('kw.theme');
+    return THEMES.some((t) => t.id === raw) ? (raw as ThemeName) : 'starfield';
+  } catch { return 'starfield'; }
 })();
 const savedLiftOptions = (() => {
   try {
