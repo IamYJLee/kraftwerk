@@ -115,6 +115,8 @@ struct Memory {
   std::vector<PendingStore> pendingStores; // deferred stores inside evalDiamond
   bool unknownStore = false;        // a store through an unknown address
   bool externalCall = false;        // an external API call ran
+  bool stackEscaped = false;        // a stack pointer escaped to an external call
+  int64_t escapedFloor = INT64_MAX; // lowest sp-relative offset visible via token
   Value token;
 };
 using MemoryPtr = std::shared_ptr<const Memory>;
@@ -159,13 +161,18 @@ public:
             OpBuilder &b, Value entrySp, Value entryMem, bool assume)
       : image(image), arch(arch), opts(opts), stats(stats), b(b),
         entrySp(entrySp), entryMem(entryMem), assume(assume),
-        callees(ModuleOp::create(b.getUnknownLoc())) {}
+        callees(ModuleOp::create(b.getUnknownLoc())) {
+    for (const auto &seg : image.segments())
+      if (seg.name == ".loader_heap")
+        loaderHeapRanges.push_back({seg.addr, seg.addr + seg.bytes.size()});
+  }
 
   /// Evaluates the top-level function `f` into `out`, emitting multi-block CFG
   /// (`cf.cond_br` + `func.return`) whenever control flow splits on input data
   /// (either native branches or virtual conditional branches).
   bool runTop(func::FuncOp f, func::FuncOp out, ArrayRef<LV> args,
               uint64_t entry) {
+    rootEntry = entry;
     struct Task {
       Block *outBlk;
       Block *blk;
@@ -610,6 +617,9 @@ public:
           llvm::formatv("rdtsc = 0 ({0} {1})", assumedRdtsc,
                         assumedRdtsc == 1 ? "query" : "queries")
               .str());
+    for (uint32_t leaf : assumedCpuid)
+      stats.envAssumptions.push_back(
+          llvm::formatv("cpuid({0:x}) from loader CPU", leaf).str());
     for (const std::string &name : assumedNoBreakpoints)
       stats.envAssumptions.push_back("no 0xCC breakpoint on " + name);
   }
@@ -638,12 +648,42 @@ private:
   const DevirtualizeOptions &opts;
   DevirtualizeStats &stats;
   OpBuilder &b;
+  uint64_t rootEntry = 0;
   Value entrySp;
   Value entryMem;
   Value retAddrSym; // lazy load of [entry_sp] if the VM inspects *retAddr
   bool assume; // writable bytes not yet written hold their image value
   unsigned assumedRdtsc = 0;
+  std::set<uint32_t> assumedCpuid;
   std::set<std::string> assumedNoBreakpoints;
+  std::set<uint64_t> interpreterCallees;
+  SmallVector<std::pair<uint64_t, uint64_t>, 2> loaderHeapRanges;
+  int64_t minMaterializedStackOff = INT64_MAX;
+
+  bool isLoaderHeap(uint64_t a) const {
+    for (auto [lo, hi] : loaderHeapRanges)
+      if (a >= lo && a < hi)
+        return true;
+    return false;
+  }
+
+  bool exprUsesValue(Value root, Value needle) const {
+    if (!root || !needle)
+      return false;
+    SmallVector<Value> work{root};
+    DenseSet<Value> seen;
+    while (!work.empty() && seen.size() < 64) {
+      Value cur = work.pop_back_val();
+      if (cur == needle)
+        return true;
+      if (!cur || !seen.insert(cur).second)
+        continue;
+      if (Operation *d = cur.getDefiningOp())
+        for (Value o : d->getOperands())
+          work.push_back(o);
+    }
+    return false;
+  }
   unsigned diamondDepth = 0;
   bool allowSplit = false;
   Value pendingSplit;
@@ -1026,6 +1066,27 @@ private:
     return false;
   }
 
+  bool exprReadsConstAddr(Value root, uint64_t addr) const {
+    SmallVector<Value> work{root};
+    DenseSet<Value> seen;
+    while (!work.empty() && seen.size() < 64) {
+      Value cur = work.pop_back_val();
+      if (!cur || !seen.insert(cur).second)
+        continue;
+      if (auto ld = cur.getDefiningOp<mach::LoadOp>()) {
+        APInt c;
+        if (matchPattern(ld.getAddr(), m_ConstantInt(&c)) &&
+            c.getZExtValue() == addr)
+          return true;
+        continue;
+      }
+      if (Operation *d = cur.getDefiningOp())
+        for (Value o : d->getOperands())
+          work.push_back(o);
+    }
+    return false;
+  }
+
   std::optional<ImportTarget> matchImportTarget(const LV &tgt) {
     if (tgt.kind != LV::Val || !tgt.v)
       return std::nullopt;
@@ -1077,8 +1138,121 @@ private:
           }
         }
       }
+      // External thunk constant + anti-breakpoint offset folded into a
+      // two-valued expression (e.g. `(*(uint8_t*)thunk == 0xCC) ? thunk+2 : thunk`).
+      if (auto tv = matchTwoValued(tgt.v, tgt.v.getLoc());
+          tv && tv->cTrue != tv->cFalse) {
+        auto tryThunk = [&](const APInt &cand) -> std::optional<ImportTarget> {
+          uint64_t a = cand.getZExtValue();
+          auto it = image.importThunks().find(a);
+          if (it == image.importThunks().end())
+            return std::nullopt;
+          if (!tv->cond || exprReadsConstAddr(tv->cond, a)) {
+            assumedNoBreakpoints.insert(it->second);
+            return ImportTarget{constant(cand, tgt.v.getLoc()), it->second, a};
+          }
+          return std::nullopt;
+        };
+        if (auto imp = tryThunk(tv->cTrue))
+          return imp;
+        if (auto imp = tryThunk(tv->cFalse))
+          return imp;
+      }
     }
     return std::nullopt;
+  }
+
+  Value materializeStackAddr(int64_t off, int8_t scale, Location loc) {
+    unsigned pw = arch->pointerBytes * 8;
+    Value offC = constant(APInt(pw, uint64_t(off)), loc);
+    if (scale == -1)
+      return arith::SubIOp::create(b, loc, offC, entrySp);
+    return off == 0 ? entrySp
+                    : Value(arith::AddIOp::create(b, loc, entrySp, offC));
+  }
+
+  /// Flushes tracked non-RetAddr stack bytes at `off >= floor` into `token`
+  /// via `mach.store` so an external call observes stack arguments and any
+  /// local buffers whose address escaped. Sets `sawStackPtr` if a flushed
+  /// stack slot holds a stack pointer.
+  Value flushStackToMem(const Memory &m, int64_t floor, Value token,
+                        Location loc, bool &sawStackPtr) {
+    auto it = m.bytes.lower_bound(floor);
+    while (it != m.bytes.end()) {
+      int64_t off = it->first;
+      const Byte &first = it->second;
+      if (first.retAddr || (!first.v && !first.stackOff)) {
+        ++it;
+        continue;
+      }
+      // Contiguous whole stack pointer (Stack or StackSelect).
+      if (first.stackOff && first.idx == 0) {
+        unsigned pw = arch->pointerBytes;
+        bool whole = true;
+        auto probe = it;
+        for (unsigned k = 0; k < pw; ++k) {
+          if (probe == m.bytes.end() || probe->first != off + int64_t(k) ||
+              probe->second.stackOff != first.stackOff ||
+              probe->second.stackOff2 != first.stackOff2 ||
+              probe->second.stackScale != first.stackScale ||
+              probe->second.v != first.v || probe->second.idx != k) {
+            whole = false;
+            break;
+          }
+          ++probe;
+        }
+        if (whole) {
+          sawStackPtr = true;
+          Value ptrVal;
+          if (first.stackScale == 2 && first.v && !containsUntracked(first.v)) {
+            Value tAddr = materializeStackAddr(*first.stackOff, 1, loc);
+            Value fAddr = materializeStackAddr(first.stackOff2, 1, loc);
+            ptrVal = arith::SelectOp::create(b, loc, first.v, tAddr, fAddr);
+          } else {
+            ptrVal = materializeStackAddr(*first.stackOff, first.stackScale, loc);
+          }
+          Value addr = materializeStackAddr(off, 1, loc);
+          token = mach::StoreOp::create(b, loc, token.getType(), ptrVal, token,
+                                        addr);
+          it = probe;
+          continue;
+        }
+      }
+      // Contiguous whole SSA value.
+      if (first.v && !first.stackOff && !containsUntracked(first.v) &&
+          first.idx == 0) {
+        unsigned bw = first.v.getType().getIntOrFloatBitWidth();
+        if (bw % 8 == 0) {
+          unsigned nb = bw / 8;
+          bool whole = true;
+          auto probe = it;
+          for (unsigned k = 0; k < nb; ++k) {
+            if (probe == m.bytes.end() || probe->first != off + int64_t(k) ||
+                probe->second.stackOff || probe->second.retAddr ||
+                probe->second.v != first.v || probe->second.idx != k) {
+              whole = false;
+              break;
+            }
+            ++probe;
+          }
+          if (whole) {
+            Value addr = materializeStackAddr(off, 1, loc);
+            token = mach::StoreOp::create(b, loc, token.getType(), first.v,
+                                          token, addr);
+            it = probe;
+            continue;
+          }
+        }
+      }
+      // Single byte fallback (skip partial stack pointers or untracked values).
+      if (first.v && !first.stackOff && !containsUntracked(first.v)) {
+        Value bv = extractByteVal(first, loc);
+        Value addr = materializeStackAddr(off, 1, loc);
+        token = mach::StoreOp::create(b, loc, token.getType(), bv, token, addr);
+      }
+      ++it;
+    }
+    return token;
   }
 
   /// Emit an external import call and compute the post-call machine state
@@ -1097,47 +1271,85 @@ private:
     if (memLV.kind != LV::Mem)
       return failAt("an external call with untracked memory state", loc);
 
+    unsigned pops = 0;
+    if (arch->arch == common::Arch::X86_32)
+      pops = x86::importPops(imp.name);
+    int64_t afterSp = spLV.off + int64_t(arch->callPushBytes) + int64_t(pops);
+
     auto ci = common::conventionInfo(effectiveConvention());
+    bool stackEscapesNow = memLV.mem->stackEscaped;
+    for (unsigned i = 0; i < stateVals.size(); ++i) {
+      if (ci.arguments[i] &&
+          (stateVals[i].kind == LV::Stack ||
+           stateVals[i].kind == LV::StackSelect))
+        stackEscapesNow = true;
+    }
+
+    // Flush caller's frame bytes at `off >= afterSp` (stack arguments and any
+    // local buffers passed by pointer) to memory before the call.
+    bool sawStackPtrOnStack = false;
+    Value memToken = flushStackToMem(*memLV.mem, afterSp, memLV.mem->token, loc,
+                                     sawStackPtrOnStack);
+    if (sawStackPtrOnStack)
+      stackEscapesNow = true;
+
     SmallVector<Value> callArgs;
     callArgs.reserve(stateVals.size());
     for (unsigned i = 0; i < stateVals.size(); ++i) {
       const LV &lv = stateVals[i];
       if (i == arch->spIdx) {
-        callArgs.push_back(arith::AddIOp::create(
-            b, loc, entrySp, constant(APInt(64, uint64_t(lv.off)), loc)));
+        callArgs.push_back(materializeStackAddr(lv.off, lv.scale, loc));
       } else if (i == arch->memIdx) {
-        callArgs.push_back(lv.mem->token);
+        callArgs.push_back(memToken);
       } else if (lv.kind == LV::Val && !containsUntracked(lv.v)) {
         callArgs.push_back(lv.v);
-      } else if (lv.kind == LV::Stack) {
+      } else if (lv.kind == LV::Stack && lv.scale == 1) {
         if (ci.arguments[i])
-          return failAt("a stack address escapes into an external call", loc);
-        callArgs.push_back(mach::UndefOp::create(b, loc, resultTypes[i]));
+          callArgs.push_back(materializeStackAddr(lv.off, lv.scale, loc));
+        else
+          callArgs.push_back(mach::UndefOp::create(b, loc, resultTypes[i]));
+      } else if (lv.kind == LV::StackSelect && lv.v &&
+                 !containsUntracked(lv.v)) {
+        if (ci.arguments[i]) {
+          Value tAddr = materializeStackAddr(lv.off, 1, loc);
+          Value fAddr = materializeStackAddr(lv.off2, 1, loc);
+          callArgs.push_back(
+              arith::SelectOp::create(b, loc, lv.v, tAddr, fAddr));
+        } else {
+          callArgs.push_back(mach::UndefOp::create(b, loc, resultTypes[i]));
+        }
       } else {
         // Untracked or RetAddr in a non-argument register (or dead flags).
         if (ci.arguments[i])
-          return failAt("an untracked argument passed to an external call", loc);
+          return failAt(
+              llvm::formatv(
+                  "an untracked argument ({0}) passed to external call {1}",
+                  arch->valueName(i), imp.name)
+                  .str(),
+              loc);
         callArgs.push_back(mach::UndefOp::create(b, loc, resultTypes[i]));
       }
     }
 
     auto call = mach::CallOp::create(b, loc, resultTypes, imp.targetVal,
                                      callArgs);
-    unsigned pops = 0;
-    if (arch->arch == common::Arch::X86_32)
-      pops = x86::importPops(imp.name);
     if (pops)
       call->setAttr("kraftwerk.pops", b.getI64IntegerAttr(pops));
 
-    int64_t afterSp = spLV.off + int64_t(arch->callPushBytes) + int64_t(pops);
     auto nextMem = std::make_shared<Memory>(*memLV.mem);
     nextMem->token = call.getResult(arch->memIdx);
     nextMem->globals.clear();
     nextMem->externalCall = true;
+    if (stackEscapesNow) {
+      nextMem->stackEscaped = true;
+      nextMem->escapedFloor = std::min(nextMem->escapedFloor, afterSp);
+    }
     // Drop stack bytes below the returned stack pointer (callee's frame and
-    // the popped return address).
+    // the popped return address). If a stack pointer escaped into the call,
+    // also invalidate all non-RetAddr stack bytes at or above `afterSp` so
+    // subsequent reads load the post-call values from `nextMem->token`.
     for (auto it = nextMem->bytes.begin(); it != nextMem->bytes.end();) {
-      if (it->first < afterSp)
+      if (it->first < afterSp || (stackEscapesNow && !it->second.retAddr))
         it = nextMem->bytes.erase(it);
       else
         ++it;
@@ -1170,8 +1382,24 @@ private:
       return JumpOutcome::Returned;
     }
 
-    // 2. Jump / VM-exit-ret into an external import (IAT slot or thunk).
-    if (auto imp = matchImportTarget(tgt)) {
+    // 2. Jump / VM-exit-ret into an external import (IAT slot or thunk) or a
+    // known local function start (e.g. a non-virtualized .pdata helper called
+    // via VMExit).
+    auto callTarget = matchImportTarget(tgt);
+    if (!callTarget && isRet && (frame.entered || stats.interpreters > 0)) {
+      if (auto c = constOf(tgt)) {
+        uint64_t dst = c->getZExtValue();
+        const auto &funcs = image.functions();
+        if (dst != rootEntry && image.isExecutable(dst) &&
+            std::binary_search(funcs.begin(), funcs.end(), dst)) {
+          std::string name =
+              image.symbolAt(dst).value_or(
+                  llvm::formatv("sub_{0:x}", dst).str());
+          callTarget = ImportTarget{tgt.v, std::move(name), dst};
+        }
+      }
+    }
+    if (callTarget) {
       if (frame.entered)
         emitVMExit(loc, frame);
       LV spLV = stateVals[arch->spIdx];
@@ -1181,7 +1409,7 @@ private:
         return JumpOutcome::Failed;
       }
       // Read the continuation return address sitting at [rsp] (pushed before
-      // entering the import, just as x86 `call` pushes its return address).
+      // entering the callee, just as x86 `call` pushes its return address).
       auto contAddr = readStack(
           *memLV.mem, spLV.off, arch->pointerBytes,
           b.getIntegerType(arch->pointerBytes * 8), loc, nullptr);
@@ -1189,7 +1417,7 @@ private:
         return JumpOutcome::Failed;
 
       SmallVector<Type> stateTypes = arch->types(b.getContext());
-      auto after = emitExternalCall(loc, *imp, stateVals, stateTypes);
+      auto after = emitExternalCall(loc, *callTarget, stateVals, stateTypes);
       if (!after)
         return JumpOutcome::Failed;
       stateVals = std::move(*after);
@@ -1222,6 +1450,11 @@ private:
     // 3. Constant executable address -> threaded handler dispatch or push/ret.
     if (auto c = constOf(tgt)) {
       uint64_t dst = c->getZExtValue();
+      if (!isRet && addrOf(loc) && *addrOf(loc) == dst) {
+        failAt(llvm::formatv("an unsupported instruction at {0:x}", dst).str(),
+               loc);
+        return JumpOutcome::Failed;
+      }
       if (!image.isExecutable(dst)) {
         failAt(llvm::formatv("an indirect jump to non-executable {0:x}", dst)
                    .str(),
@@ -1370,6 +1603,8 @@ private:
       if (t.mem->token != f.mem->token ||
           t.mem->unknownStore != f.mem->unknownStore ||
           t.mem->externalCall != f.mem->externalCall ||
+          t.mem->stackEscaped != f.mem->stackEscaped ||
+          t.mem->escapedFloor != f.mem->escapedFloor ||
           t.mem->globals != f.mem->globals ||
           !equalPendingStores(t.mem->pendingStores, f.mem->pendingStores))
         return std::nullopt;
@@ -1379,6 +1614,8 @@ private:
       merged->pendingStores = t.mem->pendingStores;
       merged->unknownStore = t.mem->unknownStore;
       merged->externalCall = t.mem->externalCall;
+      merged->stackEscaped = t.mem->stackEscaped;
+      merged->escapedFloor = t.mem->escapedFloor;
       // Merge stack bytes present in either arm.
       auto itT = t.mem->bytes.begin(), endT = t.mem->bytes.end();
       auto itF = f.mem->bytes.begin(), endF = f.mem->bytes.end();
@@ -1769,7 +2006,15 @@ private:
     return APInt::getAllOnes(w);
   }
 
-  BitInfo extractBit(Value v, unsigned bit, unsigned depth = 0) const {
+  Value materializeBit(const BitInfo &bi, Location loc) {
+    if (bi.known)
+      return constant(APInt(1, *bi.known ? 1 : 0), loc);
+    if (!bi.inverted)
+      return bi.sym;
+    return arith::XOrIOp::create(b, loc, bi.sym, constant(APInt(1, 1), loc));
+  }
+
+  BitInfo extractBit(Value v, unsigned bit, unsigned depth = 0) {
     if (!v || depth > 24)
       return {};
     auto it = dyn_cast<IntegerType>(v.getType());
@@ -1786,6 +2031,7 @@ private:
     Operation *def = v.getDefiningOp();
     if (!def)
       return {};
+    Location loc = def->getLoc();
     if (auto ext = dyn_cast<arith::ExtUIOp>(def)) {
       unsigned sw = ext.getIn().getType().getIntOrFloatBitWidth();
       if (bit >= sw)
@@ -1865,6 +2111,12 @@ private:
         return b2;
       if (b2.known && !*b2.known)
         return a;
+      if (a.sym && b2.sym) {
+        if (sameValue(a.sym, b2.sym))
+          return a.inverted == b2.inverted ? a : BitInfo{true, Value(), false};
+        Value va = materializeBit(a, loc), vb = materializeBit(b2, loc);
+        return {std::nullopt, arith::OrIOp::create(b, loc, va, vb), false};
+      }
       return {};
     }
     if (auto andOp = dyn_cast<arith::AndIOp>(def)) {
@@ -1878,6 +2130,12 @@ private:
         return b2;
       if (b2.known && *b2.known)
         return a;
+      if (a.sym && b2.sym) {
+        if (sameValue(a.sym, b2.sym))
+          return a.inverted == b2.inverted ? a : BitInfo{false, Value(), false};
+        Value va = materializeBit(a, loc), vb = materializeBit(b2, loc);
+        return {std::nullopt, arith::AndIOp::create(b, loc, va, vb), false};
+      }
       return {};
     }
     if (auto xorOp = dyn_cast<arith::XOrIOp>(def)) {
@@ -1894,6 +2152,12 @@ private:
         if (*b2.known && a.sym)
           a.inverted = !a.inverted;
         return a;
+      }
+      if (a.sym && b2.sym) {
+        if (sameValue(a.sym, b2.sym))
+          return {a.inverted != b2.inverted, Value(), false};
+        return {std::nullopt, arith::XOrIOp::create(b, loc, a.sym, b2.sym),
+                a.inverted != b2.inverted};
       }
       return {};
     }
@@ -1992,8 +2256,22 @@ private:
       return std::nullopt;
     }
     if (auto sl = dyn_cast<mach::SliceOp>(def)) {
+      unsigned off = sl.getOffset();
+      if (auto cat = sl.getInput().getDefiningOp<mach::ConcatOp>()) {
+        unsigned pos = 0;
+        for (Value part : cat.getParts()) {
+          unsigned pw = part.getType().getIntOrFloatBitWidth();
+          if (off >= pos && off + w <= pos + pw) {
+            if (auto sub = matchTwoValued(part, loc, depth + 1))
+              return collapse(TwoValued{
+                  sub->cond, sub->cTrue.extractBits(w, off - pos),
+                  sub->cFalse.extractBits(w, off - pos)});
+            return std::nullopt;
+          }
+          pos += pw;
+        }
+      }
       if (auto sub = matchTwoValued(sl.getInput(), loc, depth + 1)) {
-        unsigned off = sl.getOffset();
         return collapse(TwoValued{sub->cond, sub->cTrue.extractBits(w, off),
                                   sub->cFalse.extractBits(w, off)});
       }
@@ -2194,8 +2472,15 @@ private:
       }
       if (diamondDepth > 0 && !mem.mem->pendingStores.empty())
         return false;
-      env[ld.getResult()] = LV::val(
-          mach::LoadOp::create(b, loc, ld.getType(), mem.mem->token, addr.v));
+      Value loadTok = mem.mem->token;
+      if (minMaterializedStackOff != INT64_MAX &&
+          exprUsesValue(addr.v, entrySp)) {
+        bool dummy = false;
+        loadTok = flushStackToMem(*mem.mem, minMaterializedStackOff, loadTok,
+                                  loc, dummy);
+      }
+      env[ld.getResult()] =
+          LV::val(mach::LoadOp::create(b, loc, ld.getType(), loadTok, addr.v));
       return true;
     }
     if (auto st = dyn_cast<mach::StoreOp>(op)) {
@@ -2224,9 +2509,28 @@ private:
               : val.kind == LV::RetAddr ? Byte{Value(), std::nullopt, 0, 0, i, true}
                                         : Byte{};
       } else if (addr.kind == LV::Val && !containsUntracked(addr.v)) {
+        bool writesStack = (minMaterializedStackOff != INT64_MAX &&
+                            exprUsesValue(addr.v, entrySp));
         if (diamondDepth > 0) {
+          if (writesStack)
+            return false;
           next->pendingStores.push_back(PendingStore{addr.v, val.v, loc});
         } else {
+          if (writesStack) {
+            bool dummy = false;
+            next->token = flushStackToMem(*next, minMaterializedStackOff,
+                                          next->token, loc, dummy);
+            next->stackEscaped = true;
+            next->escapedFloor =
+                std::min(next->escapedFloor, minMaterializedStackOff);
+            for (auto it = next->bytes.lower_bound(minMaterializedStackOff);
+                 it != next->bytes.end();) {
+              if (!it->second.retAddr)
+                it = next->bytes.erase(it);
+              else
+                ++it;
+            }
+          }
           next->token = mach::StoreOp::create(b, loc, next->token.getType(),
                                               val.v, next->token, addr.v);
         }
@@ -2265,21 +2569,49 @@ private:
       auto t = constOf(tgtLV);
       if (!t)
         return fail("an indirect call", &op), false;
+      uint64_t calleeAddr = t->getZExtValue();
+      // A direct call outside the VM to another known function in the binary
+      // (after we already devirtualized a VM run, and not a previously-seen
+      // interpreter callee) is a real function call — emit `mach.call` rather
+      // than trying to symbolically inline the callee's entire body.
+      if (!frame.entered && calleeAddr != rootEntry && stats.interpreters > 0 &&
+          !interpreterCallees.count(calleeAddr)) {
+        const auto &funcs = image.functions();
+        if (std::binary_search(funcs.begin(), funcs.end(), calleeAddr)) {
+          std::string name =
+              image.symbolAt(calleeAddr)
+                  .value_or(llvm::formatv("sub_{0:x}", calleeAddr).str());
+          ImportTarget localImp{tgtLV.v, std::move(name), calleeAddr};
+          SmallVector<LV> args;
+          for (Value a : call.getArgs())
+            args.push_back(get(a));
+          auto res =
+              emitExternalCall(loc, localImp, args, call.getResultTypes());
+          if (!res)
+            return false;
+          for (auto [r, lv] : llvm::zip(call.getResults(), *res))
+            env[r] = lv;
+          return true;
+        }
+      }
       if (depth + 1 > opts.maxDepth)
         return fail("calls nested too deep", &op), false;
-      auto callee = liftCallee(t->getZExtValue());
+      auto callee = liftCallee(calleeAddr);
       if (!callee)
         return fail(llvm::formatv("a call to {0:x} that cannot be lifted",
-                                  t->getZExtValue())
+                                  calleeAddr)
                         .str(),
                     &op),
                false;
       SmallVector<LV> args;
       for (Value a : call.getArgs())
         args.push_back(get(a));
-      auto res = run(*callee, args, depth + 1, t->getZExtValue());
+      unsigned beforeInterps = stats.interpreters;
+      auto res = run(*callee, args, depth + 1, calleeAddr);
       if (!res)
         return false;
+      if (stats.interpreters > beforeInterps)
+        interpreterCallees.insert(calleeAddr);
       if (res->size() != call.getNumResults())
         return fail("a callee with another state shape", &op), false;
       for (auto [r, lv] : llvm::zip(call.getResults(), *res))
@@ -2291,11 +2623,25 @@ private:
         return false;
       // Under assumptions, environment queries like `rdtsc` (used by VMProtect
       // to select a random CRC integrity-check table entry) can be fixed to a
-      // concrete sample value (recorded in stats.assumedOpaque).
+      // concrete sample value (recorded in stats.envAssumptions).
       if (assume && opq.getKind() == "rdtsc" && opq.getNumOperands() == 0) {
         env[opq.getResult()] = LV::val(constant(APInt(64, 0), loc));
         ++assumedRdtsc;
         return true;
+      }
+      if (assume && opq.getKind() == "cpuid" && opq.getNumOperands() >= 1 &&
+          opq.getType().isInteger(128)) {
+        if (auto leaf = constOf(get(opq.getOperand(0)))) {
+          uint32_t l = uint32_t(leaf->getZExtValue());
+          if (auto regs = image.cpuidFor(l)) {
+            APInt v(128, 0);
+            for (unsigned i = 0; i < 4; ++i)
+              v.insertBits(APInt(32, (*regs)[i]), i * 32);
+            env[opq.getResult()] = LV::val(constant(v, loc));
+            assumedCpuid.insert(l);
+            return true;
+          }
+        }
       }
       SmallVector<Value> operands;
       for (Value v : opq.getOperands()) {
@@ -2434,6 +2780,25 @@ private:
           return true;
         if (rhs.kind == LV::Stack && addTwoVal(rhs, lhs))
           return true;
+        // Stack + dynamic value (e.g. indexing a local stack buffer `&buf[i]`):
+        // materialize `(entry_sp + off) + idx` as an SSA value and record the
+        // floor so loads/stores through it flush tracked stack slots soundly.
+        auto addDynamic = [&](const LV &s, const LV &valLV) -> bool {
+          if (s.scale != 1 || valLV.kind != LV::Val ||
+              containsUntracked(valLV.v) ||
+              op.getResult(0).getType().getIntOrFloatBitWidth() !=
+                  arch->pointerBytes * 8)
+            return false;
+          minMaterializedStackOff = std::min(minMaterializedStackOff, s.off);
+          Value base = materializeStackAddr(s.off, 1, loc);
+          env[op.getResult(0)] =
+              LV::val(arith::AddIOp::create(b, loc, base, valLV.v));
+          return true;
+        };
+        if (lhs.kind == LV::Stack && addDynamic(lhs, rhs))
+          return true;
+        if (rhs.kind == LV::Stack && addDynamic(rhs, lhs))
+          return true;
       }
       if (isa<arith::SubIOp>(op)) {
         if (lhs.kind == LV::Stack && constOf(rhs))
@@ -2453,6 +2818,16 @@ private:
                            uint64_t(lhs.off) - uint64_t(rhs.off)),
                      loc)),
                  true;
+        if (lhs.kind == LV::Stack && lhs.scale == 1 && rhs.kind == LV::Val &&
+            !containsUntracked(rhs.v) &&
+            op.getResult(0).getType().getIntOrFloatBitWidth() ==
+                arch->pointerBytes * 8) {
+          minMaterializedStackOff = std::min(minMaterializedStackOff, lhs.off);
+          Value base = materializeStackAddr(lhs.off, 1, loc);
+          env[op.getResult(0)] =
+              LV::val(arith::SubIOp::create(b, loc, base, rhs.v));
+          return true;
+        }
       }
       if (isa<arith::XOrIOp>(op)) {
         auto applyXor = [&](const LV &s, const APInt &k) -> bool {
@@ -2607,6 +2982,39 @@ private:
       };
       return check(a, b2) || check(b2, a);
     };
+
+    // Shifts of 0 always produce 0 (x86 semantics guard shift amounts < width).
+    if (isa<arith::ShLIOp, arith::ShRUIOp, arith::ShRSIOp>(op)) {
+      Value a = map.lookup(op.getOperand(0));
+      APInt ka;
+      if (matchPattern(a, m_ConstantInt(&ka)) && ka.isZero())
+        return env[op.getResult(0)] = LV::val(a), true;
+    }
+
+    if (auto sl = dyn_cast<mach::SliceOp>(op)) {
+      Value in = map.lookup(sl.getInput());
+      unsigned off = sl.getOffset();
+      unsigned w = sl.getType().getIntOrFloatBitWidth();
+      if (auto cat = in.getDefiningOp<mach::ConcatOp>()) {
+        unsigned pos = 0;
+        for (Value part : cat.getParts()) {
+          unsigned pw = part.getType().getIntOrFloatBitWidth();
+          if (off == pos && w == pw)
+            return env[sl.getResult()] = LV::val(part), true;
+          if (off >= pos && off + w <= pos + pw) {
+            APInt pk;
+            if (matchPattern(part, m_ConstantInt(&pk)))
+              return env[sl.getResult()] =
+                         LV::val(constant(pk.extractBits(w, off - pos), loc)),
+                     true;
+            return env[sl.getResult()] = LV::val(mach::SliceOp::create(
+                       b, loc, sl.getType(), part, off - pos)),
+                   true;
+          }
+          pos += pw;
+        }
+      }
+    }
 
     if (auto tr = dyn_cast<arith::TruncIOp>(op)) {
       Value in = map.lookup(tr.getIn());
@@ -2845,16 +3253,49 @@ private:
 
   /// `n` bytes of the stack at entry sp + `off`, rebuilt from the values
   /// the stores left there (slices of them, concatenated low bytes first).
+  /// For bytes in the caller's frame (`off >= pointerBytes`) or bytes that
+  /// escaped into an external call (`m.stackEscaped && off >= m.escapedFloor`),
+  /// missing bytes are loaded directly from `m.token`.
   std::optional<LV> readStack(const Memory &m, int64_t off, unsigned n,
                               Type type, Location loc, Operation *at) {
+    auto canLoadFromToken = [&](int64_t o) {
+      return o >= int64_t(arch->pointerBytes) ||
+             (m.stackEscaped && o >= m.escapedFloor);
+    };
+    bool anyPresent = false;
+    bool allCanLoad = true;
+    for (unsigned i = 0; i < n; ++i) {
+      int64_t o = off + int64_t(i);
+      if (m.bytes.count(o))
+        anyPresent = true;
+      else if (!canLoadFromToken(o))
+        allCanLoad = false;
+    }
+    if (!anyPresent && allCanLoad) {
+      if (diamondDepth > 0 && !m.pendingStores.empty())
+        return std::nullopt;
+      Value addr = materializeStackAddr(off, 1, loc);
+      return LV::val(mach::LoadOp::create(b, loc, type, m.token, addr));
+    }
     SmallVector<Byte> raw;
     for (unsigned i = 0; i < n; ++i) {
-      auto it = m.bytes.find(off + int64_t(i));
-      if (it == m.bytes.end())
-        return fail(llvm::formatv("a read of stack bytes never written (sp{0:+d})",
-                                  off + int64_t(i))
-                        .str(),
-                    at);
+      int64_t o = off + int64_t(i);
+      auto it = m.bytes.find(o);
+      if (it == m.bytes.end()) {
+        if (canLoadFromToken(o)) {
+          if (diamondDepth > 0 && !m.pendingStores.empty())
+            return std::nullopt;
+          Value addr = materializeStackAddr(o, 1, loc);
+          Value bv = mach::LoadOp::create(b, loc, b.getI8Type(), m.token, addr);
+          raw.push_back(Byte{bv, std::nullopt, 0, 0, 0, false});
+          continue;
+        }
+        // Unwritten padding/scratch byte in the current frame (e.g. copied by
+        // VMProtect's VCheckESP `rep movsb`): keep it untracked so dead copies
+        // succeed while any observable use still fails soundly.
+        raw.push_back(Byte{});
+        continue;
+      }
       raw.push_back(it->second);
     }
     return compose(raw, type, loc);
@@ -2888,8 +3329,9 @@ private:
       ArrayRef<uint8_t> init = image.readOnlyBytes(at + i, 1);
       if (init.empty()) {
         bool allowMapped =
-            assume && !m.unknownStore &&
-            (!m.externalCall || image.isExecutable(at + i) || image.isSnapshot());
+            assume &&
+            (image.isExecutable(at + i) || isLoaderHeap(at + i) ||
+             (!m.unknownStore && (!m.externalCall || image.isSnapshot())));
         if (!allowMapped)
           return std::nullopt;
         init = image.mappedBytes(at + i, 1);

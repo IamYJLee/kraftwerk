@@ -14,6 +14,7 @@
 
 #include "llvm/Support/Error.h"
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -55,6 +56,8 @@ struct LoaderRun {
   /// Everything else that was mapped (stack, TEB/PEB, heap), except the API
   /// thunks.
   std::vector<std::pair<uint64_t, std::vector<uint8_t>>> otherMemory;
+  /// CPUID leaf results (eax -> {eax, ebx, ecx, edx}) of the emulated CPU.
+  std::map<uint32_t, std::array<uint32_t, 4>> cpuid;
   /// Registers when emulation stopped.
   struct Registers {
     uint64_t gpr[16] = {};  // rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8..r15

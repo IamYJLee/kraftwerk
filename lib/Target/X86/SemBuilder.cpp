@@ -254,6 +254,14 @@ Value SemBuilder::op(unsigned i) {
       v = curHalf == 0   ? state.xmm[r.idx]
           : curHalf == 1 ? state.ymmh[r.idx]
                          : concatParts({state.xmm[r.idx], state.ymmh[r.idx]});
+    } else if (ZydisRegisterGetClass(o.reg.value) == ZYDIS_REGCLASS_CONTROL ||
+               ZydisRegisterGetClass(o.reg.value) == ZYDIS_REGCLASS_DEBUG) {
+      unsigned w = o.size ? o.size : 64;
+      v = mach::OpaqueOp::create(
+              b, loc, b.getIntegerType(w),
+              (Twine("x86.read_") + ZydisRegisterGetString(o.reg.value)).str(),
+              mlir::ValueRange{})
+              .getResult();
     } else {
       fail(Twine("unsupported register ") +
            ZydisRegisterGetString(o.reg.value));
@@ -353,6 +361,12 @@ void SemBuilder::setOp(unsigned i, Value v) {
       // reads as its destination: the vvvv source.
       writeVector(r.idx, r.kind == RegRef::YMM, v,
                   remap && widthOf(v) < 128 ? op(0) : Value());
+    } else if (ZydisRegisterGetClass(o.reg.value) == ZYDIS_REGCLASS_CONTROL ||
+               ZydisRegisterGetClass(o.reg.value) == ZYDIS_REGCLASS_DEBUG) {
+      mach::OpaqueOp::create(
+          b, loc, b.getIntegerType(widthOf(v)),
+          (Twine("x86.write_") + ZydisRegisterGetString(o.reg.value)).str(),
+          mlir::ValueRange{v});
     } else {
       fail("unsupported destination register");
     }

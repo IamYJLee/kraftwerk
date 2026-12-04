@@ -194,7 +194,9 @@ struct Emulator {
         uint64_t base = imageBaseOf(image);
         if (inImage || lo == base ||
             (lo >= WinEnvironment::kThunkBase &&
-             lo < WinEnvironment::kThunkBase + WinEnvironment::kThunkSize))
+             lo < WinEnvironment::kThunkBase + WinEnvironment::kThunkSize) ||
+            (lo >= WinEnvironment::kModuleBase &&
+             lo < WinEnvironment::kModuleBase + 0x10000000ull))
           continue;
         std::vector<uint8_t> bytes(hi - lo);
         uc_mem_read(uc, lo, bytes.data(), bytes.size());
@@ -229,6 +231,28 @@ struct Emulator {
         run.writable.back().second += kPage;
       else
         run.writable.push_back({page, kPage});
+    }
+    // Probe the emulated CPU's standard CPUID leaves so static devirtualization
+    // evaluates `cpuid` consistently with the loader's memory snapshot (e.g.
+    // VMProtect hashes CPUID(1) into its runtime table during unpacking).
+    constexpr uint64_t kProbeAddr =
+        WinEnvironment::kThunkBase + WinEnvironment::kThunkSize;
+    if (uc_mem_map(uc, kProbeAddr, kPage, UC_PROT_ALL) == UC_ERR_OK) {
+      static const uint8_t cpuidInsn[2] = {0x0f, 0xa2};
+      uc_mem_write(uc, kProbeAddr, cpuidInsn, sizeof(cpuidInsn));
+      static const uint32_t leaves[] = {0, 1, 7, 0x40000000, 0x80000000,
+                                        0x80000001};
+      for (uint32_t leaf : leaves) {
+        uint64_t eax = leaf, ecx = 0;
+        uc_reg_write(uc, UC_X86_REG_RAX, &eax);
+        uc_reg_write(uc, UC_X86_REG_RCX, &ecx);
+        if (uc_emu_start(uc, kProbeAddr, kProbeAddr + 2, 0, 1) == UC_ERR_OK) {
+          run.cpuid[leaf] = {uint32_t(reg(UC_X86_REG_RAX)),
+                             uint32_t(reg(UC_X86_REG_RBX)),
+                             uint32_t(reg(UC_X86_REG_RCX)),
+                             uint32_t(reg(UC_X86_REG_RDX))};
+        }
+      }
     }
   }
 };

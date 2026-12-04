@@ -808,6 +808,18 @@ unsigned BinaryImage::addImportThunks() {
   return added;
 }
 
+void BinaryImage::addExternalThunk(uint64_t a, std::string imp) {
+  thunks[a] = imp;
+  if (symbolAt(a))
+    return;
+  StringRef base = StringRef(imp).rsplit('!').second;
+  if (base.empty())
+    base = imp;
+  auto pos = std::lower_bound(byAddr.begin(), byAddr.end(),
+                              std::make_pair(a, std::string()));
+  byAddr.insert(pos, {a, base.str()});
+}
+
 void BinaryImage::nameThunk(uint64_t a, const std::string &imp) {
   thunks[a] = imp;
   if (std::binary_search(funcs.begin(), funcs.end(), a) == false)
@@ -1114,6 +1126,26 @@ void BinaryImage::writeBytes(uint64_t addr, ArrayRef<uint8_t> bytes) {
     std::copy(bytes.begin() + (lo - addr), bytes.begin() + (hi - addr),
               s.bytes.begin() + (lo - s.addr));
   }
+}
+
+void BinaryImage::addSegment(uint64_t addr, ArrayRef<uint8_t> bytes,
+                             std::string name, bool writable, bool executable) {
+  if (bytes.empty())
+    return;
+  uint64_t end = addr + bytes.size();
+  for (const Segment &s : segs)
+    if (addr < s.addr + s.bytes.size() && s.addr < end)
+      return;
+  Segment seg;
+  seg.addr = addr;
+  seg.name = std::move(name);
+  seg.bytes.assign(bytes.begin(), bytes.end());
+  seg.writable = writable;
+  seg.executable = executable;
+  auto it = std::lower_bound(
+      segs.begin(), segs.end(), addr,
+      [](const Segment &s, uint64_t a) { return s.addr < a; });
+  segs.insert(it, std::move(seg));
 }
 
 void BinaryImage::markWritable(uint64_t addr, uint64_t size) {

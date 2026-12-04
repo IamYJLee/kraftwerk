@@ -51,3 +51,13 @@
 # DIFF: PASS vmp_nonzero
 # DIFF: PASS vmp_select
 # DIFF: PASS vmp_branch
+
+# kraftwerk-lift --devirtualize --emit=llvm strips vm.* trace ops cleanly.
+# RUN: kraftwerk-lift --devirtualize --abi=sysv --emit=llvm --func=vmp_nonzero %t | FileCheck %s --check-prefix=LLVM
+# LLVM: define {{.*}}@vmp_nonzero
+# LLVM-NOT: vm.enter
+
+# Control register read/write (e.g. Windows kernel KeGetCurrentIrql `mov rax, cr8`).
+# RUN: kraftwerk-lift --hex='44 0f 20 c0 44 0f 22 c0 c3' | FileCheck %s --check-prefix=CR8
+# CR8: mach.opaque "x86.read_cr8"() : () -> i64
+# CR8: mach.opaque "x86.write_cr8"({{.*}}) : (i64) -> i64

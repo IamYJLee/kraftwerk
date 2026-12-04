@@ -788,8 +788,10 @@ int main(int argc, char **argv) {
     po.stackArgBytes = stackArgBytes;
     kraftwerk::x86::addPromoteStackPipeline(pm, po);
   }
-  if (emit == Emit::LLVM)
+  if (emit == Emit::LLVM) {
+    pm.addPass(kraftwerk::vm::createStripVMPass());
     pm.addPass(kraftwerk::createConvertMachToLLVM());
+  }
   if (failed(pm.run(*module)))
     return 1;
 

@@ -37,6 +37,8 @@ public:
   static constexpr uint64_t kExitThunk = kThunkBase + kThunkSize - 16;
   static constexpr uint64_t kHeapBase = 0x0000720000000000ull;
   static constexpr uint64_t kModuleBase = 0x0000730000000000ull;
+  static constexpr uint64_t kModuleStride = 0x100000;
+  static constexpr uint64_t kModuleThunkOff = 0x40000;
 
   /// Maps [addr, addr + size) readable, writable and executable in the
   /// engine (the difftest backs it with memory of its own process).
@@ -76,6 +78,7 @@ public:
 private:
   void api(uint64_t addr);
   uint64_t moduleHandle(std::string name);
+  uint64_t ensureSyntheticModule(const std::string &dllLower);
   uint64_t heapAlloc(uint64_t size);
   /// A NUL-terminated copy of `text` (two NULs at the end) on the heap.
   uint64_t staticString(const std::string &text, bool wide);
@@ -93,6 +96,7 @@ private:
   std::map<std::string, uint64_t> byName;
   std::map<std::string, uint64_t> modules; // lower-case name -> handle
   std::map<uint64_t, std::string> moduleNames;
+  std::map<uint64_t, uint64_t> moduleNextThunk; // module base -> next thunk VA
   uint64_t nextThunk = kThunkBase;
   uint64_t heapTop = kHeapBase;
   uint64_t heapNext = 0, heapChunkLeft = 0;

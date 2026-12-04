@@ -24,11 +24,17 @@
 
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Object/COFF.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/MemoryBuffer.h"
 
 #include <unicorn/unicorn.h>
 
+#include <algorithm>
 #include <cctype>
+#include <cstring>
+#include <set>
 
 using namespace llvm;
 using namespace kraftwerk;
@@ -85,7 +91,229 @@ Error WinEnvironment::setup() {
   return Error::success();
 }
 
+namespace {
+
+bool isKernelModule(StringRef dllLower) {
+  return dllLower == "ntoskrnl.exe" || dllLower == "hal.dll" ||
+         dllLower.ends_with(".sys");
+}
+
+std::vector<std::string> loadSystemExportNames(StringRef dllLower) {
+  static const char *const kSysDirs[] = {
+      "/usr/lib/wine/x86_64-windows",
+      "/usr/lib64/wine/x86_64-windows",
+      "/usr/local/lib/wine/x86_64-windows",
+  };
+  SmallVector<std::string, 2> candidates;
+  candidates.push_back(dllLower.str());
+  if (dllLower == "fwpkclnt.sys")
+    candidates.push_back("fwpuclnt.dll");
+
+  std::vector<std::string> out;
+  for (const char *dir : kSysDirs) {
+    for (const std::string &cand : candidates) {
+      std::string path = std::string(dir) + "/" + cand;
+      if (!sys::fs::exists(path))
+        continue;
+      auto buf = MemoryBuffer::getFile(path, /*IsText=*/false,
+                                       /*RequiresNullTerminator=*/false);
+      if (!buf)
+        continue;
+      auto obj = object::ObjectFile::createCOFFObjectFile(
+          (*buf)->getMemBufferRef());
+      if (!obj) {
+        consumeError(obj.takeError());
+        continue;
+      }
+      for (const object::ExportDirectoryEntryRef &e :
+           (*obj)->export_directories()) {
+        StringRef sym;
+        if (!errorToBool(e.getSymbolName(sym)) && !sym.empty())
+          out.push_back(sym.str());
+      }
+      if (!out.empty())
+        break;
+    }
+    if (!out.empty())
+      break;
+  }
+  // fwpkclnt.sys (kernel WFP) also exports Fwps* callout/injection APIs that
+  // user-mode fwpuclnt.dll does not include.
+  if (dllLower == "fwpkclnt.sys") {
+    static const char *const kFwpKernelExports[] = {
+        "FwpmBfeStateGet0",
+        "FwpmBfeStateSubscribeChanges0",
+        "FwpmBfeStateUnsubscribeChanges0",
+        "FwpsAcquireClassifyContext0",
+        "FwpsAcquireWritableLayerDataPointer0",
+        "FwpsAleEndpointCreateEnumHandle0",
+        "FwpsAleEndpointDestroyEnumHandle0",
+        "FwpsAleEndpointEnum0",
+        "FwpsAleEndpointGetById0",
+        "FwpsAllocateCloneNetBufferList0",
+        "FwpsAllocateDeepCloneNetBufferList0",
+        "FwpsAllocateNetBufferAndNetBufferList0",
+        "FwpsApplyModifiedLayerData0",
+        "FwpsCalloutRegister0",
+        "FwpsCalloutRegister1",
+        "FwpsCalloutRegister2",
+        "FwpsCalloutRegister3",
+        "FwpsCalloutUnregisterById0",
+        "FwpsCalloutUnregisterByKey0",
+        "FwpsClassifyOptionSet0",
+        "FwpsCompleteClassify0",
+        "FwpsCompleteOperation0",
+        "FwpsConstructIpHeaderForTransportPacket0",
+        "FwpsCopyStreamDataToBuffer0",
+        "FwpsDereferenceNetBufferList0",
+        "FwpsDiscardClonedStreamData0",
+        "FwpsFlowAbort0",
+        "FwpsFlowAssociateContext0",
+        "FwpsFlowRemoveContext0",
+        "FwpsFreeCloneNetBufferList0",
+        "FwpsFreeMemory0",
+        "FwpsFreeNetBufferList0",
+        "FwpsGetPacketListSecurityInformation0",
+        "FwpsInjectForwardAsync0",
+        "FwpsInjectMacReceiveAsync0",
+        "FwpsInjectMacSendAsync0",
+        "FwpsInjectNetworkReceiveAsync0",
+        "FwpsInjectNetworkSendAsync0",
+        "FwpsInjectTransportReceiveAsync0",
+        "FwpsInjectTransportSendAsync0",
+        "FwpsInjectTransportSendAsync1",
+        "FwpsInjectionHandleCreate0",
+        "FwpsInjectionHandleDestroy0",
+        "FwpsOpenToken0",
+        "FwpsPendClassify0",
+        "FwpsPendOperation0",
+        "FwpsQueryConnectionRedirectState0",
+        "FwpsQueryPacketInjectionState0",
+        "FwpsRedirectHandleCreate0",
+        "FwpsRedirectHandleDestroy0",
+        "FwpsReferenceNetBufferList0",
+        "FwpsReleaseClassifyContext0",
+        "FwpsStreamContinue0",
+        "FwpsStreamInjectAsync0",
+    };
+    for (const char *s : kFwpKernelExports)
+      out.push_back(s);
+  }
+  return out;
+}
+
+} // namespace
+
+uint64_t WinEnvironment::ensureSyntheticModule(const std::string &dllLower) {
+  uint64_t base = moduleHandle(dllLower);
+  if (moduleNextThunk.count(base))
+    return base;
+  if (!map(base, kModuleStride))
+    return 0;
+  std::vector<uint8_t> image(kModuleStride, 0);
+  std::memset(image.data() + kModuleThunkOff, 0xC3,
+              kModuleStride - kModuleThunkOff);
+
+  std::vector<std::string> exports = loadSystemExportNames(dllLower);
+  std::sort(exports.begin(), exports.end());
+  exports.erase(std::unique(exports.begin(), exports.end()), exports.end());
+
+  // Cap export count so tables + strings fit comfortably inside kModuleThunkOff.
+  uint64_t nextT = base + kModuleThunkOff;
+  std::vector<std::pair<std::string, uint32_t>> entries;
+  entries.reserve(exports.size());
+  for (const std::string &sym : exports) {
+    if (nextT + 16 > base + kModuleStride)
+      break;
+    uint64_t t = nextT;
+    nextT += 16;
+    std::string full = dllLower + "!" + sym;
+    names[t] = full;
+    byName[full] = t;
+    entries.push_back({sym, uint32_t(t - base)});
+  }
+  moduleNextThunk[base] = nextT;
+
+  auto w16 = [&](size_t off, uint16_t v) { std::memcpy(&image[off], &v, 2); };
+  auto w32 = [&](size_t off, uint32_t v) { std::memcpy(&image[off], &v, 4); };
+  image[0] = 'M';
+  image[1] = 'Z';
+  w32(0x3C, 0x80);
+  image[0x80] = 'P';
+  image[0x81] = 'E';
+  w16(0x84, 0x8664); // AMD64
+  w16(0x86, 1);      // NumberOfSections
+  w16(0x94, 0xF0);   // SizeOfOptionalHeader
+  w16(0x96, 0x2022); // Characteristics
+  w16(0x98, 0x020B); // PE32+ Magic
+  w32(0x98 + 0x38, uint32_t(kModuleStride)); // SizeOfImage
+  w32(0x98 + 0x3C, 0x1000);                  // SizeOfHeaders
+  w32(0x98 + 0x6C, 16);                      // NumberOfRvaAndSizes
+
+  size_t expOff = 0x200;
+  size_t n = entries.size();
+  size_t nameOff = expOff + 0x40;
+  std::memcpy(&image[nameOff], dllLower.c_str(),
+              std::min<size_t>(dllLower.size() + 1, 63));
+  size_t funcsOff = (nameOff + 64 + 15) & ~size_t(15);
+  size_t namesOff = funcsOff + n * 4;
+  size_t ordsOff = namesOff + n * 4;
+  size_t strsOff = (ordsOff + n * 2 + 15) & ~size_t(15);
+
+  size_t curStr = strsOff;
+  size_t written = 0;
+  for (size_t i = 0; i < n; ++i) {
+    size_t len = entries[i].first.size() + 1;
+    if (curStr + len > kModuleThunkOff)
+      break;
+    w32(funcsOff + i * 4, entries[i].second);
+    w32(namesOff + i * 4, uint32_t(curStr));
+    w16(ordsOff + i * 2, uint16_t(i));
+    std::memcpy(&image[curStr], entries[i].first.c_str(), len);
+    curStr += len;
+    ++written;
+  }
+
+  w32(0x98 + 0x70, uint32_t(expOff));               // Export Dir RVA
+  w32(0x98 + 0x74, uint32_t(curStr - expOff));      // Export Dir Size
+  w32(expOff + 0x0C, uint32_t(nameOff));            // Name RVA
+  w32(expOff + 0x10, 1);                            // Base
+  w32(expOff + 0x14, uint32_t(written));            // NumberOfFunctions
+  w32(expOff + 0x18, uint32_t(written));            // NumberOfNames
+  w32(expOff + 0x1C, uint32_t(funcsOff));           // AddressOfFunctions
+  w32(expOff + 0x20, uint32_t(namesOff));           // AddressOfNames
+  w32(expOff + 0x24, uint32_t(ordsOff));            // AddressOfNameOrdinals
+
+  uc_mem_write(uc, base, image.data(), image.size());
+  uc_hook mh;
+  uc_hook_add(uc, &mh, UC_HOOK_CODE, (void *)&WinEnvironment::onThunk, this,
+              base + kModuleThunkOff, base + kModuleStride - 1);
+  return base;
+}
+
 uint64_t WinEnvironment::thunkFor(const std::string &name) {
+  auto [dllRaw, symRaw] = StringRef(name).split('!');
+  if (!symRaw.empty()) {
+    std::string dllLower = dllRaw.lower();
+    std::string key = dllLower + "!" + symRaw.str();
+    if (isKernelModule(dllLower))
+      ensureSyntheticModule(dllLower);
+    if (auto it = byName.find(key); it != byName.end())
+      return it->second;
+    if (auto it = byName.find(name); it != byName.end())
+      return it->second;
+    if (isKernelModule(dllLower)) {
+      uint64_t base = ensureSyntheticModule(dllLower);
+      if (base && moduleNextThunk[base] + 16 <= base + kModuleStride) {
+        uint64_t t = moduleNextThunk[base];
+        moduleNextThunk[base] += 16;
+        byName[key] = t;
+        byName[name] = t;
+        names[t] = name;
+        return t;
+      }
+    }
+  }
   auto it = byName.find(name);
   if (it != byName.end())
     return it->second;
@@ -97,10 +325,28 @@ uint64_t WinEnvironment::thunkFor(const std::string &name) {
 }
 
 void WinEnvironment::adoptThunks(const std::map<uint64_t, std::string> &t) {
+  std::set<uint64_t> extraModBases;
   for (const auto &[addr, name] : t) {
     names[addr] = name;
     byName[name] = addr;
-    nextThunk = std::max(nextThunk, addr + 16);
+    if (addr >= kThunkBase && addr < kThunkBase + kThunkSize)
+      nextThunk = std::max(nextThunk, addr + 16);
+    else if (addr >= kModuleBase && addr < kModuleBase + 0x10000000ull)
+      extraModBases.insert(kModuleBase +
+                           ((addr - kModuleBase) / kModuleStride) *
+                               kModuleStride);
+  }
+  for (uint64_t base : extraModBases) {
+    if (moduleNextThunk.count(base))
+      continue;
+    if (!map(base, kModuleStride))
+      continue;
+    std::vector<uint8_t> rets(kModuleStride, 0xC3);
+    uc_mem_write(uc, base, rets.data(), rets.size());
+    uc_hook mh;
+    uc_hook_add(uc, &mh, UC_HOOK_CODE, (void *)&WinEnvironment::onThunk, this,
+                base + kModuleThunkOff, base + kModuleStride - 1);
+    moduleNextThunk[base] = base + kModuleStride;
   }
 }
 
@@ -266,9 +512,25 @@ void WinEnvironment::api(uint64_t addr) {
       pageProtection[p] = 0x40; // PAGE_EXECUTE_READWRITE
     ret = va;
     log += formatv("({0:x}) = {1:x}", a1, va).str();
-  } else if (fn == "MmProbeAndLockPages" || fn == "MmUnlockPages" ||
-             fn == "MmUnmapLockedPages" || fn == "IoFreeMdl" ||
+  } else if (fn == "MmUnlockPages" || fn == "IoFreeMdl") {
+    // Releasing the temporary MDL mapping restores the image's original
+    // section protections (.text/.rdata/.pdata return to read-only).
+    uint64_t va = 0;
+    uint32_t byteCount = 0;
+    if (a1 && uc_mem_read(uc, a1 + 0x18, &va, 8) == UC_ERR_OK &&
+        uc_mem_read(uc, a1 + 0x28, &byteCount, 4) == UC_ERR_OK && byteCount) {
+      for (uint64_t p = va & ~(kPage - 1); p < va + byteCount; p += kPage)
+        pageProtection.erase(p);
+    }
+    ret = 0;
+  } else if (fn == "MmProbeAndLockPages" || fn == "MmUnmapLockedPages" ||
              fn == "ExFreePool" || fn == "ExFreePoolWithTag") {
+    ret = 0;
+  } else if (fn == "DbgPrint" || fn == "DbgPrintEx") {
+    std::string s1 = a1 ? readString(a1, false) : "";
+    bool wide2 = StringRef(s1).contains("%S") || StringRef(s1).contains("%ws");
+    std::string s2 = a2 ? readString(a2, wide2) : "";
+    log += "(\"" + s1 + "\", \"" + s2 + "\")";
     ret = 0;
   } else if (fn == "ExAllocatePool" || fn == "ExAllocatePoolWithTag" ||
              fn == "ExAllocatePool2") {
@@ -278,15 +540,24 @@ void WinEnvironment::api(uint64_t addr) {
              fn == "ZwQuerySystemInformation") {
     uint32_t cls = uint32_t(a1);
     if (cls == 11 /* SystemModuleInformation */) {
-      static const char *const kMods[] = {
-          "\\SystemRoot\\system32\\ntoskrnl.exe",
-          "\\SystemRoot\\system32\\hal.dll",
-          "\\SystemRoot\\System32\\drivers\\fltmgr.sys",
-          "\\SystemRoot\\System32\\drivers\\fwpkclnt.sys",
-          "\\SystemRoot\\System32\\drivers\\driver.sys",
+      struct ModEntry {
+        std::string path;
+        uint64_t base;
+        uint32_t size;
       };
+      std::vector<ModEntry> mods;
+      for (const auto &[mname, mbase] : modules) {
+        std::string p =
+            StringRef(mname).ends_with(".sys")
+                ? ("\\SystemRoot\\System32\\drivers\\" + mname)
+                : ("\\SystemRoot\\system32\\" + mname);
+        mods.push_back({std::move(p), mbase, uint32_t(kModuleStride)});
+      }
+      if (imageBase)
+        mods.push_back({"\\SystemRoot\\System32\\drivers\\driver.sys", imageBase,
+                        0x200000});
       constexpr uint32_t kEntrySize = 0x128;
-      uint32_t count = uint32_t(std::size(kMods));
+      uint32_t count = uint32_t(mods.size());
       uint32_t needed = 8 + count * kEntrySize;
       if (a4)
         uc_mem_write(uc, a4, &needed, 4);
@@ -297,16 +568,11 @@ void WinEnvironment::api(uint64_t addr) {
         std::memcpy(buf.data(), &count, 4);
         for (uint32_t i = 0; i < count; ++i) {
           uint8_t *e = buf.data() + 8 + i * kEntrySize;
-          StringRef path(kMods[i]);
+          StringRef path(mods[i].path);
           size_t slash = path.rfind('\\');
-          StringRef baseName =
-              slash == StringRef::npos ? path : path.substr(slash + 1);
-          uint64_t imgBase =
-              (i + 1 == count) ? imageBase : moduleHandle(baseName.str());
-          uint32_t imgSize = (i + 1 == count) ? 0x200000 : 0x100000;
           uint16_t offName = uint16_t(slash == StringRef::npos ? 0 : slash + 1);
-          std::memcpy(e + 0x10, &imgBase, 8);
-          std::memcpy(e + 0x18, &imgSize, 4);
+          std::memcpy(e + 0x10, &mods[i].base, 8);
+          std::memcpy(e + 0x18, &mods[i].size, 4);
           std::memcpy(e + 0x20, &i, 2);
           std::memcpy(e + 0x26, &offName, 2);
           std::memcpy(e + 0x28, path.data(), std::min<size_t>(path.size(), 255));

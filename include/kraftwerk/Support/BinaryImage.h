@@ -7,6 +7,7 @@
 #include "llvm/ADT/StringMap.h"
 #include "llvm/Support/Error.h"
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -87,11 +88,31 @@ public:
   /// Overwrites mapped bytes (a memory snapshot); bytes outside the mapped
   /// segments are ignored.
   void writeBytes(uint64_t addr, llvm::ArrayRef<uint8_t> bytes);
+  /// Maps an additional non-overlapping segment (e.g. loader-allocated heap).
+  void addSegment(uint64_t addr, llvm::ArrayRef<uint8_t> bytes,
+                  std::string name, bool writable = true,
+                  bool executable = false);
   /// Marks the segments overlapping [addr, addr + size) writable (the
   /// program changes them at run time, e.g. after VirtualProtect).
   void markWritable(uint64_t addr, uint64_t size);
   void addImport(uint64_t slot, std::string name) {
     imports[slot] = std::move(name);
+  }
+  /// Registers an external API thunk address (outside the image, e.g. from
+  /// loader emulation) so devirtualization and C printing can resolve direct
+  /// jumps/calls to it without polluting the function list.
+  void addExternalThunk(uint64_t addr, std::string imp);
+  /// Records the concrete CPUID leaf result (eax, ebx, ecx, edx) observed
+  /// during loader emulation so devirtualization stays consistent with the
+  /// loader's memory snapshot.
+  void addCpuid(uint32_t leaf, std::array<uint32_t, 4> regs) {
+    cpuidMap[leaf] = regs;
+  }
+  std::optional<std::array<uint32_t, 4>> cpuidFor(uint32_t leaf) const {
+    auto it = cpuidMap.find(leaf);
+    if (it == cpuidMap.end())
+      return std::nullopt;
+    return it->second;
   }
   const std::map<uint64_t, std::string> &importSlots() const {
     return imports;
@@ -204,6 +225,7 @@ private:
   std::map<uint64_t, std::string> imports; // pointer slot -> name
   std::map<uint64_t, std::string> thunks;  // jmp [slot] -> import name
   std::map<uint64_t, uint64_t> pltAliases; // PLT entry -> local function
+  std::map<uint32_t, std::array<uint32_t, 4>> cpuidMap;
   unsigned addImportThunksA64();
   unsigned addImportThunksARM();
   unsigned addEntryStubFunctionsA64();
