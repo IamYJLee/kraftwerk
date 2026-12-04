@@ -245,6 +245,82 @@ void WinEnvironment::api(uint64_t addr) {
   } else if (fn == "VirtualFree" || fn == "CloseHandle" ||
              fn == "FlushInstructionCache") {
     ret = 1;
+  } else if (fn == "IoAllocateMdl") {
+    // Kernel MDL remapping idiom used by packed drivers (e.g. VMProtect)
+    // to write into read-only sections.
+    uint64_t mdl = heapAlloc(64);
+    write64(mdl + 0x18, a1); // MappedSystemVa / original VA
+    write64(mdl + 0x20, a1 & ~(kPage - 1));
+    uint32_t byteOff = uint32_t(a1 & (kPage - 1));
+    uint32_t byteCount = uint32_t(a2);
+    uc_mem_write(uc, mdl + 0x28, &byteCount, 4);
+    uc_mem_write(uc, mdl + 0x2c, &byteOff, 4);
+    ret = mdl;
+    log += formatv("({0:x}, {1:x}) = {2:x}", a1, a2, mdl).str();
+  } else if (fn == "MmMapLockedPagesSpecifyCache") {
+    uint64_t va = 0;
+    uint32_t byteCount = 0;
+    uc_mem_read(uc, a1 + 0x18, &va, 8);
+    uc_mem_read(uc, a1 + 0x28, &byteCount, 4);
+    for (uint64_t p = va & ~(kPage - 1); p < va + byteCount; p += kPage)
+      pageProtection[p] = 0x40; // PAGE_EXECUTE_READWRITE
+    ret = va;
+    log += formatv("({0:x}) = {1:x}", a1, va).str();
+  } else if (fn == "MmProbeAndLockPages" || fn == "MmUnlockPages" ||
+             fn == "MmUnmapLockedPages" || fn == "IoFreeMdl" ||
+             fn == "ExFreePool" || fn == "ExFreePoolWithTag") {
+    ret = 0;
+  } else if (fn == "ExAllocatePool" || fn == "ExAllocatePoolWithTag" ||
+             fn == "ExAllocatePool2") {
+    ret = heapAlloc(a2);
+    log += formatv("({0}, {1:x}) = {2:x}", a1, a2, ret).str();
+  } else if (fn == "NtQuerySystemInformation" ||
+             fn == "ZwQuerySystemInformation") {
+    uint32_t cls = uint32_t(a1);
+    if (cls == 11 /* SystemModuleInformation */) {
+      static const char *const kMods[] = {
+          "\\SystemRoot\\system32\\ntoskrnl.exe",
+          "\\SystemRoot\\system32\\hal.dll",
+          "\\SystemRoot\\System32\\drivers\\fltmgr.sys",
+          "\\SystemRoot\\System32\\drivers\\fwpkclnt.sys",
+          "\\SystemRoot\\System32\\drivers\\driver.sys",
+      };
+      constexpr uint32_t kEntrySize = 0x128;
+      uint32_t count = uint32_t(std::size(kMods));
+      uint32_t needed = 8 + count * kEntrySize;
+      if (a4)
+        uc_mem_write(uc, a4, &needed, 4);
+      if (!a2 || uint32_t(a3) < needed) {
+        ret = 0xC0000004ull; // STATUS_INFO_LENGTH_MISMATCH
+      } else {
+        std::vector<uint8_t> buf(needed, 0);
+        std::memcpy(buf.data(), &count, 4);
+        for (uint32_t i = 0; i < count; ++i) {
+          uint8_t *e = buf.data() + 8 + i * kEntrySize;
+          StringRef path(kMods[i]);
+          size_t slash = path.rfind('\\');
+          StringRef baseName =
+              slash == StringRef::npos ? path : path.substr(slash + 1);
+          uint64_t imgBase =
+              (i + 1 == count) ? imageBase : moduleHandle(baseName.str());
+          uint32_t imgSize = (i + 1 == count) ? 0x200000 : 0x100000;
+          uint16_t offName = uint16_t(slash == StringRef::npos ? 0 : slash + 1);
+          std::memcpy(e + 0x10, &imgBase, 8);
+          std::memcpy(e + 0x18, &imgSize, 4);
+          std::memcpy(e + 0x20, &i, 2);
+          std::memcpy(e + 0x26, &offName, 2);
+          std::memcpy(e + 0x28, path.data(), std::min<size_t>(path.size(), 255));
+        }
+        uc_mem_write(uc, a2, buf.data(), buf.size());
+        ret = 0; // STATUS_SUCCESS
+      }
+      log += formatv("(11, {0:x}, {1:x}) = {2:x}", a2, a3, ret).str();
+    } else {
+      log += formatv("({0}, {1:x}, {2:x}, {3:x})", cls, a2, a3, a4).str();
+      apiLog.push_back(log);
+      stop("unknown API " + full + " class " + std::to_string(cls));
+      return;
+    }
   } else if (fn == "IsDebuggerPresent" || fn == "GetLastError" ||
              fn == "SetLastError" || fn == "Sleep") {
     ret = 0;
@@ -442,6 +518,7 @@ void WinEnvironment::api(uint64_t addr) {
     stop("the program exited (" + fn.str() + ")");
     return;
   } else {
+    log += formatv("({0:x}, {1:x}, {2:x}, {3:x})", a1, a2, a3, a4).str();
     apiLog.push_back(log);
     stop("unknown API " + full);
     return;

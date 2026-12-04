@@ -106,6 +106,8 @@ std::optional<LoaderRun> Session::loaderRun() const {
 
 uint64_t Session::imageBase() const {
   auto img = image();
+  if (uint64_t b = img->imageBase())
+    return b;
   return img->segments().empty() ? 0
                                  : img->segments().front().addr & ~0xFFFFull;
 }

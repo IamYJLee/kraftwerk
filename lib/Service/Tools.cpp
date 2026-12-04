@@ -920,23 +920,28 @@ std::vector<Tool> makeTools() {
                "use that state (decrypted memory, resolved import slots) for "
                "everything else. Returns the API log and resolved slots.",
                schema({{"args", prop("string", "command-line arguments")},
-                       {"stop_at", prop("string", "stop at this address")}}),
+                       {"stop_at", prop("string", "stop at this address")},
+                       {"max_insns", prop("integer", "instruction limit")},
+                       {"anyway", prop("boolean", "apply state even if the loader did not hand over")}}),
                [](ToolContext &ctx, const json::Object &a) {
                  if (!ctx.session.isPE())
                    throw ToolError{"loader emulation needs a PE image"};
                  EmulateOptions eo;
                  if (a.get("stop_at"))
                    eo.stopAt = argAddr(ctx, a, "stop_at");
+                 if (a.get("max_insns"))
+                   eo.maxInstructions = uint64_t(argInt(a, "max_insns", eo.maxInstructions));
+                 bool anyway = argBool(a, "anyway", eo.stopAt != 0);
                  std::string args = argStr(a, "args");
                  if (!args.empty())
                    eo.commandLine += " " + args;
-                 auto run = ctx.session.runLoader(eo, eo.stopAt != 0);
+                 auto run = ctx.session.runLoader(eo, anyway);
                  if (!run)
                    throw ToolError{llvm::toString(run.takeError())};
                  std::string out;
                  llvm::raw_string_ostream os(out);
                  os << "stop: " << run->stopReason << " at " << hex(run->stoppedAt)
-                    << (run->handedOver ? " (handed over, state applied)" : " (state not applied)")
+                    << ((run->handedOver || anyway) ? " (state applied)" : " (state not applied)")
                     << "\n";
                  for (size_t i = 0; i < run->apiLog.size() && i < 200; ++i)
                    os << "  api: " << run->apiLog[i] << "\n";

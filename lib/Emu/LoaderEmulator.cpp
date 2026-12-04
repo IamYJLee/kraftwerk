@@ -31,6 +31,8 @@ constexpr uint64_t kStackBase = 0x0000700000000000ull;
 constexpr uint64_t kStackSize = 0x100000;
 
 uint64_t imageBaseOf(const BinaryImage &image) {
+  if (uint64_t b = image.imageBase())
+    return b;
   return image.segments().empty()
              ? 0
              : image.segments().front().addr & ~(0xFFFFull);
@@ -84,11 +86,20 @@ struct Emulator {
       if (uc_mem_map(uc, lo, hi - lo, UC_PROT_ALL) != UC_ERR_OK)
         return createStringError(
             formatv("cannot map the image at {0:x}", lo).str());
-    // The header page at the image base is not a section; map it empty so
-    // code reading its own headers does not fault.
+    // The header page at the image base is not a section; map it and populate
+    // with the PE header bytes so packed stubs reading their headers work.
     uint64_t base = imageBaseOf(image);
-    if (base && (regions.empty() || base < regions.front().first))
-      uc_mem_map(uc, base, kPage, UC_PROT_READ);
+    if (base && (regions.empty() || base < regions.front().first)) {
+      ArrayRef<uint8_t> hdrs = image.headerBytes();
+      uint64_t hdrMap =
+          std::max<uint64_t>(kPage, (hdrs.size() + kPage - 1) & ~(kPage - 1));
+      if (!regions.empty() && base + hdrMap > regions.front().first)
+        hdrMap = regions.front().first - base;
+      uc_mem_map(uc, base, hdrMap, UC_PROT_READ | UC_PROT_WRITE);
+      if (!hdrs.empty())
+        uc_mem_write(uc, base, hdrs.data(),
+                     std::min<size_t>(hdrs.size(), hdrMap));
+    }
     for (const auto &seg : image.segments())
       uc_mem_write(uc, seg.addr, seg.bytes.data(), seg.bytes.size());
     uc_mem_map(uc, kStackBase, kStackSize, UC_PROT_READ | UC_PROT_WRITE);

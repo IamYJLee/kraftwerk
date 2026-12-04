@@ -13,6 +13,7 @@ using namespace kraftwerk;
 void kraftwerk::applyLoaderRun(BinaryImage &image, const LoaderRun &run) {
   for (const auto &[addr, bytes] : run.memory)
     image.writeBytes(addr, bytes);
+  image.addExceptionTableFunctions();
   for (const auto &[slot, name] : run.resolvedSlots)
     image.addImport(slot, name);
   image.addImportThunks(); // thunks through the slots just resolved

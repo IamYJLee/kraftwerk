@@ -4,6 +4,7 @@ target_link_libraries(kraftwerk-lift PRIVATE
   KraftwerkX86
   KraftwerkAArch64
   KraftwerkEmu
+  KraftwerkVM
   KraftwerkMachToLLVM
   MLIRBuiltinToLLVMIRTranslation
   MLIRLLVMToLLVMIRTranslation

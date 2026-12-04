@@ -36,9 +36,18 @@
 # SELECT-NOT: jump_indirect
 # SELECT: return
 
-# Differential test both functions against Unicorn.
-# RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --trials=200 --func=vmp_nonzero --func=vmp_select 2>&1 | FileCheck %s --check-prefix=DIFF
+# vmp_branch: disjoint-mask RFLAGS merge + multi-block virtual branch splitting.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vmp_branch","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=BRANCH
+# BRANCH: ; devirtualized: 15 virtual instructions in 1 interpreter run(s)
+# BRANCH: uint64_t vmp_branch(uint64_t rdi, uint64_t rsi)
+# BRANCH-NOT: jump_indirect
+# BRANCH: return
+
+# Differential test all three functions against Unicorn.
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --trials=200 --func=vmp_nonzero --func=vmp_select --func=vmp_branch 2>&1 | FileCheck %s --check-prefix=DIFF
 # DIFF: vmp_nonzero: devirtualized, 6 virtual instructions
 # DIFF: vmp_select: devirtualized, 9 virtual instructions
+# DIFF: vmp_branch: devirtualized, 15 virtual instructions
 # DIFF: PASS vmp_nonzero
 # DIFF: PASS vmp_select
+# DIFF: PASS vmp_branch

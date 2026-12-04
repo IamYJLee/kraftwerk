@@ -89,6 +89,7 @@ static std::unique_ptr<MemoryBuffer> sanitizePE(const MemoryBuffer &in) {
 /// funclets), not entries, and are skipped.
 void BinaryImage::addPEFunctions(BinaryImage &img, const COFFObjectFile &coff) {
   uint64_t base = coff.getImageBase();
+  img.peBase = base;
   for (const ExportDirectoryEntryRef &e : coff.export_directories()) {
     bool fwd = false;
     uint32_t rva = 0, ordinal = 0;
@@ -117,22 +118,36 @@ void BinaryImage::addPEFunctions(BinaryImage &img, const COFFObjectFile &coff) {
   const data_directory *dir = coff.getDataDirectory(COFF::EXCEPTION_TABLE);
   if (!dir || dir->Size == 0 || coff.getMachine() != COFF::IMAGE_FILE_MACHINE_AMD64)
     return;
+  img.peExceptionRVA = dir->RelativeVirtualAddress;
+  img.peExceptionSize = dir->Size;
+  img.addExceptionTableFunctions();
+}
+
+void BinaryImage::addExceptionTableFunctions() {
+  if (!peBase || !peExceptionRVA || !peExceptionSize)
+    return;
   auto read32 = [&](uint64_t addr) -> std::optional<uint32_t> {
-    ArrayRef<uint8_t> b = img.bytesAt(addr);
+    ArrayRef<uint8_t> b = bytesAt(addr);
     if (b.size() < 4)
       return std::nullopt;
     return support::endian::read32le(b.data());
   };
-  for (uint32_t off = 0; off + 12 <= dir->Size; off += 12) {
-    uint64_t ent = base + dir->RelativeVirtualAddress + off;
+  bool added = false;
+  for (uint32_t off = 0; off + 12 <= peExceptionSize; off += 12) {
+    uint64_t ent = peBase + peExceptionRVA + off;
     auto begin = read32(ent), unwind = read32(ent + 8);
     if (!begin || !unwind || *begin == 0)
       continue;
     // UNWIND_INFO byte 0: version (3 bits), flags (5 bits).
-    ArrayRef<uint8_t> ui = img.bytesAt(base + (*unwind & ~1u));
+    ArrayRef<uint8_t> ui = bytesAt(peBase + (*unwind & ~1u));
     if (!ui.empty() && ((ui[0] >> 3) & 0x4 /*UNW_FLAG_CHAININFO*/))
       continue;
-    img.funcs.push_back(base + *begin);
+    funcs.push_back(peBase + *begin);
+    added = true;
+  }
+  if (added) {
+    std::sort(funcs.begin(), funcs.end());
+    funcs.erase(std::unique(funcs.begin(), funcs.end()), funcs.end());
   }
 }
 
@@ -215,7 +230,11 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
   // Sections give precise contents and are present in all three formats.
   // Only allocated sections with an address are mapped.
   for (const SectionRef &sec : obj->sections()) {
-    if (sec.getAddress() == 0 || sec.getSize() == 0)
+    uint64_t mappedSize = sec.getSize();
+    if (auto *coff = dyn_cast<COFFObjectFile>(obj))
+      if (const coff_section *cs = coff->getCOFFSection(sec))
+        mappedSize = std::max<uint64_t>(mappedSize, cs->VirtualSize);
+    if (sec.getAddress() == 0 || mappedSize == 0)
       continue;
     if (auto *elf = dyn_cast<ELFObjectFileBase>(obj)) {
       (void)elf;
@@ -518,8 +537,19 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
   }
   else if (auto *coff = dyn_cast<COFFObjectFile>(obj)) {
     img.peBase = coff->getImageBase();
-    if (const auto *pe = coff->getPE32PlusHeader())
+    uint32_t hdrSize = 0;
+    if (const auto *pe = coff->getPE32PlusHeader()) {
       img.entry = coff->getImageBase() + pe->AddressOfEntryPoint;
+      hdrSize = pe->SizeOfHeaders;
+    } else if (const auto *pe32 = coff->getPE32Header()) {
+      img.entry = coff->getImageBase() + pe32->AddressOfEntryPoint;
+      hdrSize = pe32->SizeOfHeaders;
+    }
+    if (hdrSize) {
+      StringRef raw = coff->getData();
+      size_t n = std::min<size_t>(hdrSize, raw.size());
+      img.peHeaders.assign(raw.bytes_begin(), raw.bytes_begin() + n);
+    }
     if (img.entry && img.isExecutable(img.entry)) {
       img.funcs.push_back(img.entry);
       llvm::sort(img.funcs);

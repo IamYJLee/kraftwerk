@@ -15,6 +15,7 @@
 #include "kraftwerk/Target/X86/Lifter.h"
 #include "kraftwerk/Target/X86/Passes.h"
 #include "kraftwerk/Target/X86/Resolve.h"
+#include "kraftwerk/VM/Devirtualize.h"
 #ifdef KRAFTWERK_HAVE_SIMBA
 #include "kraftwerk/MBA/MBA.h"
 #endif
@@ -106,6 +107,9 @@ static cl::opt<bool> emulateLog(
 static cl::opt<bool> emulateAnyway(
     "emulate-anyway",
     cl::desc("use the emulated state even if the loader did not hand over"));
+static cl::opt<unsigned long long> emulateLimit(
+    "emulate-limit", cl::init(0),
+    cl::desc("with --emulate-loader: instruction limit (0 = default)"));
 static cl::opt<bool> mbaSimplify(
     "mba", cl::desc("simplify mixed boolean-arithmetic expressions with "
                     "SiMBA (implies -O; exact results only)"));
@@ -121,6 +125,9 @@ static cl::opt<unsigned> resolveIterations(
     cl::desc("with --resolve: maximum lift/simplify iterations"));
 static cl::opt<bool> resolveStats(
     "resolve-stats", cl::desc("with --resolve: print what was resolved"));
+static cl::opt<bool> devirtualizeOpt(
+    "devirtualize",
+    cl::desc("evaluate lifted functions through a VM interpreter"));
 static cl::opt<bool> noVectorize(
     "no-vectorize",
     cl::desc("with -O/--abi: keep lane-wise SSE code scalar"));
@@ -545,6 +552,8 @@ int main(int argc, char **argv) {
     if (emulateLoader) {
       kraftwerk::EmulateOptions eo;
       eo.stopAt = stopAt;
+      if (emulateLimit)
+        eo.maxInstructions = emulateLimit;
       if (!emulateArgs.empty())
         eo.commandLine += " " + emulateArgs;
       auto run = kraftwerk::emulateLoader(*image, eo);
@@ -558,6 +567,9 @@ int main(int argc, char **argv) {
         for (const auto &[slot, name] : run->resolvedSlots)
           errs() << format("  slot 0x%llx: ", (unsigned long long)slot)
                  << name << "\n";
+        errs() << format("  rax=0x%llx rsp=0x%llx\n",
+                         (unsigned long long)run->registers.gpr[0],
+                         (unsigned long long)run->registers.gpr[4]);
       }
       errs() << "loader: " << run->stopReason
              << format(" (stopped at 0x%llx", (unsigned long long)run->stoppedAt)
@@ -689,6 +701,31 @@ int main(int argc, char **argv) {
                << st.unresolved << " unresolved jumps\n";
     } else if (failed(liftAny(*module, *image, addr, name, opts))) {
       return 1;
+    }
+    if (devirtualizeOpt) {
+      auto fn = module->lookupSymbol<mlir::func::FuncOp>(name);
+      kraftwerk::vm::DevirtualizeOptions dvo;
+      dvo.resolve.maxIterations = resolveIterations;
+      std::string conv = !abi.empty() ? abi.getValue() : promoteStack.getValue();
+      if (auto c = kraftwerk::common::parseConvention(conv))
+        dvo.resolve.stack.convention = *c;
+#ifdef KRAFTWERK_HAVE_SIMBA
+      if (mbaSimplify)
+        dvo.resolve.proveCondition = kraftwerk::mba::proveConstantCondition;
+#endif
+      kraftwerk::vm::DevirtualizeStats dvs;
+      if (fn && succeeded(kraftwerk::vm::devirtualize(fn, *image, dvo, dvs))) {
+        errs() << name << ": devirtualized " << dvs.insns
+               << " virtual instructions in " << dvs.interpreters
+               << " run(s), " << dvs.callees << " callee(s), "
+               << dvs.evaluated << " ops\n";
+        if (!dvs.envAssumptions.empty())
+          errs() << name << ": assumed environment: "
+                 << llvm::join(dvs.envAssumptions, ", ") << "\n";
+      } else {
+        errs() << name << ": not devirtualized: "
+               << (fn ? dvs.failure : std::string("no function")) << "\n";
+      }
     }
   }
 

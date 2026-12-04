@@ -104,9 +104,15 @@ struct Byte {
   }
   bool operator!=(const Byte &o) const { return !(*this == o); }
 };
+struct PendingStore {
+  Value addr;
+  Value val;
+  Location loc;
+};
 struct Memory {
   std::map<int64_t, Byte> bytes;    // the stack: entry sp + offset
   std::map<uint64_t, Byte> globals; // stored at constant addresses
+  std::vector<PendingStore> pendingStores; // deferred stores inside evalDiamond
   bool unknownStore = false;        // a store through an unknown address
   bool externalCall = false;        // an external API call ran
   Value token;
@@ -154,6 +160,330 @@ public:
       : image(image), arch(arch), opts(opts), stats(stats), b(b),
         entrySp(entrySp), entryMem(entryMem), assume(assume),
         callees(ModuleOp::create(b.getUnknownLoc())) {}
+
+  /// Evaluates the top-level function `f` into `out`, emitting multi-block CFG
+  /// (`cf.cond_br` + `func.return`) whenever control flow splits on input data
+  /// (either native branches or virtual conditional branches).
+  bool runTop(func::FuncOp f, func::FuncOp out, ArrayRef<LV> args,
+              uint64_t entry) {
+    struct Task {
+      Block *outBlk;
+      Block *blk;
+      unsigned startOpIdx;
+      DenseMap<Value, LV> env;
+      Frame frame;
+      std::optional<std::pair<uint64_t, uint64_t>> fetch;
+    };
+
+    DenseMap<Value, LV> initEnv;
+    Block *entrySrc = &f.front();
+    for (auto [arg, lv] : llvm::zip(entrySrc->getArguments(), args))
+      initEnv[arg] = lv;
+
+    SmallVector<Task> worklist;
+    worklist.push_back(Task{&out.front(), entrySrc, 0, std::move(initEnv),
+                            Frame{entry, false, 0}, std::nullopt});
+
+    constexpr unsigned kMaxSplits = 64;
+    unsigned splits = 0;
+
+    auto forkOnCond = [&](Location loc, Value cond, Task &cur,
+                          unsigned resumeOpIdx, Block *trueSrc,
+                          const SmallVector<LV> *trueArgs, Block *falseSrc,
+                          const SmallVector<LV> *falseArgs) -> bool {
+      if (++splits > kMaxSplits) {
+        failAt("too many virtual branches", loc);
+        return false;
+      }
+      Block *trueBB = out.addBlock();
+      Block *falseBB = out.addBlock();
+      cf::CondBranchOp::create(b, loc, cond, trueBB, falseBB);
+
+      auto makeTask = [&](Block *dstOut, Block *srcBlk,
+                          const SmallVector<LV> *srcArgs, bool val) {
+        b.setInsertionPointToEnd(dstOut);
+        CondSubst sub(*this, cond, val, loc);
+        DenseMap<Value, LV> nextEnv;
+        if (srcArgs) {
+          for (auto [a, lv] : llvm::zip(srcBlk->getArguments(), *srcArgs))
+            nextEnv[a] = sub.substLV(lv);
+        } else {
+          for (auto &[k, lv] : cur.env)
+            nextEnv[k] = sub.substLV(lv);
+        }
+        return Task{dstOut, srcBlk, srcArgs ? 0u : resumeOpIdx,
+                    std::move(nextEnv), cur.frame, cur.fetch};
+      };
+
+      Task fTask = makeTask(falseBB, falseSrc, falseArgs, false);
+      Task tTask = makeTask(trueBB, trueSrc, trueArgs, true);
+      worklist.push_back(std::move(fTask));
+      worklist.push_back(std::move(tTask));
+      return true;
+    };
+
+    allowSplit = true;
+    while (!worklist.empty()) {
+      Task task = std::move(worklist.back());
+      worklist.pop_back();
+      b.setInsertionPointToEnd(task.outBlk);
+      lastFetch = task.fetch;
+
+      while (true) {
+        bool splitTriggered = false;
+        unsigned opIdx = 0;
+        for (Operation &op : task.blk->without_terminator()) {
+          if (opIdx < task.startOpIdx) {
+            ++opIdx;
+            continue;
+          }
+          pendingSplit = Value();
+          if (!evalOp(op, task.env, task.frame, /*depth=*/0)) {
+            if (pendingSplit) {
+              task.fetch = lastFetch;
+              if (!forkOnCond(op.getLoc(), pendingSplit, task, opIdx, task.blk,
+                              nullptr, task.blk, nullptr)) {
+                allowSplit = false;
+                return false;
+              }
+              splitTriggered = true;
+              break;
+            }
+            allowSplit = false;
+            return false;
+          }
+          ++opIdx;
+        }
+        if (splitTriggered)
+          break;
+
+        task.fetch = lastFetch;
+        Operation *term = task.blk->getTerminator();
+        if (auto ret = dyn_cast<func::ReturnOp>(term)) {
+          SmallVector<LV> outVals;
+          for (Value v : ret.getOperands())
+            outVals.push_back(task.env.lookup(v));
+          if (task.frame.entered)
+            emitVMExit(term->getLoc(), task.frame);
+          if (!emitReturn(term->getLoc(), outVals)) {
+            allowSplit = false;
+            return false;
+          }
+          break;
+        }
+
+        Block *next = nullptr;
+        SmallVector<LV> nextVals;
+        if (auto br = dyn_cast<cf::BranchOp>(term)) {
+          next = br.getDest();
+          for (Value v : br.getDestOperands())
+            nextVals.push_back(task.env.lookup(v));
+        } else if (auto cbr = dyn_cast<cf::CondBranchOp>(term)) {
+          LV condLV = task.env.lookup(cbr.getCondition());
+          auto c = constOf(condLV);
+          if (!c && condLV.kind == LV::Val && !containsUntracked(condLV.v) &&
+              opts.resolve.proveCondition) {
+            if (auto proven = opts.resolve.proveCondition(condLV.v))
+              c = APInt(1, *proven ? 1 : 0);
+          }
+          if (c) {
+            bool taken = !c->isZero();
+            next = taken ? cbr.getTrueDest() : cbr.getFalseDest();
+            auto ops =
+                taken ? cbr.getTrueDestOperands() : cbr.getFalseDestOperands();
+            for (Value v : ops)
+              nextVals.push_back(task.env.lookup(v));
+          } else {
+            Value condVal =
+                (condLV.kind == LV::Val && !containsUntracked(condLV.v))
+                    ? condLV.v
+                    : Value();
+            auto merged = evalDiamond(cbr, condVal, task.env, task.frame, 0);
+            if (merged) {
+              if (merged->kind == DiamondMerge::Block) {
+                next = merged->blk;
+                nextVals = std::move(merged->vals);
+              } else if (merged->kind == DiamondMerge::Return) {
+                if (task.frame.entered)
+                  emitVMExit(merged->loc, task.frame);
+                if (!emitReturn(merged->loc, merged->vals)) {
+                  allowSplit = false;
+                  return false;
+                }
+                break;
+              } else {
+                if (merged->target.kind == LV::Val && !constOf(merged->target) &&
+                    !containsUntracked(merged->target.v) &&
+                    !matchImportTarget(merged->target)) {
+                  if (auto tv = matchTwoValued(merged->target.v, merged->loc);
+                      tv && tv->cond && !containsUntracked(tv->cond) &&
+                      tv->cTrue != tv->cFalse) {
+                    if (++splits > kMaxSplits) {
+                      failAt("too many virtual branches", merged->loc);
+                      allowSplit = false;
+                      return false;
+                    }
+                    Block *trueBB = out.addBlock();
+                    Block *falseBB = out.addBlock();
+                    cf::CondBranchOp::create(b, merged->loc, tv->cond, trueBB,
+                                             falseBB);
+                    auto pushArm = [&](Block *dstOut, bool val,
+                                       const APInt &dstPc) -> bool {
+                      b.setInsertionPointToEnd(dstOut);
+                      CondSubst sub(*this, tv->cond, val, merged->loc);
+                      SmallVector<LV> armVals;
+                      armVals.reserve(merged->vals.size());
+                      for (const LV &lv : merged->vals)
+                        armVals.push_back(sub.substLV(lv));
+                      Frame armFrame = task.frame;
+                      DenseMap<Value, LV> armEnv;
+                      Block *armBlk = nullptr;
+                      LV armTgt = LV::val(constant(dstPc, merged->loc));
+                      lastFetch = task.fetch;
+                      auto jumped = handleIndirectJump(
+                          merged->loc, merged->isRet, armTgt, armVals, armFrame,
+                          armEnv, armBlk);
+                      if (jumped == JumpOutcome::Failed)
+                        return false;
+                      if (jumped == JumpOutcome::Returned)
+                        return emitReturn(merged->loc, armVals);
+                      worklist.push_back(Task{dstOut, armBlk, 0,
+                                              std::move(armEnv), armFrame,
+                                              lastFetch});
+                      return true;
+                    };
+                    if (!pushArm(falseBB, false, tv->cFalse) ||
+                        !pushArm(trueBB, true, tv->cTrue)) {
+                      allowSplit = false;
+                      return false;
+                    }
+                    break;
+                  }
+                }
+                auto jumped = handleIndirectJump(
+                    merged->loc, merged->isRet, merged->target, merged->vals,
+                    task.frame, task.env, task.blk);
+                if (jumped == JumpOutcome::Failed) {
+                  allowSplit = false;
+                  return false;
+                }
+                if (jumped == JumpOutcome::Returned) {
+                  if (!emitReturn(merged->loc, merged->vals)) {
+                    allowSplit = false;
+                    return false;
+                  }
+                  break;
+                }
+                task.startOpIdx = 0;
+                continue;
+              }
+            } else if (condVal) {
+              SmallVector<LV> tOps, fOps;
+              for (Value v : cbr.getTrueDestOperands())
+                tOps.push_back(task.env.lookup(v));
+              for (Value v : cbr.getFalseDestOperands())
+                fOps.push_back(task.env.lookup(v));
+              if (!forkOnCond(cbr.getLoc(), condVal, task, 0,
+                              cbr.getTrueDest(), &tOps, cbr.getFalseDest(),
+                              &fOps)) {
+                allowSplit = false;
+                return false;
+              }
+              break;
+            } else {
+              fail("a branch on untracked data", term);
+              allowSplit = false;
+              return false;
+            }
+          }
+        } else if (auto sw = dyn_cast<cf::SwitchOp>(term)) {
+          auto c = constOf(task.env.lookup(sw.getFlag()));
+          if (!c) {
+            LV flv = task.env.lookup(sw.getFlag());
+            if (flv.kind == LV::Val && !containsUntracked(flv.v)) {
+              if (auto tv = matchTwoValued(flv.v, sw.getLoc());
+                  tv && tv->cond && !containsUntracked(tv->cond)) {
+                if (!forkOnCond(sw.getLoc(), tv->cond, task, opIdx, task.blk,
+                                nullptr, task.blk, nullptr)) {
+                  allowSplit = false;
+                  return false;
+                }
+                break;
+              }
+            }
+            fail("a switch on input data", term);
+            allowSplit = false;
+            return false;
+          }
+          next = sw.getDefaultDestination();
+          auto ops = sw.getDefaultOperands();
+          if (auto cases = sw.getCaseValues()) {
+            unsigned i = 0;
+            for (const APInt &k : cases->getValues<APInt>()) {
+              if (k == c->zextOrTrunc(k.getBitWidth())) {
+                next = sw.getCaseDestinations()[i];
+                ops = sw.getCaseOperands(i);
+                break;
+              }
+              ++i;
+            }
+          }
+          for (Value v : ops)
+            nextVals.push_back(task.env.lookup(v));
+          if (isDispatch(sw.getFlag()))
+            noteDispatch(term, *c, task.frame);
+        } else if (auto jmp = dyn_cast<mach::JumpIndirectOp>(term)) {
+          LV tgt = task.env.lookup(jmp.getTarget());
+          if (tgt.kind == LV::Val && !constOf(tgt) && !containsUntracked(tgt.v) &&
+              !matchImportTarget(tgt)) {
+            if (auto tv = matchTwoValued(tgt.v, jmp.getLoc());
+                tv && tv->cond && !containsUntracked(tv->cond) &&
+                tv->cTrue != tv->cFalse) {
+              if (!forkOnCond(jmp.getLoc(), tv->cond, task, opIdx, task.blk,
+                              nullptr, task.blk, nullptr)) {
+                allowSplit = false;
+                return false;
+              }
+              break;
+            }
+          }
+          SmallVector<LV> stateVals;
+          for (Value v : jmp.getState())
+            stateVals.push_back(task.env.lookup(v));
+          bool isRet = jmp->hasAttr("kraftwerk.ret");
+          auto jumped = handleIndirectJump(jmp.getLoc(), isRet, tgt, stateVals,
+                                           task.frame, task.env, task.blk);
+          if (jumped == JumpOutcome::Failed) {
+            allowSplit = false;
+            return false;
+          }
+          if (jumped == JumpOutcome::Returned) {
+            if (!emitReturn(jmp.getLoc(), stateVals)) {
+              allowSplit = false;
+              return false;
+            }
+            break;
+          }
+          task.startOpIdx = 0;
+          continue;
+        } else {
+          fail(("a terminator it does not evaluate: " +
+                term->getName().getStringRef())
+                   .str(),
+               term);
+          allowSplit = false;
+          return false;
+        }
+
+        for (auto [arg, lv] : llvm::zip(next->getArguments(), nextVals))
+          task.env[arg] = lv;
+        task.blk = next;
+        task.startOpIdx = 0;
+      }
+    }
+    allowSplit = false;
+    return true;
+  }
 
   /// Evaluates `f` from its entry with `args`; the returned state.
   std::optional<SmallVector<LV>> run(func::FuncOp f, ArrayRef<LV> args,
@@ -315,7 +645,196 @@ private:
   unsigned assumedRdtsc = 0;
   std::set<std::string> assumedNoBreakpoints;
   unsigned diamondDepth = 0;
+  bool allowSplit = false;
+  Value pendingSplit;
   OwningOpRef<ModuleOp> callees;
+
+  /// Substitutes a known boolean condition `cond == val` into emitted SSA
+  /// values and `LV` states, folding `arith.select`, `StackSelect`, and pure
+  /// ops that depend on `cond`.
+  struct CondSubst {
+    Evaluator &ev;
+    Value cond;
+    bool condVal;
+    Location loc;
+    DenseMap<Value, Value> memo;
+
+    CondSubst(Evaluator &ev, Value cond, bool condVal, Location loc)
+        : ev(ev), cond(cond), condVal(condVal), loc(loc) {
+      Value c = ev.constant(APInt(1, condVal ? 1 : 0), loc);
+      memo[cond] = c;
+      // If cond is `!base`, also bind `base = !condVal`.
+      if (auto xo = cond.getDefiningOp<arith::XOrIOp>()) {
+        APInt k;
+        if (matchPattern(xo.getRhs(), m_ConstantInt(&k)) && k.isAllOnes())
+          memo[xo.getLhs()] = ev.constant(APInt(1, condVal ? 0 : 1), loc);
+        else if (matchPattern(xo.getLhs(), m_ConstantInt(&k)) && k.isAllOnes())
+          memo[xo.getRhs()] = ev.constant(APInt(1, condVal ? 0 : 1), loc);
+      }
+    }
+
+    Value substVal(Value v, unsigned depth = 0) {
+      if (!v)
+        return v;
+      if (auto it = memo.find(v); it != memo.end())
+        return it->second;
+      if (depth > 24)
+        return v;
+      Operation *def = v.getDefiningOp();
+      if (!def || def->getNumResults() != 1 || !isMemoryEffectFree(def))
+        return memo[v] = v;
+
+      if (auto sel = dyn_cast<arith::SelectOp>(def)) {
+        Value sc = substVal(sel.getCondition(), depth + 1);
+        APInt ck;
+        if (matchPattern(sc, m_ConstantInt(&ck))) {
+          Value chosen =
+              substVal(ck.isZero() ? sel.getFalseValue() : sel.getTrueValue(),
+                       depth + 1);
+          return memo[v] = chosen;
+        }
+        Value st = substVal(sel.getTrueValue(), depth + 1);
+        Value sf = substVal(sel.getFalseValue(), depth + 1);
+        if (sc == sel.getCondition() && st == sel.getTrueValue() &&
+            sf == sel.getFalseValue())
+          return memo[v] = v;
+        return memo[v] = arith::SelectOp::create(ev.b, loc, sc, st, sf);
+      }
+
+      IRMapping map;
+      bool changed = false;
+      for (Value o : def->getOperands()) {
+        Value no = substVal(o, depth + 1);
+        if (no != o)
+          changed = true;
+        map.map(o, no);
+      }
+      if (!changed)
+        return memo[v] = v;
+
+      Operation *c = ev.b.clone(*def, map);
+      SmallVector<OpFoldResult> folded;
+      if (succeeded(c->fold(folded)) && folded.size() == 1) {
+        Value res;
+        if (auto fv = dyn_cast<Value>(folded[0]))
+          res = fv;
+        else if (auto attr = dyn_cast<Attribute>(folded[0]))
+          res = arith::ConstantOp::create(ev.b, loc, v.getType(),
+                                          cast<TypedAttr>(attr));
+        if (res) {
+          c->erase();
+          return memo[v] = res;
+        }
+      }
+      return memo[v] = c->getResult(0);
+    }
+
+    Byte substByte(const Byte &byte) {
+      Byte out = byte;
+      if (out.stackScale == 2 && out.v) {
+        Value sc = substVal(out.v);
+        APInt ck;
+        if (matchPattern(sc, m_ConstantInt(&ck))) {
+          out.v = Value();
+          out.stackOff = ck.isZero() ? out.stackOff2 : *out.stackOff;
+          out.stackOff2 = 0;
+          out.stackScale = 1;
+        } else {
+          out.v = sc;
+        }
+      } else if (out.v) {
+        out.v = substVal(out.v);
+      }
+      return out;
+    }
+
+    LV substLV(const LV &lv) {
+      switch (lv.kind) {
+      case LV::None:
+      case LV::Stack:
+      case LV::RetAddr:
+        return lv;
+      case LV::StackSelect: {
+        Value sc = substVal(lv.v);
+        APInt ck;
+        if (matchPattern(sc, m_ConstantInt(&ck)))
+          return LV::stack(ck.isZero() ? lv.off2 : lv.off, 1);
+        return LV::stackSelect(sc, lv.off, lv.off2);
+      }
+      case LV::Val:
+        return LV::val(substVal(lv.v));
+      case LV::Mem: {
+        auto m = std::make_shared<Memory>(*lv.mem);
+        for (auto &[off, byte] : m->bytes)
+          byte = substByte(byte);
+        for (auto &[addr, byte] : m->globals)
+          byte = substByte(byte);
+        return LV::memory(m);
+      }
+      }
+      return lv;
+    }
+  };
+
+  bool emitReturn(Location loc, ArrayRef<LV> outVals) {
+    Block *entry = entrySp.getParentBlock();
+    SmallVector<Value> rets;
+    for (auto [i, lv] : llvm::enumerate(outVals)) {
+      switch (lv.kind) {
+      case LV::Val:
+        if (containsUntracked(lv.v)) {
+          if (i < arch->flagIdx0 || i >= arch->flagIdx0 + arch->numFlags) {
+            failAt(llvm::formatv("an untracked value is returned ({0})",
+                                 arch->valueName(i))
+                       .str(),
+                   loc);
+            return false;
+          }
+          rets.push_back(arith::ConstantOp::create(
+              b, loc, entry->getArgument(i).getType(),
+              b.getIntegerAttr(entry->getArgument(i).getType(), 0)));
+        } else {
+          rets.push_back(lv.v);
+        }
+        break;
+      case LV::Mem:
+        rets.push_back(lv.mem->token);
+        break;
+      case LV::Stack: {
+        Value offC = arith::ConstantOp::create(b, loc, b.getI64Type(),
+                                               b.getI64IntegerAttr(lv.off));
+        rets.push_back(lv.scale == 1
+                           ? Value(arith::AddIOp::create(b, loc, entrySp, offC))
+                           : Value(arith::SubIOp::create(b, loc, offC, entrySp)));
+        break;
+      }
+      case LV::StackSelect: {
+        Value tOff = arith::ConstantOp::create(b, loc, b.getI64Type(),
+                                               b.getI64IntegerAttr(lv.off));
+        Value fOff = arith::ConstantOp::create(b, loc, b.getI64Type(),
+                                               b.getI64IntegerAttr(lv.off2));
+        Value selOff = arith::SelectOp::create(b, loc, lv.v, tOff, fOff);
+        rets.push_back(arith::AddIOp::create(b, loc, entrySp, selOff));
+        break;
+      }
+      case LV::None:
+      case LV::RetAddr:
+        if (i < arch->flagIdx0 || i >= arch->flagIdx0 + arch->numFlags) {
+          failAt(llvm::formatv("an untracked value is returned ({0})",
+                               arch->valueName(i))
+                     .str(),
+                 loc);
+          return false;
+        }
+        rets.push_back(arith::ConstantOp::create(
+            b, loc, entry->getArgument(i).getType(),
+            b.getIntegerAttr(entry->getArgument(i).getType(), 0)));
+        break;
+      }
+    }
+    func::ReturnOp::create(b, loc, rets);
+    return true;
+  }
   std::map<uint64_t, func::FuncOp> lifted;
   std::map<uint64_t, func::FuncOp> fragments;
   DenseSet<Value> untrackedUndefs;
@@ -477,7 +996,7 @@ private:
   Value getRetAddrSym(Location loc) {
     if (!retAddrSym) {
       OpBuilder::InsertionGuard g(b);
-      Block *blk = b.getInsertionBlock();
+      Block *blk = entrySp.getParentBlock();
       if (blk->empty())
         b.setInsertionPointToStart(blk);
       else
@@ -739,7 +1258,7 @@ private:
     if (matchPattern(a, m_ConstantInt(&ka)) &&
         matchPattern(b, m_ConstantInt(&kb)))
       return ka == kb;
-    if (depth >= 8)
+    if (depth >= 16)
       return false;
     auto ra = dyn_cast<OpResult>(a), rb = dyn_cast<OpResult>(b);
     if (!ra || !rb || ra.getResultNumber() != rb.getResultNumber())
@@ -777,6 +1296,16 @@ private:
     return false;
   }
 
+  static bool equalPendingStores(ArrayRef<PendingStore> a,
+                                 ArrayRef<PendingStore> b) {
+    if (a.size() != b.size())
+      return false;
+    for (size_t i = 0; i < a.size(); ++i)
+      if (!sameValue(a[i].addr, b[i].addr) || !sameValue(a[i].val, b[i].val))
+        return false;
+    return true;
+  }
+
   static bool equalLV(const LV &a, const LV &b) {
     if (a.kind != b.kind)
       return false;
@@ -797,7 +1326,8 @@ private:
           a.mem->unknownStore != b.mem->unknownStore ||
           a.mem->externalCall != b.mem->externalCall ||
           a.mem->bytes.size() != b.mem->bytes.size() ||
-          a.mem->globals.size() != b.mem->globals.size())
+          a.mem->globals.size() != b.mem->globals.size() ||
+          !equalPendingStores(a.mem->pendingStores, b.mem->pendingStores))
         return false;
       for (auto itA = a.mem->bytes.begin(), itB = b.mem->bytes.begin();
            itA != a.mem->bytes.end(); ++itA, ++itB)
@@ -840,11 +1370,13 @@ private:
       if (t.mem->token != f.mem->token ||
           t.mem->unknownStore != f.mem->unknownStore ||
           t.mem->externalCall != f.mem->externalCall ||
-          t.mem->globals != f.mem->globals)
+          t.mem->globals != f.mem->globals ||
+          !equalPendingStores(t.mem->pendingStores, f.mem->pendingStores))
         return std::nullopt;
       auto merged = std::make_shared<Memory>();
       merged->token = t.mem->token;
       merged->globals = t.mem->globals;
+      merged->pendingStores = t.mem->pendingStores;
       merged->unknownStore = t.mem->unknownStore;
       merged->externalCall = t.mem->externalCall;
       // Merge stack bytes present in either arm.
@@ -868,8 +1400,18 @@ private:
             Value bf = extractByteVal(itF->second, loc);
             Value sel = arith::SelectOp::create(b, loc, cond, bt, bf);
             merged->bytes[off] = Byte{sel, std::nullopt, 0, 0, 0, false};
+          } else if (cond && itT->second.stackOff && itF->second.stackOff &&
+                     itT->second.stackScale == 1 &&
+                     itF->second.stackScale == 1 &&
+                     itT->second.idx == itF->second.idx) {
+            merged->bytes[off] =
+                Byte{cond, *itT->second.stackOff, *itF->second.stackOff, 2,
+                     itT->second.idx, false};
+          } else {
+            // Written on both arms with unmergeable/untracked values: mark as
+            // written-but-untracked rather than dropping the slot.
+            merged->bytes[off] = Byte{};
           }
-          // Otherwise differing stackOff / untracked -> leave absent.
           ++itT;
           ++itF;
         }
@@ -1078,6 +1620,16 @@ private:
         auto m = mergeLV(cond, tv, fv, loc);
         if (!m)
           return std::nullopt;
+        if (diamondDepth == 0 && m->kind == LV::Mem &&
+            !m->mem->pendingStores.empty()) {
+          auto flushed = std::make_shared<Memory>(*m->mem);
+          for (const PendingStore &ps : flushed->pendingStores)
+            flushed->token = mach::StoreOp::create(
+                b, ps.loc, flushed->token.getType(), ps.val, flushed->token,
+                ps.addr);
+          flushed->pendingStores.clear();
+          m = LV::memory(flushed);
+        }
         out.push_back(std::move(*m));
       }
       return out;
@@ -1124,6 +1676,9 @@ private:
                  if_ = matchImportTarget(sideF.target);
                  it && if_ && it->key == if_->key) {
         sameTarget = true;
+      } else if (sideT.target.kind == LV::Val && sideF.target.kind == LV::Val &&
+                 equalLV(sideT.target, sideF.target)) {
+        sameTarget = true;
       }
       if (sameTarget) {
         auto merged = mergeList(sideT.vals, sideF.vals, sideT.termLoc);
@@ -1149,6 +1704,71 @@ private:
     bool inverted = false; // if sym is set: value is (inverted ? !sym : sym)
   };
 
+  /// Conservative upper bound on bits of `v` that may be 1 (any 0 bit is
+  /// provably always 0).
+  APInt possibleOnes(Value v, unsigned depth = 0) const {
+    auto it = dyn_cast<IntegerType>(v.getType());
+    if (!it)
+      return APInt(1, 1);
+    unsigned w = it.getWidth();
+    if (!v || depth > 16)
+      return APInt::getAllOnes(w);
+    APInt k;
+    if (matchPattern(v, m_ConstantInt(&k)))
+      return k;
+    Operation *def = v.getDefiningOp();
+    if (!def)
+      return APInt::getAllOnes(w);
+    if (auto andOp = dyn_cast<arith::AndIOp>(def))
+      return possibleOnes(andOp.getLhs(), depth + 1) &
+             possibleOnes(andOp.getRhs(), depth + 1);
+    if (auto orOp = dyn_cast<arith::OrIOp>(def))
+      return possibleOnes(orOp.getLhs(), depth + 1) |
+             possibleOnes(orOp.getRhs(), depth + 1);
+    if (auto xorOp = dyn_cast<arith::XOrIOp>(def))
+      return possibleOnes(xorOp.getLhs(), depth + 1) |
+             possibleOnes(xorOp.getRhs(), depth + 1);
+    if (auto ext = dyn_cast<arith::ExtUIOp>(def))
+      return possibleOnes(ext.getIn(), depth + 1).zext(w);
+    if (auto tr = dyn_cast<arith::TruncIOp>(def))
+      return possibleOnes(tr.getIn(), depth + 1).trunc(w);
+    if (auto shl = dyn_cast<arith::ShLIOp>(def))
+      if (matchPattern(shl.getRhs(), m_ConstantInt(&k))) {
+        uint64_t sh = k.getZExtValue();
+        return sh >= w ? APInt(w, 0)
+                       : possibleOnes(shl.getLhs(), depth + 1).shl(sh);
+      }
+    if (auto shr = dyn_cast<arith::ShRUIOp>(def))
+      if (matchPattern(shr.getRhs(), m_ConstantInt(&k))) {
+        uint64_t sh = k.getZExtValue();
+        return sh >= w ? APInt(w, 0)
+                       : possibleOnes(shr.getLhs(), depth + 1).lshr(sh);
+      }
+    if (auto sl = dyn_cast<mach::SliceOp>(def))
+      return possibleOnes(sl.getInput(), depth + 1)
+          .extractBits(w, sl.getOffset());
+    if (auto ins = dyn_cast<mach::InsertOp>(def)) {
+      APInt d = possibleOnes(ins.getDest(), depth + 1);
+      APInt s = possibleOnes(ins.getValue(), depth + 1);
+      unsigned iw = s.getBitWidth();
+      unsigned io = ins.getOffset();
+      d.clearBits(io, io + iw);
+      d.insertBits(s, io);
+      return d;
+    }
+    if (auto cat = dyn_cast<mach::ConcatOp>(def)) {
+      APInt res(w, 0);
+      unsigned pos = 0;
+      for (Value part : cat.getParts()) {
+        APInt p = possibleOnes(part, depth + 1);
+        res.insertBits(p, pos);
+        pos += p.getBitWidth();
+      }
+      return res;
+    }
+    return APInt::getAllOnes(w);
+  }
+
   BitInfo extractBit(Value v, unsigned bit, unsigned depth = 0) const {
     if (!v || depth > 24)
       return {};
@@ -1162,7 +1782,7 @@ private:
     if (matchPattern(v, m_ConstantInt(&k)))
       return {k[bit], Value(), false};
     if (w == 1 && bit == 0)
-      return {std::nullopt, v, false};
+      return containsUntracked(v) ? BitInfo{} : BitInfo{std::nullopt, v, false};
     Operation *def = v.getDefiningOp();
     if (!def)
       return {};
@@ -1202,6 +1822,35 @@ private:
         if (sh >= w || bit + sh >= w)
           return {false, Value(), false};
         return extractBit(shr.getLhs(), bit + unsigned(sh), depth + 1);
+      }
+      return {};
+    }
+    if (auto cat = dyn_cast<mach::ConcatOp>(def)) {
+      unsigned pos = 0;
+      for (Value part : cat.getParts()) {
+        unsigned pw = part.getType().getIntOrFloatBitWidth();
+        if (bit >= pos && bit < pos + pw)
+          return extractBit(part, bit - pos, depth + 1);
+        pos += pw;
+      }
+      return {};
+    }
+    if (auto addOp = dyn_cast<arith::AddIOp>(def)) {
+      // Disjoint bits up through `bit` => zero carry into `bit`, so
+      // `(a + b)[bit] == (a | b)[bit]`.
+      APInt overlap = possibleOnes(addOp.getLhs()) & possibleOnes(addOp.getRhs());
+      APInt lowMask = APInt::getLowBitsSet(w, bit + 1);
+      if ((overlap & lowMask).isZero()) {
+        BitInfo a = extractBit(addOp.getLhs(), bit, depth + 1);
+        if (a.known && *a.known)
+          return {true, Value(), false};
+        BitInfo b2 = extractBit(addOp.getRhs(), bit, depth + 1);
+        if (b2.known && *b2.known)
+          return {true, Value(), false};
+        if (a.known && !*a.known)
+          return b2;
+        if (b2.known && !*b2.known)
+          return a;
       }
       return {};
     }
@@ -1282,6 +1931,41 @@ private:
       return tv;
     };
 
+    auto combine = [&](Value x, Value y, auto fn) -> std::optional<TwoValued> {
+      auto a = matchTwoValued(x, loc, depth + 1);
+      if (!a)
+        return std::nullopt;
+      auto b2 = matchTwoValued(y, loc, depth + 1);
+      if (!b2)
+        return std::nullopt;
+      if (!a->cond)
+        return collapse(
+            TwoValued{b2->cond, fn(a->cTrue, b2->cTrue), fn(a->cFalse, b2->cFalse)});
+      if (!b2->cond)
+        return collapse(
+            TwoValued{a->cond, fn(a->cTrue, b2->cTrue), fn(a->cFalse, b2->cFalse)});
+      if (sameValue(a->cond, b2->cond))
+        return collapse(
+            TwoValued{a->cond, fn(a->cTrue, b2->cTrue), fn(a->cFalse, b2->cFalse)});
+      // Check if one condition is `!other`.
+      auto isNot = [&](Value c1, Value c2) -> bool {
+        if (auto xo = c1.getDefiningOp<arith::XOrIOp>()) {
+          APInt ck;
+          if (matchPattern(xo.getRhs(), m_ConstantInt(&ck)) && ck.isAllOnes() &&
+              sameValue(xo.getLhs(), c2))
+            return true;
+          if (matchPattern(xo.getLhs(), m_ConstantInt(&ck)) && ck.isAllOnes() &&
+              sameValue(xo.getRhs(), c2))
+            return true;
+        }
+        return false;
+      };
+      if (isNot(a->cond, b2->cond) || isNot(b2->cond, a->cond))
+        return collapse(
+            TwoValued{a->cond, fn(a->cTrue, b2->cFalse), fn(a->cFalse, b2->cTrue)});
+      return std::nullopt;
+    };
+
     if (auto sel = dyn_cast<arith::SelectOp>(def)) {
       APInt kt, kf;
       if (matchPattern(sel.getTrueValue(), m_ConstantInt(&kt)) &&
@@ -1307,6 +1991,57 @@ private:
                                   sub->cFalse.trunc(w)});
       return std::nullopt;
     }
+    if (auto sl = dyn_cast<mach::SliceOp>(def)) {
+      if (auto sub = matchTwoValued(sl.getInput(), loc, depth + 1)) {
+        unsigned off = sl.getOffset();
+        return collapse(TwoValued{sub->cond, sub->cTrue.extractBits(w, off),
+                                  sub->cFalse.extractBits(w, off)});
+      }
+      return std::nullopt;
+    }
+    if (auto ins = dyn_cast<mach::InsertOp>(def)) {
+      unsigned off = ins.getOffset();
+      return combine(ins.getDest(), ins.getValue(),
+                     [off](const APInt &d, const APInt &s) {
+                       APInt r = d;
+                       r.insertBits(s, off);
+                       return r;
+                     });
+    }
+    if (auto cat = dyn_cast<mach::ConcatOp>(def)) {
+      APInt tAll(w, 0), fAll(w, 0);
+      Value commonCond;
+      unsigned pos = 0;
+      for (Value part : cat.getParts()) {
+        auto sub = matchTwoValued(part, loc, depth + 1);
+        if (!sub)
+          return std::nullopt;
+        unsigned pw = part.getType().getIntOrFloatBitWidth();
+        APInt pt = sub->cTrue, pf = sub->cFalse;
+        if (sub->cond) {
+          if (!commonCond) {
+            commonCond = sub->cond;
+          } else if (!sameValue(commonCond, sub->cond)) {
+            // Check inverted condition.
+            auto xo = sub->cond.getDefiningOp<arith::XOrIOp>();
+            APInt ck;
+            bool inv = false;
+            if (xo && ((matchPattern(xo.getRhs(), m_ConstantInt(&ck)) &&
+                        ck.isAllOnes() && sameValue(xo.getLhs(), commonCond)) ||
+                       (matchPattern(xo.getLhs(), m_ConstantInt(&ck)) &&
+                        ck.isAllOnes() && sameValue(xo.getRhs(), commonCond))))
+              inv = true;
+            if (!inv)
+              return std::nullopt;
+            std::swap(pt, pf);
+          }
+        }
+        tAll.insertBits(pt, pos);
+        fAll.insertBits(pf, pos);
+        pos += pw;
+      }
+      return collapse(TwoValued{commonCond, tAll, fAll});
+    }
     if (auto andOp = dyn_cast<arith::AndIOp>(def)) {
       Value x = andOp.getLhs(), y = andOp.getRhs();
       APInt mask;
@@ -1315,91 +2050,67 @@ private:
         std::swap(x, y);
         hasConst = true;
       }
-      if (hasConst) {
-        if (mask.isPowerOf2()) {
-          unsigned bit = mask.logBase2();
-          BitInfo bi = extractBit(x, bit);
-          if (bi.known) {
-            APInt val = *bi.known ? mask : APInt(w, 0);
-            return TwoValued{Value(), val, val};
-          }
-          if (bi.sym) {
-            Value cond = bi.sym;
-            if (bi.inverted)
-              return TwoValued{cond, APInt(w, 0), mask};
-            return TwoValued{cond, mask, APInt(w, 0)};
-          }
+      if (hasConst && mask.isPowerOf2()) {
+        unsigned bit = mask.logBase2();
+        BitInfo bi = extractBit(x, bit);
+        if (bi.known) {
+          APInt val = *bi.known ? mask : APInt(w, 0);
+          return TwoValued{Value(), val, val};
         }
-        if (auto sub = matchTwoValued(x, loc, depth + 1))
-          return collapse(
-              TwoValued{sub->cond, sub->cTrue & mask, sub->cFalse & mask});
+        if (bi.sym) {
+          Value cond = bi.sym;
+          if (bi.inverted)
+            return TwoValued{cond, APInt(w, 0), mask};
+          return TwoValued{cond, mask, APInt(w, 0)};
+        }
       }
-      return std::nullopt;
+      return combine(andOp.getLhs(), andOp.getRhs(),
+                     [](const APInt &a, const APInt &b2) { return a & b2; });
     }
     if (auto sh = dyn_cast<arith::ShRUIOp>(def)) {
-      if (matchPattern(sh.getRhs(), m_ConstantInt(&k)))
-        if (auto sub = matchTwoValued(sh.getLhs(), loc, depth + 1)) {
-          uint64_t n = k.getZExtValue();
-          APInt t = n >= w ? APInt(w, 0) : sub->cTrue.lshr(n);
-          APInt f = n >= w ? APInt(w, 0) : sub->cFalse.lshr(n);
-          return collapse(TwoValued{sub->cond, t, f});
-        }
-      return std::nullopt;
+      return combine(sh.getLhs(), sh.getRhs(), [w](const APInt &a, const APInt &b2) {
+        uint64_t n = b2.getZExtValue();
+        return n >= w ? APInt(w, 0) : a.lshr(n);
+      });
     }
     if (auto sh = dyn_cast<arith::ShLIOp>(def)) {
-      if (matchPattern(sh.getRhs(), m_ConstantInt(&k)))
-        if (auto sub = matchTwoValued(sh.getLhs(), loc, depth + 1)) {
-          uint64_t n = k.getZExtValue();
-          APInt t = n >= w ? APInt(w, 0) : sub->cTrue.shl(n);
-          APInt f = n >= w ? APInt(w, 0) : sub->cFalse.shl(n);
-          return collapse(TwoValued{sub->cond, t, f});
-        }
-      return std::nullopt;
+      return combine(sh.getLhs(), sh.getRhs(), [w](const APInt &a, const APInt &b2) {
+        uint64_t n = b2.getZExtValue();
+        return n >= w ? APInt(w, 0) : a.shl(n);
+      });
     }
-    if (auto addOp = dyn_cast<arith::AddIOp>(def)) {
-      Value x = addOp.getLhs(), y = addOp.getRhs();
-      if (matchPattern(x, m_ConstantInt(&k)))
-        std::swap(x, y);
-      if (matchPattern(y, m_ConstantInt(&k)))
-        if (auto sub = matchTwoValued(x, loc, depth + 1))
-          return collapse(TwoValued{sub->cond, sub->cTrue + k, sub->cFalse + k});
-      return std::nullopt;
-    }
-    if (auto subOp = dyn_cast<arith::SubIOp>(def)) {
-      if (matchPattern(subOp.getRhs(), m_ConstantInt(&k)))
-        if (auto sub = matchTwoValued(subOp.getLhs(), loc, depth + 1))
-          return collapse(TwoValued{sub->cond, sub->cTrue - k, sub->cFalse - k});
-      if (matchPattern(subOp.getLhs(), m_ConstantInt(&k)))
-        if (auto sub = matchTwoValued(subOp.getRhs(), loc, depth + 1))
-          return collapse(TwoValued{sub->cond, k - sub->cTrue, k - sub->cFalse});
-      return std::nullopt;
-    }
-    if (auto mulOp = dyn_cast<arith::MulIOp>(def)) {
-      Value x = mulOp.getLhs(), y = mulOp.getRhs();
-      if (matchPattern(x, m_ConstantInt(&k)))
-        std::swap(x, y);
-      if (matchPattern(y, m_ConstantInt(&k)))
-        if (auto sub = matchTwoValued(x, loc, depth + 1))
-          return collapse(TwoValued{sub->cond, sub->cTrue * k, sub->cFalse * k});
-      return std::nullopt;
-    }
-    if (auto xorOp = dyn_cast<arith::XOrIOp>(def)) {
-      Value x = xorOp.getLhs(), y = xorOp.getRhs();
-      if (matchPattern(x, m_ConstantInt(&k)))
-        std::swap(x, y);
-      if (matchPattern(y, m_ConstantInt(&k)))
-        if (auto sub = matchTwoValued(x, loc, depth + 1))
-          return collapse(TwoValued{sub->cond, sub->cTrue ^ k, sub->cFalse ^ k});
-      return std::nullopt;
-    }
+    if (auto addOp = dyn_cast<arith::AddIOp>(def))
+      return combine(addOp.getLhs(), addOp.getRhs(),
+                     [](const APInt &a, const APInt &b2) { return a + b2; });
+    if (auto subOp = dyn_cast<arith::SubIOp>(def))
+      return combine(subOp.getLhs(), subOp.getRhs(),
+                     [](const APInt &a, const APInt &b2) { return a - b2; });
+    if (auto mulOp = dyn_cast<arith::MulIOp>(def))
+      return combine(mulOp.getLhs(), mulOp.getRhs(),
+                     [](const APInt &a, const APInt &b2) { return a * b2; });
+    if (auto xorOp = dyn_cast<arith::XOrIOp>(def))
+      return combine(xorOp.getLhs(), xorOp.getRhs(),
+                     [](const APInt &a, const APInt &b2) { return a ^ b2; });
     if (auto orOp = dyn_cast<arith::OrIOp>(def)) {
       Value x = orOp.getLhs(), y = orOp.getRhs();
       if (matchPattern(x, m_ConstantInt(&k)))
         std::swap(x, y);
-      if (matchPattern(y, m_ConstantInt(&k)))
-        if (auto sub = matchTwoValued(x, loc, depth + 1))
-          return collapse(TwoValued{sub->cond, sub->cTrue | k, sub->cFalse | k});
-      return std::nullopt;
+      if (matchPattern(y, m_ConstantInt(&k))) {
+        APInt neg = ~k;
+        if (neg.isPowerOf2()) {
+          BitInfo bi = extractBit(x, neg.logBase2());
+          APInt all1 = APInt::getAllOnes(w);
+          if (bi.known) {
+            APInt val = *bi.known ? all1 : k;
+            return TwoValued{Value(), val, val};
+          }
+          if (bi.sym)
+            return bi.inverted ? TwoValued{bi.sym, k, all1}
+                               : TwoValued{bi.sym, all1, k};
+        }
+      }
+      return combine(orOp.getLhs(), orOp.getRhs(),
+                     [](const APInt &a, const APInt &b2) { return a | b2; });
     }
     return std::nullopt;
   }
@@ -1460,7 +2171,29 @@ private:
           env[ld.getResult()] = *v;
           return true;
         }
+      } else if (auto tv = matchTwoValued(addr.v, loc);
+                 tv && tv->cond && !containsUntracked(tv->cond) &&
+                 tv->cTrue != tv->cFalse) {
+        uint64_t atT = tv->cTrue.getZExtValue();
+        uint64_t atF = tv->cFalse.getZExtValue();
+        if (!image.mappedBytes(atT, w / 8).empty() &&
+            !image.mappedBytes(atF, w / 8).empty()) {
+          if (allowSplit && diamondDepth == 0 && depth == 0 && frame.entered) {
+            pendingSplit = tv->cond;
+            return false;
+          }
+          auto vt = readGlobal(*mem.mem, atT, w / 8, ld.getType(), loc);
+          auto vf = readGlobal(*mem.mem, atF, w / 8, ld.getType(), loc);
+          if (vt && vf) {
+            if (auto merged = mergeLV(tv->cond, *vt, *vf, loc)) {
+              env[ld.getResult()] = *merged;
+              return true;
+            }
+          }
+        }
       }
+      if (diamondDepth > 0 && !mem.mem->pendingStores.empty())
+        return false;
       env[ld.getResult()] = LV::val(
           mach::LoadOp::create(b, loc, ld.getType(), mem.mem->token, addr.v));
       return true;
@@ -1491,10 +2224,12 @@ private:
               : val.kind == LV::RetAddr ? Byte{Value(), std::nullopt, 0, 0, i, true}
                                         : Byte{};
       } else if (addr.kind == LV::Val && !containsUntracked(addr.v)) {
-        if (diamondDepth > 0)
-          return false;
-        next->token = mach::StoreOp::create(b, loc, next->token.getType(),
-                                            val.v, next->token, addr.v);
+        if (diamondDepth > 0) {
+          next->pendingStores.push_back(PendingStore{addr.v, val.v, loc});
+        } else {
+          next->token = mach::StoreOp::create(b, loc, next->token.getType(),
+                                              val.v, next->token, addr.v);
+        }
         if (auto a = constOf(addr)) {
           for (unsigned i = 0; i < w / 8; ++i)
             next->globals[a->getZExtValue() + i] =
@@ -1820,8 +2555,19 @@ private:
         }
         return env[op.getResult(0)] = LV::val(constant(APInt(1, r), loc)), true;
       }
-      // Untracked: fine while nothing uses it (the flags of stack pointer
-      // arithmetic); a use that matters stops the evaluation.
+      // Flags of stack pointer arithmetic: represent as untracked i1 undefs so
+      // bit-exact operations on RFLAGS (e.g. pushfq + checking TF/bit 8 = 0)
+      // preserve the known constant bits while keeping the unknown flag bits
+      // untracked.
+      if ((op.getName().getStringRef() == "mach.flag" ||
+           isa<arith::CmpIOp>(op)) &&
+          op.getNumResults() == 1 && op.getResult(0).getType().isInteger(1)) {
+        env[op.getResult(0)] =
+            LV::val(makeUntrackedUndef(op.getResult(0).getType(), loc));
+        return true;
+      }
+      // Untracked: fine while nothing uses it; a use that matters stops the
+      // evaluation.
       for (Value r : op.getResults())
         env[r] = LV();
       return true;
@@ -1894,9 +2640,14 @@ private:
           unsigned pw = part.getType().getIntOrFloatBitWidth();
           if (bitOff == po && dstW == pw) {
             Value res = part;
-            if (inv)
-              res = arith::XOrIOp::create(
-                  b, loc, res, constant(APInt::getAllOnes(dstW), loc));
+            if (inv) {
+              APInt rk;
+              if (matchPattern(res, m_ConstantInt(&rk)))
+                res = constant(~rk, loc);
+              else
+                res = arith::XOrIOp::create(
+                    b, loc, res, constant(APInt::getAllOnes(dstW), loc));
+            }
             return env[tr.getResult()] = LV::val(res), true;
           }
           po += pw;
@@ -1967,6 +2718,57 @@ private:
                    LV::val(constant(APInt::getAllOnes(w), loc)),
                true;
       }
+      APInt mask;
+      Value x = a;
+      bool hasMask = matchPattern(b2, m_ConstantInt(&mask));
+      if (!hasMask && matchPattern(a, m_ConstantInt(&mask))) {
+        x = b2;
+        hasMask = true;
+      }
+      if (hasMask) {
+        APInt zeros = ~mask;
+        if (zeros.isPowerOf2()) {
+          unsigned bit = zeros.logBase2();
+          BitInfo bi = extractBit(x, bit);
+          if (bi.known) {
+            APInt val = *bi.known ? APInt::getAllOnes(mask.getBitWidth()) : mask;
+            return env[op.getResult(0)] = LV::val(constant(val, loc)), true;
+          }
+          if (bi.sym) {
+            Value bitVal = bi.sym;
+            if (bi.inverted)
+              bitVal = arith::XOrIOp::create(b, loc, bitVal,
+                                             constant(APInt(1, 1), loc));
+            Value ext = arith::ExtUIOp::create(
+                b, loc, op.getResult(0).getType(), bitVal);
+            if (bit > 0)
+              ext = arith::ShLIOp::create(
+                  b, loc, ext, constant(APInt(mask.getBitWidth(), bit), loc));
+            return env[op.getResult(0)] =
+                       LV::val(arith::OrIOp::create(b, loc, ext,
+                                                    constant(mask, loc))),
+                   true;
+          }
+        }
+        if (zeros.popcount() <= 16) {
+          APInt res = mask;
+          bool allKnown = true;
+          APInt rem = zeros;
+          while (!rem.isZero()) {
+            unsigned bit = rem.countr_zero();
+            rem.clearBit(bit);
+            BitInfo bi = extractBit(x, bit);
+            if (!bi.known) {
+              allKnown = false;
+              break;
+            }
+            if (*bi.known)
+              res.setBit(bit);
+          }
+          if (allKnown)
+            return env[op.getResult(0)] = LV::val(constant(res, loc)), true;
+        }
+      }
     } else if (isa<arith::XOrIOp>(op)) {
       Value a = map.lookup(op.getOperand(0)), b2 = map.lookup(op.getOperand(1));
       if (sameValue(a, b2)) {
@@ -1986,6 +2788,9 @@ private:
         APInt comb = k1 ^ k;
         if (comb.isZero())
           return ix;
+        APInt ixk;
+        if (matchPattern(ix, m_ConstantInt(&ixk)))
+          return constant(ixk ^ comb, loc);
         return Value(arith::XOrIOp::create(b, loc, ix, constant(comb, loc)));
       };
       if (matchPattern(b2, m_ConstantInt(&k2))) {
@@ -2269,13 +3074,13 @@ LogicalResult attempt(func::FuncOp fn, const BinaryImage &image,
   Evaluator ev(image, arch, options, stats, b,
                entry->getArgument(arch->spIdx),
                entry->getArgument(arch->memIdx), assume);
-  auto res = ev.run(fn, args, 0, entryAddr);
+  bool ok = ev.runTop(fn, out, args, entryAddr);
   auto giveUp = [&](const std::string &why) {
     stats.failure = why;
     out.erase();
     return failure();
   };
-  if (!res) {
+  if (!ok) {
     bool dispatches = false;
     fn.walk([&](cf::SwitchOp sw) {
       dispatches |= Evaluator::isDispatch(sw.getFlag());
@@ -2290,51 +3095,6 @@ LogicalResult attempt(func::FuncOp fn, const BinaryImage &image,
   if (!stats.interpreters)
     return giveUp("no interpreter run (no dispatch over fetched bytecode)");
   ev.recordEnvAssumptions();
-  SmallVector<Value> rets;
-  for (auto [i, lv] : llvm::enumerate(*res)) {
-    switch (lv.kind) {
-    case LV::Val:
-      rets.push_back(lv.v);
-      break;
-    case LV::Mem:
-      rets.push_back(lv.mem->token);
-      break;
-    case LV::Stack: {
-      // Exact: scale * entry_sp + offset (sp itself; a scratch register left
-      // pointing into a frame).
-      Value sp = entry->getArgument(arch->spIdx);
-      Value offC = arith::ConstantOp::create(b, fn.getLoc(), b.getI64Type(),
-                                             b.getI64IntegerAttr(lv.off));
-      rets.push_back(lv.scale == 1
-                         ? Value(arith::AddIOp::create(b, fn.getLoc(), sp, offC))
-                         : Value(arith::SubIOp::create(b, fn.getLoc(), offC, sp)));
-      break;
-    }
-    case LV::StackSelect: {
-      Value sp = entry->getArgument(arch->spIdx);
-      Value tOff = arith::ConstantOp::create(b, fn.getLoc(), b.getI64Type(),
-                                             b.getI64IntegerAttr(lv.off));
-      Value fOff = arith::ConstantOp::create(b, fn.getLoc(), b.getI64Type(),
-                                             b.getI64IntegerAttr(lv.off2));
-      Value selOff = arith::SelectOp::create(b, fn.getLoc(), lv.v, tOff, fOff);
-      rets.push_back(arith::AddIOp::create(b, fn.getLoc(), sp, selOff));
-      break;
-    }
-    case LV::None:
-    case LV::RetAddr:
-      // Flags are dead across a return (every convention); anything else
-      // the caller might read.
-      if (i < arch->flagIdx0 || i >= arch->flagIdx0 + arch->numFlags)
-        return giveUp(llvm::formatv("an untracked value is returned ({0})",
-                                    arch->valueName(i))
-                          .str());
-      rets.push_back(arith::ConstantOp::create(
-          b, fn.getLoc(), entry->getArgument(i).getType(),
-          b.getIntegerAttr(entry->getArgument(i).getType(), 0)));
-      break;
-    }
-  }
-  func::ReturnOp::create(b, fn.getLoc(), rets);
   fn.getBody().dropAllReferences();
   fn.getBody().getBlocks().clear();
   fn.getBody().takeBody(out.getBody());

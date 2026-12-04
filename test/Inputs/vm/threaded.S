@@ -21,6 +21,32 @@ handler_table:
   .quad h_test_z       // 5: pop a, compute (a == 0) into rflags via NOR + test, push rflags
   .quad h_select_zf    // 6: pop rflags, pop v_nz, pop v_z, pick via *(rbp + ((~rflags & 0x40) >> 3))
   .quad h_exit         // 7: pop rax, restore callee-saved regs + rsp, ret
+  .quad h_push_imm64   // 8: push 64-bit immediate (e.g. virtual branch target)
+  .quad h_jcc_zf       // 9: virtual conditional jump via disjoint-mask RFLAGS + VIP split
+
+// Program 3: vmp_branch(rdi, rsi) -> if (rdi == 0) return rsi + 10; else return rdi + 20;
+// Exercises disjoint-mask RFLAGS add `(junk & 0x815) + (flags & ~0x815)` and
+// multi-block virtual conditional branch splitting (`cf.cond_br`).
+prog_branch:
+  .byte 8
+  .quad prog_branch_z
+  .byte 8
+  .quad prog_branch_nz
+  .byte 0              // push rdi
+  .byte 5              // test_z (pushes rflags)
+  .byte 9              // jcc_zf -> splits VIP to prog_branch_z vs prog_branch_nz
+prog_branch_z:
+  .byte 1              // push rsi
+  .byte 2, 10          // push 10
+  .byte 4              // add64
+  .byte 3              // discard rflags
+  .byte 7              // exit
+prog_branch_nz:
+  .byte 0              // push rdi
+  .byte 2, 20          // push 20
+  .byte 4              // add64
+  .byte 3              // discard rflags
+  .byte 7              // exit
 
 // Program 1: vmp_nonzero(rdi) -> (rdi != 0) ? 1 : 0
 //   push_imm8 0 (v_z)
@@ -78,6 +104,12 @@ vmp_nonzero:
 .globl vmp_select
 vmp_select:
   leaq prog_select(%rip), %rcx
+  jmp vm_enter_common
+
+.p2align 4
+.globl vmp_branch
+vmp_branch:
+  leaq prog_branch(%rip), %rcx
   jmp vm_enter_common
 
 // Common inline VM entry: rcx = bytecode pointer, rdi/rsi = inputs.
@@ -230,3 +262,38 @@ h_exit:
   popq %rbp
   popq %rbx
   retq
+
+// Handler 8: push 64-bit immediate from bytecode stream
+h_push_imm64:
+  movq (%rsi), %rdx
+  addq $8, %rsi
+  subq $8, %rbp
+  movq %rdx, (%rbp)
+  movzbq (%rsi), %rax
+  incq %rsi
+  jmpq *(%r12,%rax,8)
+
+// Handler 9: pop rflags, pop vip_nz, pop vip_z; merge rflags with disjoint
+// masks `(junk & 0x815) + (rflags & ~0x815)` (as VMProtect does), select VIP
+// via StackSelect, and continue fetching bytecode from the chosen VIP.
+h_jcc_zf:
+  movq (%rbp), %rax          // rflags (ZF in bit 6)
+  addq $8, %rbp
+  movq (%rbp), %rdx          // vip_nz
+  movq 8(%rbp), %rcx         // vip_z
+  movq %rcx, (%rbp)          // [rbp+0] = vip_z
+  movq %rdx, 8(%rbp)         // [rbp+8] = vip_nz
+  // Disjoint-mask RFLAGS merge: (r14 & 0x815) + (rflags & ~0x815)
+  movq %r14, %r8
+  andq $0x815, %r8
+  andq $-0x816, %rax
+  addq %r8, %rax             // carries are provably 0; bit 6 is still ZF!
+  notq %rax
+  andq $0x40, %rax
+  shrq $3, %rax              // (!ZF) ? 8 : 0
+  addq %rbp, %rax            // StackSelect: (!ZF) ? rbp+8 : rbp+0
+  movq (%rax), %rsi          // new VIP = select(ZF, vip_z, vip_nz)
+  addq $16, %rbp
+  movzbq (%rsi), %rax
+  incq %rsi
+  jmpq *(%r12,%rax,8)

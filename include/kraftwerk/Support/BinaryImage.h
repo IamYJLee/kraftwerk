@@ -157,6 +157,8 @@ public:
   unsigned vtableCount() const;
   /// PE: the image base (RVAs are relative to it); else 0.
   uint64_t imageBase() const { return peBase; }
+  /// PE: raw header bytes mapped at imageBase() (SizeOfHeaders), else empty.
+  llvm::ArrayRef<uint8_t> headerBytes() const { return peHeaders; }
 
   std::optional<uint64_t> symbolAddress(llvm::StringRef name) const;
   std::optional<std::string> symbolAt(uint64_t addr) const;
@@ -168,6 +170,9 @@ public:
   /// Adds a function start (and a name if the address has no symbol);
   /// true if the start is new.
   bool addFunctionStart(uint64_t addr, llvm::StringRef name);
+  /// Re-parses the PE x64 exception directory (.pdata) from current memory
+  /// (useful after a loader stub unpacks .pdata).
+  void addExceptionTableFunctions();
 
 private:
   Arch archKind = Arch::Unknown;
@@ -177,6 +182,9 @@ private:
   std::set<uint64_t> thumbStarts;
   bool hardFloat = false;
   uint64_t peBase = 0;
+  std::vector<uint8_t> peHeaders;
+  uint32_t peExceptionRVA = 0;
+  uint32_t peExceptionSize = 0;
   struct VtableCache {
     std::once_flag once;
     std::vector<std::vector<uint64_t>> slots;
