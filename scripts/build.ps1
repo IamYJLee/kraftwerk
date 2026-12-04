@@ -106,10 +106,11 @@ $UnicornFlag = if ($Unicorn) { "ON" } else { "OFF" }
 Run cmake -G Ninja -S $Root -B $Build -DCMAKE_BUILD_TYPE=Release @Compilers `
   "-DMLIR_DIR=$(Fwd "$Llvm\lib\cmake\mlir")" "-DCMAKE_PREFIX_PATH=$(Fwd $Prefix)" `
   "-DKRAFTWERK_WITH_UNICORN=$UnicornFlag" @SimbaArgs
-Run cmake --build $Build --target kraftwerk-server kraftwerk-lift kraftwerk-dex
+Run cmake --build $Build --target kraftwerk-server kraftwerk-lift kraftwerk-dex kraftwerk-js
 # Copy vcpkg runtime DLLs next to the built tools so they run from $Build\bin.
 Copy-Item "$Prefix\bin\*.dll" "$Build\bin\"
 Run "$Build\bin\kraftwerk-lift.exe" --version
+Run "$Build\bin\kraftwerk-js.exe" --version
 
 if ($Package) {
   if (-not $Version) {

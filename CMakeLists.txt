@@ -30,8 +30,10 @@ include_directories(${KRAFTWERK_BINARY_DIR}/include)
 link_directories(${LLVM_BUILD_LIBRARY_DIR})
 add_definitions(${LLVM_DEFINITIONS})
 add_compile_definitions(KRAFTWERK_VERSION="${PROJECT_VERSION}")
-# Installed Linux binaries find bundled shared libraries in ../lib.
-if(UNIX AND NOT APPLE)
+# Installed binaries find bundled shared libraries in ../lib.
+if(APPLE)
+  set(CMAKE_INSTALL_RPATH "@executable_path/../lib")
+elseif(UNIX)
   set(CMAKE_INSTALL_RPATH "\$ORIGIN/../lib")
 endif()
 

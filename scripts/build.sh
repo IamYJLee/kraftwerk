@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds Kraftwerk on Linux: the Studio frontend, LLVM/MLIR (once), SiMBA++
-# and the tools; optionally a release package.
+# Builds Kraftwerk on Linux or macOS: the Studio frontend, LLVM/MLIR (once),
+# SiMBA++ and the tools; optionally a release package.
 #
 #   scripts/build.sh [options]
 #
@@ -14,15 +14,17 @@
 #   --unicorn       build the emulation features (needs Unicorn 2,
 #                   GPL-2.0-only; off in releases)
 #   --build DIR     build directory (default: build-release)
-#   --package       install and package into kraftwerk-VERSION-linux-x64.tar.gz
+#   --package       install and package into kraftwerk-VERSION-<os>-<arch>.tar.gz
 #   --version V     version in the package name (default: the CMake version)
 #   --jobs N        parallel jobs (default: all cores)
 #
 # Needs: cmake (3.20+), ninja, git, clang/clang++ (or set CC/CXX), lld
-# (optional), node + npm, python3 (if building Z3), zlib and sqlite3
+# (Linux, optional), node + npm, python3 (if building Z3), zlib and sqlite3
 # development packages. On Ubuntu:
 #   apt install cmake ninja-build git clang lld nodejs npm zlib1g-dev
 #               libsqlite3-dev pkg-config
+# On macOS (Xcode Command Line Tools + Homebrew):
+#   brew install cmake ninja node
 set -euo pipefail
 
 LLVM_TAG=llvmorg-23.1.6
@@ -30,7 +32,13 @@ Z3_TAG=z3-4.15.4
 SIMBA_REPO=https://github.com/pgarba/SiMBA-.git
 SIMBA_REF=main
 
+abspath() {
+  if realpath -m / >/dev/null 2>&1; then realpath -m "$1"
+  else python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$1"; fi
+}
+
 root=$(cd "$(dirname "$0")/.." && pwd)
+os=$(uname -s)
 llvm=""
 z3=""
 simba=""
@@ -39,20 +47,20 @@ unicorn=OFF
 build="$root/build-release"
 package=0
 version=""
-jobs=$(nproc)
+jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 
 while [ $# -gt 0 ]; do
   case $1 in
-  --llvm) llvm=$(realpath -m "$2"); shift ;;
-  --z3) z3=$(realpath -m "$2"); shift ;;
-  --simba) simba=$(realpath -m "$2"); shift ;;
+  --llvm) llvm=$(abspath "$2"); shift ;;
+  --z3) z3=$(abspath "$2"); shift ;;
+  --simba) simba=$(abspath "$2"); shift ;;
   --no-simba) use_simba=0 ;;
   --unicorn) unicorn=ON ;;
-  --build) build=$(realpath -m "$2"); shift ;;
+  --build) build=$(abspath "$2"); shift ;;
   --package) package=1 ;;
   --version) version=$2; shift ;;
   --jobs) jobs=$2; shift ;;
-  -h | --help) sed -n '2,24p' "$0"; exit 0 ;;
+  -h | --help) sed -n '2,27p' "$0"; exit 0 ;;
   *) echo "unknown option $1 (--help)" >&2; exit 2 ;;
   esac
   shift
@@ -66,7 +74,7 @@ CXX=${CXX:-clang++}
 need "$CC"
 need "$CXX"
 linker=()
-if command -v ld.lld > /dev/null; then linker=(-DLLVM_USE_LINKER=lld); fi
+if [ "$os" != Darwin ] && command -v ld.lld > /dev/null; then linker=(-DLLVM_USE_LINKER=lld); fi
 
 step "Studio frontend"
 (cd "$root/web" && { [ -d node_modules ] || npm ci; } && npm run build)
@@ -86,7 +94,8 @@ if [ ! -f "$llvm/lib/cmake/mlir/MLIRConfig.cmake" ]; then
     -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF \
     -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF \
     -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_DOCS=OFF \
-    -DMLIR_INCLUDE_TESTS=OFF -DLLVM_INSTALL_UTILS=ON
+    -DMLIR_INCLUDE_TESTS=OFF -DLLVM_INSTALL_UTILS=ON \
+    -DLLVM_PARALLEL_LINK_JOBS=2
   cmake --build "$root/deps/llvm-build" -j "$jobs"
   cmake --install "$root/deps/llvm-build"
   rm -rf "$root/deps/llvm-build"
@@ -137,15 +146,26 @@ cmake -G Ninja -S "$root" -B "$build" \
   -DMLIR_DIR="$llvm/lib/cmake/mlir" \
   -DKRAFTWERK_WITH_UNICORN=$unicorn \
   "${simba_args[@]}"
-cmake --build "$build" -j "$jobs" --target kraftwerk-server kraftwerk-lift kraftwerk-dex
+cmake --build "$build" -j "$jobs" --target kraftwerk-server kraftwerk-lift kraftwerk-dex kraftwerk-js
 "$build/bin/kraftwerk-lift" --version
+"$build/bin/kraftwerk-js" --version
 
 if [ $package = 1 ]; then
   version=${version:-$(sed -n 's/^project(kraftwerk VERSION \([0-9.]*\).*/\1/p' "$root/CMakeLists.txt")}
-  name=kraftwerk-$version-linux-x64
+  case "$os" in
+    Linux) plat_os=linux ;;
+    Darwin) plat_os=macos ;;
+    *) plat_os=$(printf '%s' "$os" | tr '[:upper:]' '[:lower:]') ;;
+  esac
+  case "$(uname -m)" in
+    x86_64|amd64) plat_arch=x64 ;;
+    arm64|aarch64) plat_arch=arm64 ;;
+    *) plat_arch=$(uname -m) ;;
+  esac
+  name=kraftwerk-$version-$plat_os-$plat_arch
   step "Package $name"
-  stage="$build/stage"
-  rm -rf "$stage"
+  stage="$build/stage/$name"
+  rm -rf "$build/stage"
   cmake --install "$build" --prefix "$stage" --component kraftwerk
   (cd "$root" && packaging/package.sh "$stage" "$name")
   echo "$root/$name.tar.gz"

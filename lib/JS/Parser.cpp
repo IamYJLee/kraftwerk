@@ -2408,9 +2408,14 @@ Expected<std::unique_ptr<AST>> kraftwerk::js::parse(StringRef source, const Pars
 }
 
 void kraftwerk::js::runWithLargeStack(function_ref<void()> fn) {
-  // 20000 levels of a few recursive frames each fit in 1 GB of address
-  // space (only the touched pages are committed).
-  llvm::thread t(std::optional<unsigned>(1u << 30), [&] { fn(); });
+  // 20000 levels of a few recursive frames fit comfortably; macOS caps
+  // pthread_attr_setstacksize well below 1 GB, so use 64 MB there.
+#ifdef __APPLE__
+  constexpr unsigned kStackSize = 64u << 20;
+#else
+  constexpr unsigned kStackSize = 1u << 30;
+#endif
+  llvm::thread t(std::optional<unsigned>(kStackSize), [&] { fn(); });
   t.join();
 }
 

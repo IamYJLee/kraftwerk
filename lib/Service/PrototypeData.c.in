@@ -15,6 +15,21 @@ __asm__(".section .rdata,\"dr\"\n"
         ".globl kraftwerk_protos_linux64_end\n"
         "kraftwerk_protos_linux64_end:\n"
         ".text\n");
+#elif defined(__APPLE__)
+__asm__(".section __TEXT,__const\n"
+        ".balign 16\n"
+        ".globl _kraftwerk_protos_win64\n"
+        "_kraftwerk_protos_win64:\n"
+        ".incbin \"@KRAFTWERK_PROTOS_DIR@/win64.json.gz\"\n"
+        ".globl _kraftwerk_protos_win64_end\n"
+        "_kraftwerk_protos_win64_end:\n"
+        ".balign 16\n"
+        ".globl _kraftwerk_protos_linux64\n"
+        "_kraftwerk_protos_linux64:\n"
+        ".incbin \"@KRAFTWERK_PROTOS_DIR@/linux64.json.gz\"\n"
+        ".globl _kraftwerk_protos_linux64_end\n"
+        "_kraftwerk_protos_linux64_end:\n"
+        ".text\n");
 #else
 __asm__(".section .rodata\n"
         ".balign 16\n"

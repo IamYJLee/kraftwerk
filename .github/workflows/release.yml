@@ -1,5 +1,5 @@
-# Release builds for Linux and Windows (x64), through the same scripts as a
-# local build (scripts/build.sh, scripts/build.ps1).
+# Release builds for Linux (x64), Windows (x64) and macOS (arm64), through the
+# same scripts as a local build (scripts/build.sh, scripts/build.ps1).
 #
 # - Run manually (Actions > release > Run workflow) to build and upload the
 #   packages as workflow artifacts only.
@@ -39,6 +39,8 @@ jobs:
             os: ubuntu-22.04
           - name: windows-x64
             os: windows-2022
+          - name: macos-arm64
+            os: macos-15
     steps:
       - uses: actions/checkout@v7
 
@@ -73,6 +75,7 @@ jobs:
           if gh release download "$tag" --pattern "$asset" --repo "$GITHUB_REPOSITORY" --dir deps; then
             if ! command -v zstd >/dev/null 2>&1; then
               if [ "$RUNNER_OS" = Windows ]; then choco install -y zstandard --no-progress
+              elif [ "$RUNNER_OS" = macOS ]; then HOMEBREW_NO_AUTO_UPDATE=1 brew install zstd
               else sudo apt-get update && sudo apt-get install -y zstd; fi
             fi
             zstd -d -c "deps/$asset" | tar -xf - -C deps
@@ -80,11 +83,11 @@ jobs:
             echo "restored=true" >> "$GITHUB_OUTPUT"
           fi
 
-      # Z3 built from source once on Linux (Ubuntu 22.04's libz3-dev has no
-      # Z3Config.cmake, and vcpkg's newer Z3 needs C++20 <format>).
-      - name: Restore Z3 (Linux)
+      # Z3 built statically from source once on Linux and macOS (Ubuntu 22.04's
+      # libz3-dev has no Z3Config.cmake, and static linking avoids bundling).
+      - name: Restore Z3 (Linux/macOS)
         id: z3-cache
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' || runner.os == 'macOS'
         uses: actions/cache/restore@v6
         with:
           path: deps/z3-install
@@ -157,6 +160,24 @@ jobs:
           VCPKG_ROOT: C:\vcpkg   # the runner's vcpkg (classic mode), not VS's bundled one
         run: scripts\build.ps1 -Package -Version $env:VERSION
 
+      # ---------------------------------------------------------------- macOS
+      - name: Dependencies (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          command -v cmake >/dev/null 2>&1 || brew install cmake
+          command -v ninja >/dev/null 2>&1 || brew install ninja
+
+      - name: Build (macOS)
+        if: runner.os == 'macOS'
+        timeout-minutes: 320
+        env:
+          CC: clang
+          CXX: clang++
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+        run: scripts/build.sh --z3 "$PWD/deps/z3-install" --package --version "$VERSION"
+
       # Saved even if the Kraftwerk build failed, so the LLVM build is kept.
       - name: Save LLVM/MLIR
         if: always() && steps.llvm-cache.outputs.cache-hit != 'true' && hashFiles('deps/llvm-install/lib/cmake/mlir/MLIRConfig.cmake') != ''
@@ -181,6 +202,7 @@ jobs:
           fi
           if ! command -v zstd >/dev/null 2>&1; then
             if [ "$RUNNER_OS" = Windows ]; then choco install -y zstandard --no-progress
+            elif [ "$RUNNER_OS" = macOS ]; then HOMEBREW_NO_AUTO_UPDATE=1 brew install zstd
             else sudo apt-get update && sudo apt-get install -y zstd; fi
           fi
           tar -cf - -C deps llvm-install | zstd -T0 -o "deps/$asset"
@@ -188,12 +210,12 @@ jobs:
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --prerelease \
               --title "Prebuilt LLVM/MLIR ($LLVM_CACHE)" \
-              --notes "Prebuilt LLVM/MLIR trees archived by CI so Linux and Windows builds do not have to recompile LLVM from source." || true
+              --notes "Prebuilt LLVM/MLIR trees archived by CI so Linux, Windows and macOS builds do not have to recompile LLVM from source." || true
           gh release upload "$tag" "deps/$asset" --repo "$GITHUB_REPOSITORY" --clobber
           rm -f "deps/$asset"
 
-      - name: Save Z3 (Linux)
-        if: always() && runner.os == 'Linux' && steps.z3-cache.outputs.cache-hit != 'true' && hashFiles('deps/z3-install/lib/cmake/z3/Z3Config.cmake') != ''
+      - name: Save Z3 (Linux/macOS)
+        if: always() && (runner.os == 'Linux' || runner.os == 'macOS') && steps.z3-cache.outputs.cache-hit != 'true' && hashFiles('deps/z3-install/lib/cmake/z3/Z3Config.cmake') != ''
         uses: actions/cache/save@v6
         with:
           path: deps/z3-install

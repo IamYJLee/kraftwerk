@@ -62,7 +62,7 @@ hex view, and the resolved, MBA-simplified pseudo C.</sub>
 
 ## Quick start
 
-Download a release (Linux x64 or Windows x64), unpack it, and run:
+Download a release (Linux x64, Windows x64 or macOS arm64), unpack it, and run:
 
 ```sh
 # Kraftwerk Studio: open http://127.0.0.1:8765
@@ -298,13 +298,14 @@ serves the UI; nothing leaves your machine.
 The build scripts do everything: the Studio frontend, LLVM/MLIR 23.1.6
 (built once into `deps/`), [SiMBA++](https://github.com/pgarba/SiMBA-) and the tools.
 
-**Linux**
+**Linux / macOS**
 
 ```sh
 # Ubuntu: apt install cmake ninja-build git clang lld nodejs npm \
 #                     zlib1g-dev libsqlite3-dev libz3-dev pkg-config
+# macOS (Xcode Command Line Tools + Homebrew): brew install cmake ninja node
 scripts/build.sh                 # binaries in build-release/bin
-scripts/build.sh --package       # and kraftwerk-VERSION-linux-x64.tar.gz
+scripts/build.sh --package       # kraftwerk-VERSION-{linux-x64,macos-arm64}.tar.gz
 ```
 
 **Windows** (Visual Studio 2022 with the C++ workload and "C++ Clang
