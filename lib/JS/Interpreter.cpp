@@ -1127,8 +1127,13 @@ struct Interpreter::Impl {
     auto rflags = std::regex_constants::ECMAScript;
     if (flI)
       rflags |= std::regex_constants::icase;
-    if (flM)
+    if (flM) {
+#if defined(_MSC_VER)
+      throw Unsupported{"RegExp /m flag unsupported on MSVC STL"};
+#else
       rflags |= std::regex_constants::multiline;
+#endif
+    }
     try {
       re->compiled = std::regex(out, rflags);
     } catch (const std::regex_error &) {

@@ -86,7 +86,7 @@ if [ ! -f "$llvm/lib/cmake/mlir/MLIRConfig.cmake" ]; then
   [ -d "$src" ] || git clone --depth 1 --branch "$LLVM_TAG" https://github.com/llvm/llvm-project.git "$src"
   cmake -G Ninja -S "$src/llvm" -B "$root/deps/llvm-build" \
     -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" "${linker[@]}" \
+    -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" ${linker[@]+"${linker[@]}"} \
     -DCMAKE_INSTALL_PREFIX="$llvm" \
     -DLLVM_ENABLE_PROJECTS=mlir \
     -DLLVM_TARGETS_TO_BUILD="X86;AArch64;ARM" \
@@ -142,10 +142,10 @@ fi
 step "Kraftwerk -> $build"
 cmake -G Ninja -S "$root" -B "$build" \
   -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" "${linker[@]}" \
+  -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" ${linker[@]+"${linker[@]}"} \
   -DMLIR_DIR="$llvm/lib/cmake/mlir" \
   -DKRAFTWERK_WITH_UNICORN=$unicorn \
-  "${simba_args[@]}"
+  ${simba_args[@]+"${simba_args[@]}"}
 cmake --build "$build" -j "$jobs" --target kraftwerk-server kraftwerk-lift kraftwerk-dex kraftwerk-js
 "$build/bin/kraftwerk-lift" --version
 "$build/bin/kraftwerk-js" --version
