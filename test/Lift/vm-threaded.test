@@ -1,0 +1,44 @@
+# Threaded-dispatch VMProtect-style VM devirtualization:
+# - inline entry + threaded `jmp *handler_table(,rax,8)` dispatch (no switch)
+# - reconvergent junk branches on entry flags and untracked stack flags
+# - stack alignment (`and $-16, %rsp`) and NOR-based stack arithmetic
+# - `lahf`/`sahf` and provably-dead `std` followed by `cld`/`popfq`
+# - RFLAGS bit-extraction `vSelect` (`*(rbp + ((~rflags & 0x40) >> 3))`)
+# - VM exit via `ret` with `retProbes`
+# RUN: clang -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,0 %S/../Inputs/vm/threaded.S -o %t
+
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vmp_nonzero","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=NONZERO
+# NONZERO: ; devirtualized: 6 virtual instructions in 1 interpreter run(s)
+# NONZERO: uint64_t vmp_nonzero(uint64_t rdi)
+# NONZERO-NOT: jump_indirect
+# NONZERO: return (uint64_t)(rdi != 0);
+
+# Also works without pre-resolution (pure on-demand threaded handler lifting).
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vmp_nonzero","view":"c","abi":"sysv","resolve":false,"devirtualize":true}' | FileCheck %s --check-prefix=NORESOLVE
+# NORESOLVE: ; devirtualized: 6 virtual instructions in 1 interpreter run(s)
+# NORESOLVE: return (uint64_t)(rdi != 0);
+
+# The mach view records all 6 dispatched virtual instructions with vm.enter/exit.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vmp_nonzero","view":"mach","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=TRACE
+# TRACE: vm.enter
+# TRACE: vm.insn {{.*}}opcode = 2 : i64
+# TRACE: vm.insn {{.*}}opcode = 2 : i64
+# TRACE: vm.insn {{.*}}opcode = 0 : i64
+# TRACE: vm.insn {{.*}}opcode = 5 : i64
+# TRACE: vm.insn {{.*}}opcode = 6 : i64
+# TRACE: vm.insn {{.*}}opcode = 7 : i64
+# TRACE: vm.exit {insns = 6 : i64}
+
+# vmp_select: exercises NOR-based stack adjustment + symbolic select over (rdi, rsi).
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vmp_select","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=SELECT
+# SELECT: ; devirtualized: 9 virtual instructions in 1 interpreter run(s)
+# SELECT: uint64_t vmp_select(uint64_t rdi, uint64_t rsi)
+# SELECT-NOT: jump_indirect
+# SELECT: return
+
+# Differential test both functions against Unicorn.
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --trials=200 --func=vmp_nonzero --func=vmp_select 2>&1 | FileCheck %s --check-prefix=DIFF
+# DIFF: vmp_nonzero: devirtualized, 6 virtual instructions
+# DIFF: vmp_select: devirtualized, 9 virtual instructions
+# DIFF: PASS vmp_nonzero
+# DIFF: PASS vmp_select

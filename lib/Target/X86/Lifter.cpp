@@ -180,6 +180,48 @@ private:
   }
   std::map<uint64_t, unsigned> popsCache;
 
+  /// True if `std` at `addr` is provably dead: straight-line control flow
+  /// (following unconditional direct jumps) reaches `cld` or `popf*` before
+  /// any string instruction, `pushf*`, branch, call, ret or trap.
+  bool isDeadStd(uint64_t nextAddr) {
+    uint64_t a = nextAddr;
+    std::set<uint64_t> seen;
+    for (unsigned step = 0; step < 32; ++step) {
+      if (!seen.insert(a).second || !img->isExecutable(a))
+        return false;
+      ArrayRef<uint8_t> bytes = img->bytesAt(a);
+      ZydisDecodedInstruction d;
+      ZydisDecodedOperand o[ZYDIS_MAX_OPERAND_COUNT];
+      if (ZYAN_FAILED(ZydisDecoderDecodeFull(&decoder, bytes.data(),
+                                             bytes.size(), &d, o)))
+        return false;
+      if (d.mnemonic == ZYDIS_MNEMONIC_CLD ||
+          d.mnemonic == ZYDIS_MNEMONIC_POPFQ ||
+          d.mnemonic == ZYDIS_MNEMONIC_POPFD ||
+          d.mnemonic == ZYDIS_MNEMONIC_POPF)
+        return true;
+      if (d.meta.category == ZYDIS_CATEGORY_STRINGOP ||
+          d.mnemonic == ZYDIS_MNEMONIC_PUSHFQ ||
+          d.mnemonic == ZYDIS_MNEMONIC_PUSHFD ||
+          d.mnemonic == ZYDIS_MNEMONIC_PUSHF ||
+          d.meta.category == ZYDIS_CATEGORY_CALL ||
+          d.meta.category == ZYDIS_CATEGORY_RET ||
+          d.meta.category == ZYDIS_CATEGORY_COND_BR ||
+          d.meta.category == ZYDIS_CATEGORY_SYSCALL ||
+          d.meta.category == ZYDIS_CATEGORY_INTERRUPT)
+        return false;
+      uint64_t next = a + d.length;
+      if (d.meta.category == ZYDIS_CATEGORY_UNCOND_BR) {
+        if (o[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE || !o[0].imm.is_relative)
+          return false;
+        a = mode32 ? uint32_t(next + o[0].imm.value.u) : next + o[0].imm.value.u;
+        continue;
+      }
+      a = next;
+    }
+    return false;
+  }
+
   const BinaryImage *img = nullptr;
   bool mode32 = false;
   ZydisDecoder decoder;
@@ -308,6 +350,16 @@ common::FrontEnd::Status X86FrontEnd::lift(common::LiftContext &ctx,
         return Status::Ok;
       }
     }
+  }
+  if (in.insn.mnemonic == ZYDIS_MNEMONIC_STD && isDeadStd(in.next())) {
+    if (failed(sb.finish())) {
+      err = sb.error();
+      return Status::Failed;
+    }
+    term = sb.terminator();
+    auto out = state.flatten();
+    flat.assign(out.begin(), out.end());
+    return Status::Ok;
   }
   if (mode32 && SemBuilder::isX87(in.insn.mnemonic)) {
     if (!sb.x87())

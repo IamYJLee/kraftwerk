@@ -1235,6 +1235,8 @@ Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
            << " virtual instructions\n";
     for (const std::string &r : kraftwerk::vm::assumedRanges(dvs))
       errs() << name << ": assuming " << r << " at entry\n";
+    for (const std::string &e : dvs.envAssumptions)
+      errs() << name << ": assuming " << e << "\n";
   }
   mlir::PassManager pm(&ctx);
   pm.addPass(mlir::createCanonicalizerPass());

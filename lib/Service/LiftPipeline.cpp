@@ -3010,6 +3010,10 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
     dvo.resolve.cancel = req.cancel;
     if (conv)
       dvo.resolve.stack.convention = *conv;
+#ifdef KRAFTWERK_HAVE_SIMBA
+    if (req.mba)
+      dvo.resolve.proveCondition = mba::proveConstantCondition;
+#endif
     vm::DevirtualizeStats dvs;
     if (fn && succeeded(vm::devirtualize(fn, image, dvo, dvs))) {
       res.diagnostics.push_back(
@@ -3026,6 +3030,11 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
              "devirtualized assuming writable memory held its initial value "
              "at entry: " +
                  llvm::join(vm::assumedRanges(dvs), ", ")});
+      if (!dvs.envAssumptions.empty())
+        res.diagnostics.push_back(
+            {0, "note",
+             "devirtualized assuming environment: " +
+                 llvm::join(dvs.envAssumptions, ", ")});
     } else
       res.diagnostics.push_back(
           {0, "note", "not devirtualized: " +

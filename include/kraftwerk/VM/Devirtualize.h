@@ -35,6 +35,10 @@ struct DevirtualizeStats {
   /// e.g. the "already initialized" flag of a run-once decryptor). Empty:
   /// exact.
   std::map<uint64_t, uint8_t> assumptions;
+  /// Environment assumptions made when exact evaluation could not proceed
+  /// (e.g. concrete `rdtsc` sample for randomized CRC checks, or no `0xCC`
+  /// software breakpoint patched on an imported API or caller return address).
+  std::vector<std::string> envAssumptions;
 };
 
 struct DevirtualizeOptions {
