@@ -4,6 +4,7 @@ target_link_libraries(kraftwerk-opt PRIVATE
   KraftwerkMach
   KraftwerkDexDialect
   KraftwerkJIR
+  KraftwerkWasmDialect
   KraftwerkMachToLLVM
   KraftwerkX86
   MLIRArithDialect

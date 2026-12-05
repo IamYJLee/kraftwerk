@@ -17,7 +17,7 @@ llvm_config.use_default_substitutions()
 
 tool_dirs = [os.path.join(config.kraftwerk_obj_root, "bin"), config.llvm_tools_dir]
 llvm_config.with_environment("PATH", config.llvm_tools_dir, append_path=True)
-llvm_config.add_tool_substitutions(["kraftwerk-opt", "kraftwerk-flagcheck", "kraftwerk-lift", "kraftwerk-difftest", "kraftwerk-server", "kraftwerk-dex", "kraftwerk-js"], tool_dirs)
+llvm_config.add_tool_substitutions(["kraftwerk-opt", "kraftwerk-flagcheck", "kraftwerk-lift", "kraftwerk-difftest", "kraftwerk-server", "kraftwerk-dex", "kraftwerk-js", "kraftwerk-wasm"], tool_dirs)
 
 # Android/JVM tools for the DEX tests: javac, d8 and dexdump from the SDK
 # build tools ($ANDROID_HOME or ~/Android/Sdk), java and the JNI headers.
@@ -51,6 +51,12 @@ if shutil.which("node") and os.path.isdir(babel_parser):
 # Mach-O tests build their inputs with clang and ld64.lld (no Apple SDK).
 if shutil.which("clang") and shutil.which("ld64.lld"):
     config.available_features.add("macho-tools")
+# WebAssembly tests compile C inputs with clang --target=wasm32 + wasm-ld.
+if shutil.which("clang") and shutil.which("wasm-ld"):
+    config.available_features.add("wasm-tools")
+    config.substitutions.append(
+        ("%clang-wasm", "clang --target=wasm32 -O2 -nostdlib -Wl,--no-entry -Wl,--export-all"))
+config.substitutions.append(("%wasm-difftest", os.path.join(repo_root, "utils", "kraftwerk-wasm-difftest")))
 if shutil.which("java") and shutil.which("javac") and shutil.which("clang"):
     config.available_features.add("jvm")
 android_jars = sorted(glob.glob(os.path.join(os.environ.get("HOME", ""), "Android", "Sdk", "platforms", "android-*", "android.jar")))

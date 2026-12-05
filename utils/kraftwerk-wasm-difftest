@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Differential tester for Kraftwerk WebAssembly lifting:
+Compares the original .wasm running in Node/V8 WebAssembly against the lifted
+LLVM IR compiled to host native code with clang, on random and boundary inputs.
+
+Usage:
+  kraftwerk-wasm-difftest <kraftwerk-wasm> <file.wasm> [extra kraftwerk-wasm flags...]
+      --check func:sig [func:sig ...]
+  where sig is comma-separated param types followed by ->ret (i32, i64, f64),
+  e.g. add_u32:i32,i32->i32 or hash_greeting:->i32
+"""
+import json
+import os
+import random
+import struct
+import subprocess
+import sys
+import tempfile
+
+
+def gen_inputs(ptypes, rng):
+    edge_i32 = [0, 1, -1, 2, -2, 3, 7, 15, 42, 100, 0x7FFFFFFF, -0x80000000]
+    edge_i64 = [0, 1, -1, 2, -2, 42, 0x7FFFFFFF, -0x80000000, (1 << 62) - 1, -(1 << 62)]
+    edge_f64 = [0.0, -0.0, 1.0, -1.0, 2.5, -3.25, 100.125, -0.125]
+    cases = []
+    if not ptypes:
+        return [[]]
+    # Deterministic edge combinations + random samples
+    for i in range(24):
+        row = []
+        for t in ptypes:
+            if i < 8:
+                if t == "i32":
+                    row.append(edge_i32[i % len(edge_i32)])
+                elif t == "i64":
+                    row.append(edge_i64[i % len(edge_i64)])
+                elif t == "f64":
+                    row.append(edge_f64[i % len(edge_f64)])
+            else:
+                if t == "i32":
+                    row.append(rng.randint(-100000, 100000))
+                elif t == "i64":
+                    row.append(rng.randint(-(1 << 40), (1 << 40)))
+                elif t == "f64":
+                    row.append(round(rng.uniform(-100.0, 100.0), 3))
+        cases.append(row)
+    return cases
+
+
+def run_node_oracle(wasm_path, specs, all_cases):
+    js = r"""
+const fs = require('fs');
+const wasmPath = process.argv[2];
+const payload = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+const bytes = fs.readFileSync(wasmPath);
+(async () => {
+  const results = {};
+  for (const spec of payload) {
+    const out = [];
+    for (const args of spec.cases) {
+      const { instance } = await WebAssembly.instantiate(bytes, {});
+      const fn = instance.exports[spec.name];
+      if (!fn) throw new Error('missing export ' + spec.name);
+      const coerced = args.map((v, i) => spec.params[i] === 'i64' ? BigInt(v) : v);
+      try {
+        const r = fn(...coerced);
+        if (spec.ret === 'i64') out.push({ ok: true, val: r.toString() });
+        else if (spec.ret === 'f64') {
+          const buf = new ArrayBuffer(8);
+          new Float64Array(buf)[0] = r;
+          const u = new BigUint64Array(buf)[0];
+          out.push({ ok: true, val: Number.isNaN(r) ? 'NaN' : u.toString() });
+        } else {
+          out.push({ ok: true, val: (r | 0) });
+        }
+      } catch (e) {
+        out.push({ ok: false, trap: true });
+      }
+    }
+    results[spec.name] = out;
+  }
+  console.log(JSON.stringify(results));
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+    with tempfile.NamedTemporaryFile("w", suffix=".cjs", delete=False) as jf, \
+         tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as pf:
+        jf.write(js)
+        json.dump(
+            [{"name": s[0], "params": s[1], "ret": s[2], "cases": all_cases[s[0]]} for s in specs],
+            pf,
+        )
+        jpath, ppath = jf.name, pf.name
+    try:
+        out = subprocess.check_output(["node", jpath, wasm_path, ppath], text=True)
+        return json.loads(out)
+    finally:
+        os.unlink(jpath)
+        os.unlink(ppath)
+
+
+def c_type(t):
+    return {"i32": "int32_t", "i64": "int64_t", "f64": "double"}[t]
+
+
+def main():
+    args = sys.argv[1:]
+    if "--check" not in args or len(args) < 4:
+        print("usage: kraftwerk-wasm-difftest <kraftwerk-wasm> <file.wasm> [flags...] --check fn:sig ...", file=sys.stderr)
+        return 2
+    ci = args.index("--check")
+    kw_wasm = args[0]
+    wasm_path = args[1]
+    extra_flags = args[2:ci]
+    raw_specs = args[ci + 1:]
+
+    specs = []
+    for rs in raw_specs:
+        name, sig = rs.split(":", 1)
+        pstr, ret = sig.split("->", 1)
+        params = [x for x in pstr.split(",") if x]
+        specs.append((name, params, ret))
+
+    rng = random.Random(20261206)
+    all_cases = {name: gen_inputs(params, rng) for name, params, _ in specs}
+    oracle = run_node_oracle(wasm_path, specs, all_cases)
+
+    with tempfile.TemporaryDirectory(prefix="kw-wasm-diff-") as td:
+        ll_path = os.path.join(td, "lifted.ll")
+        drv_path = os.path.join(td, "driver.c")
+        exe_path = os.path.join(td, "runner")
+
+        cmd = [kw_wasm, wasm_path, "--emit=llvm-opt", "--emit-data-init"] + extra_flags
+        ll = subprocess.check_output(cmd, text=True)
+        with open(ll_path, "w") as f:
+            f.write(ll)
+
+        lines = [
+            "#include <stdint.h>",
+            "#include <stdio.h>",
+            "#include <stdlib.h>",
+            "#include <string.h>",
+            "#include <setjmp.h>",
+            "#include <math.h>",
+            "static jmp_buf g_trap_jmp;",
+            "void __wasm_trap(void) { longjmp(g_trap_jmp, 1); }",
+            "extern void __wasm_init_memory(uint8_t *mem);",
+        ]
+        for name, params, ret in specs:
+            plist = ", ".join(f"{c_type(t)} a{i}" for i, t in enumerate(params)) or "void"
+            lines.append(f"extern {c_type(ret)} {name}({plist});")
+
+        lines += [
+            "int main(void) {",
+            "  uint8_t *mem = (uint8_t *)calloc(1, 2 * 1024 * 1024);",
+            "  int failed = 0;",
+        ]
+        for name, params, ret in specs:
+            for ci_idx, (vals, exp) in enumerate(zip(all_cases[name], oracle[name])):
+                cargs = []
+                for v, t in zip(vals, params):
+                    if t == "i32":
+                        cargs.append(f"(int32_t)({v}LL)")
+                    elif t == "i64":
+                        cargs.append(f"(int64_t)({v}LL)")
+                    elif t == "f64":
+                        cargs.append(f"(double)({v!r})")
+                call = f"{name}({', '.join(cargs)})"
+                lines.append("  {")
+                lines.append("    memset(mem, 0, 2 * 1024 * 1024);")
+                lines.append("    __wasm_init_memory(mem);")
+                lines.append("    if (setjmp(g_trap_jmp) == 0) {")
+                if not exp["ok"]:
+                    lines.append(f"      (void){call};")
+                    lines.append(f'      fprintf(stderr, "MISMATCH {name}[{ci_idx}]: expected trap, got return\\n"); failed++;')
+                elif ret == "i32":
+                    lines.append(f"      int32_t got = {call};")
+                    lines.append(f'      if (got != (int32_t)({exp["val"]}LL)) {{ fprintf(stderr, "MISMATCH {name}[{ci_idx}]: got %d expected %d\\n", got, (int32_t)({exp["val"]}LL)); failed++; }}')
+                elif ret == "i64":
+                    lines.append(f"      int64_t got = {call};")
+                    lines.append(f'      if (got != (int64_t)({exp["val"]}LL)) {{ fprintf(stderr, "MISMATCH {name}[{ci_idx}]: got %lld expected %lld\\n", (long long)got, (long long)({exp["val"]}LL)); failed++; }}')
+                elif ret == "f64":
+                    lines.append(f"      double got = {call};")
+                    if exp["val"] == "NaN":
+                        lines.append(f'      if (!isnan(got)) {{ fprintf(stderr, "MISMATCH {name}[{ci_idx}]: expected NaN got %g\\n", got); failed++; }}')
+                    else:
+                        lines.append("      uint64_t bits = 0; memcpy(&bits, &got, 8);")
+                        lines.append(f'      if (bits != {exp["val"]}ULL) {{ fprintf(stderr, "MISMATCH {name}[{ci_idx}]: got %llu expected %llu\\n", (unsigned long long)bits, {exp["val"]}ULL); failed++; }}')
+                lines.append("    } else {")
+                if exp["ok"]:
+                    lines.append(f'      fprintf(stderr, "MISMATCH {name}[{ci_idx}]: unexpected trap\\n"); failed++;')
+                lines.append("    }")
+                lines.append("  }")
+        lines += [
+            '  if (failed == 0) printf("PASS: all %d functions matched V8 WebAssembly\\n", ' + str(len(specs)) + ');',
+            "  free(mem);",
+            "  return failed ? 1 : 0;",
+            "}",
+        ]
+        with open(drv_path, "w") as f:
+            f.write("\n".join(lines) + "\n")
+
+        subprocess.check_call(["clang", "-O1", "-Wno-override-module", ll_path, drv_path, "-lm", "-o", exe_path])
+        res = subprocess.run([exe_path], text=True)
+        return res.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

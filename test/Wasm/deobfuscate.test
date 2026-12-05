@@ -1,0 +1,34 @@
+# REQUIRES: wasm-tools, node, simba
+# Compile at -O0 so MBA, opaque predicates, CFF state machines, and shadow-stack
+# spills remain in the Wasm bytecode, then verify W3 deobfuscation simplifies
+# them AND difftests identically against V8 WebAssembly.
+# RUN: clang --target=wasm32 -O0 -nostdlib -Wl,--no-entry -Wl,--export-all %S/../Inputs/wasm/obf.c -o %t.obf.wasm
+# RUN: kraftwerk-wasm %t.obf.wasm --func=mba_add --deobfuscate --emit=c | FileCheck %s --check-prefix=MBA_ADD
+# RUN: kraftwerk-wasm %t.obf.wasm --func=mba_mul --deobfuscate --emit=c | FileCheck %s --check-prefix=MBA_MUL
+# RUN: kraftwerk-wasm %t.obf.wasm --func=opaque_branch --deobfuscate --emit=c | FileCheck %s --check-prefix=OPAQUE
+# RUN: kraftwerk-wasm %t.obf.wasm --func=flattened_mix --deobfuscate --emit=c | FileCheck %s --check-prefix=FLAT
+# RUN: %python %wasm-difftest kraftwerk-wasm %t.obf.wasm --deobfuscate --check \
+# RUN:   'mba_add:i32,i32->i32' \
+# RUN:   'mba_mul:i32,i32->i32' \
+# RUN:   'opaque_branch:i32,i32->i32' \
+# RUN:   'flattened_mix:i32,i32->i32' \
+# RUN:   'indirect_const:i32->i32' | FileCheck %s --check-prefix=DIFF
+
+# MBA_ADD-LABEL: uint32_t mba_add(
+# MBA_ADD-NOT: __wasm_memory
+# MBA_ADD: return {{.*}} + {{.*}};
+
+# MBA_MUL-LABEL: uint32_t mba_mul(
+# MBA_MUL-NOT: __wasm_memory
+# MBA_MUL: return {{.*}} * {{.*}};
+
+# OPAQUE-LABEL: uint32_t opaque_branch(
+# OPAQUE-NOT: deadbeef
+# OPAQUE: return
+
+# FLAT-LABEL: uint32_t flattened_mix(
+# FLAT-NOT: switch
+# FLAT-NOT: while
+# FLAT: 0x55
+
+# DIFF: PASS: all 5 functions matched V8 WebAssembly

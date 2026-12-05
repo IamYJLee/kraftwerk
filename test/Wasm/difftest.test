@@ -1,0 +1,14 @@
+# REQUIRES: wasm-tools, node
+# RUN: %clang-wasm %S/../Inputs/wasm/ops.c -o %t.wasm
+# RUN: %python %wasm-difftest kraftwerk-wasm %t.wasm --check \
+# RUN:   'add_u32:i32,i32->i32' \
+# RUN:   'arith_mix:i32,i32->i32' \
+# RUN:   'arith_i64:i64,i64->i64' \
+# RUN:   'div_rem:i32,i32->i32' \
+# RUN:   'loop_sum:i32->i32' \
+# RUN:   'switch_classify:i32,i32->i32' \
+# RUN:   'float_mix:f64,f64->f64' \
+# RUN:   'call_table:i32,i32->i32' \
+# RUN:   'hash_greeting:->i32' \
+# RUN:   'stack_spill:i32,i32->i32' | FileCheck %s
+# CHECK: PASS: all 10 functions matched V8 WebAssembly

@@ -1,0 +1,16 @@
+# Hostile-input decoder hardening: truncated headers, bogus magic, LEB128
+# overflows, oversized section lengths, and 200 random mutations of a valid
+# module must never crash or hang.
+# REQUIRES: wasm-tools
+# RUN: %clang-wasm %S/../Inputs/wasm/ops.c -o %t.good.wasm
+# RUN: %python -c "import sys; open(sys.argv[1],'wb').write(b'')" %t.empty.wasm
+# RUN: not kraftwerk-wasm %t.empty.wasm 2>&1 | FileCheck %s --check-prefix=SMALL
+# SMALL: file too small
+# RUN: %python -c "import sys; open(sys.argv[1],'wb').write(b'NOTWASM!')" %t.bad.wasm
+# RUN: not kraftwerk-wasm %t.bad.wasm 2>&1 | FileCheck %s --check-prefix=MAGIC
+# MAGIC: bad WebAssembly magic
+# RUN: %python -c "import sys, random, subprocess; data = bytearray(open(sys.argv[1],'rb').read()); rng = random.Random(42); \
+# RUN:   [(open(sys.argv[2],'wb').write(bytes(data[:rng.randint(0,len(data))]) if i%3==0 else bytes([data[j]^(rng.randint(1,255) if rng.random()<0.03 else 0) for j in range(len(data))])), \
+# RUN:     r := subprocess.run([sys.argv[3], sys.argv[2], '--emit=sections'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5), \
+# RUN:     assert_ok := (r.returncode in (0, 1)) or sys.exit(99)) for i in range(200)]; print('fuzz ok')" %t.good.wasm %t.mut.wasm kraftwerk-wasm | FileCheck %s --check-prefix=FUZZ
+# FUZZ: fuzz ok

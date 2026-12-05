@@ -1,0 +1,20 @@
+# REQUIRES: wasm-tools
+# RUN: %clang-wasm %S/../Inputs/wasm/ops.c -o %t.wasm
+# RUN: kraftwerk-wasm %t.wasm --emit=sections | FileCheck %s --check-prefix=SEC
+# RUN: kraftwerk-wasm %t.wasm --list-functions | FileCheck %s --check-prefix=LIST
+# RUN: kraftwerk-wasm %t.wasm --emit=strings | FileCheck %s --check-prefix=STR
+# RUN: kraftwerk-wasm %t.wasm --func=switch_classify --emit=wat --offsets | FileCheck %s --check-prefix=WAT
+
+# SEC: WebAssembly module (version 1
+# SEC: functions:
+# SEC: stack ptr: global
+
+# LIST: add_u32
+# LIST: switch_classify
+# LIST: call_table
+# LIST: greeting_checksum
+
+# STR: "kraftwerk-wasm-test"
+
+# WAT: (func $switch_classify
+# WAT: br_table

@@ -5,6 +5,7 @@
 #include "kraftwerk/Dialect/Dex/DexDialect.h"
 #include "kraftwerk/Dialect/JIR/JIRDialect.h"
 #include "kraftwerk/Dialect/Mach/MachDialect.h"
+#include "kraftwerk/Dialect/Wasm/WasmDialect.h"
 #include "kraftwerk/Target/X86/Passes.h"
 #ifdef KRAFTWERK_HAVE_SIMBA
 #include "kraftwerk/MBA/MBA.h"
@@ -29,7 +30,7 @@ int main(int argc, char **argv) {
 #endif
 
   mlir::DialectRegistry registry;
-  registry.insert<kraftwerk::mach::MachDialect, kraftwerk::dex::DexDialect, kraftwerk::jir::JIRDialect, mlir::arith::ArithDialect, mlir::math::MathDialect,
+  registry.insert<kraftwerk::mach::MachDialect, kraftwerk::dex::DexDialect, kraftwerk::jir::JIRDialect, kraftwerk::wasmir::WasmDialect, mlir::arith::ArithDialect, mlir::math::MathDialect,
                   mlir::cf::ControlFlowDialect, mlir::func::FuncDialect,
                   mlir::LLVM::LLVMDialect, mlir::vector::VectorDialect>();
   return mlir::asMainReturnCode(
