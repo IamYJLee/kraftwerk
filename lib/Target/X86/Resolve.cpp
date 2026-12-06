@@ -431,17 +431,19 @@ private:
       return full;
     ConstantRange out = ConstantRange::getEmpty(w);
     const ChainWrites *writes = nullptr;
-    if (image.isSnapshot()) {
-      auto [it, ins] = writesMemo.try_emplace(ld.getMem());
-      if (ins)
-        it->second = writesOn(ld.getMem());
-      writes = &it->second;
-    }
     for (uint64_t i = r.getUnsignedMin().getZExtValue();
          i <= r.getUnsignedMax().getZExtValue(); ++i) {
-      ArrayRef<uint8_t> bytes = imageBytes(
-          image, writes,
-          uint64_t(a.c) + i * uint64_t(a.terms[0].second), w / 8);
+      uint64_t addr = uint64_t(a.c) + i * uint64_t(a.terms[0].second);
+      ArrayRef<uint8_t> bytes = image.readOnlyBytes(addr, w / 8);
+      if (bytes.empty() && image.isSnapshot()) {
+        if (!writes) {
+          auto [it, ins] = writesMemo.try_emplace(ld.getMem());
+          if (ins)
+            it->second = writesOn(ld.getMem());
+          writes = &it->second;
+        }
+        bytes = imageBytes(image, writes, addr, w / 8);
+      }
       if (bytes.empty())
         return full;
       APInt v(w, 0);
@@ -540,6 +542,7 @@ public:
             unknownLeaf.insert(x);
             continue;
           }
+          failedOnce.insert(x);
           return fail(v, "entry value");
         }
         for (auto it = blk->pred_begin(); it != blk->pred_end(); ++it) {
@@ -564,6 +567,7 @@ public:
           unknownLeaf.insert(x);
           continue;
         }
+        failedOnce.insert(x);
         std::string why = op ? op->getName().getStringRef().str() : "?";
         if (auto call = dyn_cast_or_null<mach::CallOp>(op)) {
           std::string callee = "?";
@@ -645,17 +649,17 @@ public:
       for (Value o : op->getOperands())
         push(o, x);
     }
-    // Finite-domain leaves (bool/mask/sign-mask) inside the slice: when their
-    // joint product fits within maxValues, evaluate the slice once per concrete
-    // leaf assignment and union the results. This preserves DAG correlations
-    // (such as strength-reduced `b | (b << 3)` for `b * 9`), avoiding spurious
-    // cross-term indices like `1` and `8`.
+    // Finite-domain leaves (bool/mask/sign-mask) inside the slice: only leaves
+    // that reach >= 2 distinct operands of some binary/n-ary op can produce
+    // spurious cross-terms (such as strength-reduced `b | (b << 3)` for
+    // `b * 9`). Detect those reconvergent leaves with a bitmask propagation so
+    // non-reconvergent leaves stay cached in `known` for all subsequent jumps.
     struct LeafDomain {
       Value val;
       std::vector<APInt> domain;
     };
-    SmallVector<LeafDomain, 4> activeLeaves;
-    uint64_t jointCount = 1;
+    SmallVector<LeafDomain, 4> candLeaves;
+    llvm::DenseMap<Value, uint64_t> leafBit;
     for (Value x : slice) {
       if (known.count(x))
         continue;
@@ -679,16 +683,257 @@ public:
       } else {
         continue;
       }
-      if (dom.size() > maxValues || jointCount > maxValues / dom.size()) {
-        jointCount = maxValues + 1;
-        break;
+      if (candLeaves.size() < 64 && dom.size() <= maxValues) {
+        leafBit[x] = uint64_t(1) << candLeaves.size();
+        candLeaves.push_back({x, std::move(dom)});
       }
-      jointCount *= dom.size();
-      activeLeaves.push_back({x, std::move(dom)});
+    }
+    SmallVector<LeafDomain, 4> activeLeaves;
+    uint64_t jointCount = 1;
+    if (!candLeaves.empty()) {
+      llvm::DenseMap<Value, uint64_t> maskOf;
+      for (auto &[val, bit] : leafBit)
+        maskOf[val] = bit;
+      uint64_t reconvergent = 0;
+      for (bool mChanged = true; mChanged;) {
+        mChanged = false;
+        for (Value x : llvm::reverse(slice)) {
+          if (known.count(x) || leafBit.count(x))
+            continue;
+          uint64_t m = 0;
+          if (auto arg = dyn_cast<BlockArgument>(x)) {
+            Block *blk = arg.getOwner();
+            if (!blk->isEntryBlock()) {
+              for (auto it = blk->pred_begin(); it != blk->pred_end(); ++it) {
+                auto br = cast<BranchOpInterface>((*it)->getTerminator());
+                Value in = br.getSuccessorOperands(it.getSuccessorIndex())
+                               [arg.getArgNumber()];
+                m |= maskOf.lookup(in);
+              }
+            }
+          } else if (Operation *op = x.getDefiningOp()) {
+            if (auto ld = dyn_cast<mach::LoadOp>(op)) {
+              if (auto it = stackSrc.find(x); it != stackSrc.end()) {
+                for (Value s : it->second)
+                  m |= maskOf.lookup(s);
+              } else {
+                m = maskOf.lookup(ld.getAddr());
+              }
+            } else if (auto sel = dyn_cast<arith::SelectOp>(op)) {
+              m = maskOf.lookup(sel.getTrueValue()) |
+                  maskOf.lookup(sel.getFalseValue());
+            } else if (!unknownLeaf.count(x)) {
+              for (Value o : op->getOperands()) {
+                uint64_t om = maskOf.lookup(o);
+                reconvergent |= (m & om);
+                m |= om;
+              }
+            }
+          }
+          uint64_t &cur = maskOf[x];
+          if (cur != m) {
+            cur = m;
+            mChanged = true;
+          }
+        }
+      }
+      // Collapse closed local reconvergent sub-expressions (e.g. strength-
+      // reduced `b | (b << 3)` or `(b << 6) - (b << 1)`) directly into `known`
+      // so their leaves never leak into downstream slices.
+      auto evalClosedLocal = [&]() -> bool {
+        bool anyCollapsed = false;
+        for (Value x : llvm::reverse(slice)) {
+          if (known.count(x) || leafBit.count(x))
+            continue;
+          Operation *op = x.getDefiningOp();
+          if (!op || isa<mach::LoadOp, arith::SelectOp>(op) ||
+              unknownLeaf.count(x))
+            continue;
+          uint64_t seenM = 0, shared = 0;
+          for (Value o : op->getOperands()) {
+            uint64_t om = maskOf.lookup(o);
+            shared |= (seenM & om);
+            seenM |= om;
+          }
+          if (!shared || llvm::popcount(shared) > 3)
+            continue;
+          // Only collapse when x depends exclusively on `shared` leaves.
+          if ((seenM & ~shared) != 0)
+            continue;
+          // Collect the backward sub-cone from x of nodes tagged with `shared`.
+          llvm::SetVector<Value> sub;
+          SmallVector<Value> sw{x};
+          bool canClose = true;
+          while (!sw.empty() && canClose) {
+            Value y = sw.pop_back_val();
+            if (!sub.insert(y))
+              continue;
+            if (leafBit.count(y))
+              continue;
+            if (isa<BlockArgument>(y)) {
+              canClose = false;
+              break;
+            }
+            Operation *yo = y.getDefiningOp();
+            if (!yo || isa<mach::LoadOp>(yo)) {
+              canClose = false;
+              break;
+            }
+            for (Value o : yo->getOperands()) {
+              if (maskOf.lookup(o) & shared) {
+                sw.push_back(o);
+              } else {
+                APInt ck;
+                if (!matchPattern(o, m_ConstantInt(&ck)) && !known.count(o)) {
+                  canClose = false;
+                  break;
+                }
+              }
+            }
+          }
+          if (!canClose)
+            continue;
+          // Closed check: no non-exit node inside `sub` escapes to another op
+          // (dead indirect-jump / return operands cannot feed any SSA value).
+          for (Value y : sub) {
+            if (y == x)
+              continue;
+            for (Operation *u : y.getUsers()) {
+              if (isa<mach::JumpIndirectOp, func::ReturnOp>(u))
+                continue;
+              bool inSub = false;
+              for (Value ur : u->getResults())
+                if (sub.count(ur)) {
+                  inSub = true;
+                  break;
+                }
+              if (!inSub) {
+                canClose = false;
+                break;
+              }
+            }
+            if (!canClose)
+              break;
+          }
+          if (!canClose)
+            continue;
+          // Evaluate `sub` over the <= 8 assignments of `shared` leaves.
+          SmallVector<const LeafDomain *, 3> localLeaves;
+          uint64_t localCombos = 1;
+          for (unsigned i = 0; i < candLeaves.size(); ++i) {
+            if (!(shared & (uint64_t(1) << i)))
+              continue;
+            size_t sz = candLeaves[i].domain.size();
+            if (localCombos > 16 / sz) {
+              localCombos = 17;
+              break;
+            }
+            localCombos *= sz;
+            localLeaves.push_back(&candLeaves[i]);
+          }
+          if (localLeaves.empty() || localCombos > 16)
+            continue;
+          SmallVector<Value> subOrder(sub.rbegin(), sub.rend());
+          std::vector<APInt> localOut;
+          bool ok = true;
+          for (uint64_t combo = 0; combo < localCombos && ok; ++combo) {
+            llvm::DenseMap<Value, APInt> pinned;
+            uint64_t rem = combo;
+            for (const LeafDomain *ld : localLeaves) {
+              size_t idx = size_t(rem % ld->domain.size());
+              rem /= ld->domain.size();
+              pinned[ld->val] = ld->domain[idx];
+            }
+            llvm::DenseMap<Value, std::vector<APInt>> lsets;
+            for (Value sy : subOrder) {
+              if (auto it = pinned.find(sy); it != pinned.end()) {
+                lsets[sy] = {it->second};
+                continue;
+              }
+              std::vector<APInt> next;
+              if (!eval(sy, lsets, next)) {
+                ok = false;
+                break;
+              }
+              lsets[sy] = std::move(next);
+            }
+            if (ok)
+              for (const APInt &k : lsets[x])
+                add(localOut, k);
+          }
+          if (ok && localOut.size() <= maxValues) {
+            known.try_emplace(x, std::move(localOut));
+            anyCollapsed = true;
+          }
+        }
+        return anyCollapsed;
+      };
+      if (evalClosedLocal()) {
+        // Recompute maskOf / reconvergent now that closed local roots are known.
+        maskOf.clear();
+        for (auto &[val, bit] : leafBit)
+          if (!known.count(val))
+            maskOf[val] = bit;
+        reconvergent = 0;
+        for (bool mChanged = true; mChanged;) {
+          mChanged = false;
+          for (Value x : llvm::reverse(slice)) {
+            if (known.count(x) || leafBit.count(x))
+              continue;
+            uint64_t m = 0;
+            if (auto arg = dyn_cast<BlockArgument>(x)) {
+              Block *blk = arg.getOwner();
+              if (!blk->isEntryBlock()) {
+                for (auto it = blk->pred_begin(); it != blk->pred_end(); ++it) {
+                  auto br = cast<BranchOpInterface>((*it)->getTerminator());
+                  Value in = br.getSuccessorOperands(it.getSuccessorIndex())
+                                 [arg.getArgNumber()];
+                  m |= maskOf.lookup(in);
+                }
+              }
+            } else if (Operation *op = x.getDefiningOp()) {
+              if (auto ld = dyn_cast<mach::LoadOp>(op)) {
+                if (auto it = stackSrc.find(x); it != stackSrc.end()) {
+                  for (Value s : it->second)
+                    m |= maskOf.lookup(s);
+                } else {
+                  m = maskOf.lookup(ld.getAddr());
+                }
+              } else if (auto sel = dyn_cast<arith::SelectOp>(op)) {
+                m = maskOf.lookup(sel.getTrueValue()) |
+                    maskOf.lookup(sel.getFalseValue());
+              } else if (!unknownLeaf.count(x)) {
+                for (Value o : op->getOperands()) {
+                  uint64_t om = maskOf.lookup(o);
+                  reconvergent |= (m & om);
+                  m |= om;
+                }
+              }
+            }
+            uint64_t &cur = maskOf[x];
+            if (cur != m) {
+              cur = m;
+              mChanged = true;
+            }
+          }
+        }
+      }
+      constexpr uint64_t kMaxCorrelatedCombos = 16;
+      for (unsigned i = 0; i < candLeaves.size(); ++i) {
+        if (!(reconvergent & (uint64_t(1) << i)))
+          continue;
+        size_t sz = candLeaves[i].domain.size();
+        if (jointCount > kMaxCorrelatedCombos / sz) {
+          jointCount = kMaxCorrelatedCombos + 1;
+          break;
+        }
+        jointCount *= sz;
+        activeLeaves.push_back(std::move(candLeaves[i]));
+      }
     }
 
     auto runFixpoint =
-        [&](const llvm::DenseMap<Value, APInt> *pinned,
+        [&](ArrayRef<Value> order, const llvm::DenseMap<Value, APInt> *pinned,
             llvm::DenseMap<Value, std::vector<APInt>> &sets) -> bool {
       for (unsigned round = 0;; ++round) {
         if (round > 64) {
@@ -696,7 +941,7 @@ public:
           return false;
         }
         bool changed = false;
-        for (Value x : llvm::reverse(slice)) {
+        for (Value x : order) {
           if (pinned) {
             if (auto it = pinned->find(x); it != pinned->end()) {
               auto &cur = sets[x];
@@ -734,11 +979,78 @@ public:
       return true;
     };
 
-    bool approx = false;
-    for (Value x : slice)
-      approx |= approxLoads.count(x) || approxKnown.count(x);
-
-    if (!activeLeaves.empty() && jointCount <= maxValues) {
+    if (!activeLeaves.empty() && jointCount <= 16) {
+      // Partition slice into leaf-independent backbone (evaluated once and
+      // cached in `known` for all subsequent queries) and the small subgraph
+      // dependent on `activeLeaves` (evaluated once per concrete leaf combo).
+      llvm::DenseSet<Value> leafDep;
+      for (const LeafDomain &ld : activeLeaves)
+        leafDep.insert(ld.val);
+      for (bool depChanged = true; depChanged;) {
+        depChanged = false;
+        for (Value x : llvm::reverse(slice)) {
+          if (leafDep.count(x) || known.count(x))
+            continue;
+          bool dep = false;
+          if (auto arg = dyn_cast<BlockArgument>(x)) {
+            Block *blk = arg.getOwner();
+            if (!blk->isEntryBlock()) {
+              for (auto it = blk->pred_begin(); it != blk->pred_end(); ++it) {
+                auto br = cast<BranchOpInterface>((*it)->getTerminator());
+                Value in = br.getSuccessorOperands(it.getSuccessorIndex())
+                               [arg.getArgNumber()];
+                if (leafDep.count(in)) {
+                  dep = true;
+                  break;
+                }
+              }
+            }
+          } else if (Operation *op = x.getDefiningOp()) {
+            if (auto ld = dyn_cast<mach::LoadOp>(op)) {
+              if (auto it = stackSrc.find(x); it != stackSrc.end()) {
+                for (Value s : it->second)
+                  dep |= leafDep.count(s);
+              } else {
+                dep = leafDep.count(ld.getAddr());
+              }
+            } else if (auto sel = dyn_cast<arith::SelectOp>(op)) {
+              dep = leafDep.count(sel.getTrueValue()) ||
+                    leafDep.count(sel.getFalseValue());
+            } else if (!boolLeaf.count(x) && !maskLeaf.count(x) &&
+                       !signMaskLeaf.count(x) && !unknownLeaf.count(x)) {
+              for (Value o : op->getOperands())
+                dep |= leafDep.count(o);
+            }
+          }
+          if (dep) {
+            leafDep.insert(x);
+            depChanged = true;
+          }
+        }
+      }
+      SmallVector<Value> baseOrder, depOrder;
+      baseOrder.reserve(slice.size());
+      for (Value x : llvm::reverse(slice)) {
+        if (leafDep.count(x))
+          depOrder.push_back(x);
+        else
+          baseOrder.push_back(x);
+      }
+      if (!baseOrder.empty()) {
+        llvm::DenseMap<Value, std::vector<APInt>> baseSets;
+        if (!runFixpoint(baseOrder, nullptr, baseSets))
+          return std::nullopt;
+        bool baseApprox = false;
+        for (Value x : baseOrder)
+          baseApprox |= approxLoads.count(x) || approxKnown.count(x);
+        for (Value x : baseOrder) {
+          known.try_emplace(x, std::move(baseSets[x]));
+          if (baseApprox)
+            approxKnown.insert(x);
+        }
+      }
+      if (!leafDep.count(v))
+        return known[v];
       std::vector<APInt> totalOut;
       for (uint64_t combo = 0; combo < jointCount; ++combo) {
         llvm::DenseMap<Value, APInt> pinned;
@@ -749,13 +1061,16 @@ public:
           pinned[ld.val] = ld.domain[idx];
         }
         llvm::DenseMap<Value, std::vector<APInt>> sets;
-        if (!runFixpoint(&pinned, sets))
+        if (!runFixpoint(depOrder, &pinned, sets))
           return std::nullopt;
         for (const APInt &k : sets[v])
           add(totalOut, k);
         if (totalOut.size() > maxValues)
           return fail(v, "too many values");
       }
+      bool approx = false;
+      for (Value x : slice)
+        approx |= approxLoads.count(x) || approxKnown.count(x);
       known.try_emplace(v, totalOut);
       if (approx)
         approxKnown.insert(v);
@@ -763,9 +1078,13 @@ public:
     }
 
     // Chaotic iteration from empty sets; every step only adds values.
+    SmallVector<Value> fullOrder(slice.rbegin(), slice.rend());
     llvm::DenseMap<Value, std::vector<APInt>> sets;
-    if (!runFixpoint(nullptr, sets))
+    if (!runFixpoint(fullOrder, nullptr, sets))
       return std::nullopt;
+    bool approx = false;
+    for (Value x : slice)
+      approx |= approxLoads.count(x) || approxKnown.count(x);
     for (Value x : slice) {
       known.try_emplace(x, sets[x]);
       if (approx)
@@ -784,7 +1103,11 @@ private:
   llvm::DenseMap<Value, std::optional<int64_t>> spOffsetMemo;
   llvm::DenseMap<Value, std::pair<bool, std::optional<SmallVector<Value, 4>>>>
       stackSourcesMemo;
+  llvm::DenseMap<std::pair<Value, std::pair<int64_t, unsigned>>,
+                 std::pair<bool, std::optional<SmallVector<Value, 4>>>>
+      slotMemMemo;
   llvm::DenseMap<Value, ChainWrites> writesMemo;
+  llvm::DenseMap<Value, bool> compMemo;
 
   const ChainWrites &writesFor(Value mem) {
     auto [it, ins] = writesMemo.try_emplace(mem);
@@ -911,6 +1234,24 @@ private:
     if (!c)
       return why("address not sp + constant", ld);
     unsigned w = ld.getType().getIntOrFloatBitWidth() / 8;
+    auto slotKey = [&](Value m) {
+      return std::make_pair(m, std::make_pair(*c, w));
+    };
+    if (!trace) {
+      if (auto it = slotMemMemo.find(slotKey(ld.getMem()));
+          it != slotMemMemo.end()) {
+        if (it->second.first)
+          localAssumed = true;
+        return cacheAndReturn(it->second.second);
+      }
+    }
+    auto cacheSlotAndReturn =
+        [&](std::optional<SmallVector<Value, 4>> r)
+        -> std::optional<SmallVector<Value, 4>> {
+      if (!trace)
+        slotMemMemo[slotKey(ld.getMem())] = {localAssumed, r};
+      return cacheAndReturn(std::move(r));
+    };
     SmallVector<Value, 4> out;
     SmallVector<Value> work{ld.getMem()};
     llvm::DenseSet<Value> seen;
@@ -918,20 +1259,31 @@ private:
       Value m = work.pop_back_val();
       if (!seen.insert(m).second)
         continue;
+      if (!trace && m != ld.getMem()) {
+        if (auto it = slotMemMemo.find(slotKey(m)); it != slotMemMemo.end()) {
+          if (!it->second.second)
+            return cacheSlotAndReturn(std::nullopt);
+          localAssumed |= it->second.first;
+          for (Value sv : *it->second.second)
+            if (!llvm::is_contained(out, sv))
+              out.push_back(sv);
+          continue;
+        }
+      }
       if (seen.size() > 4096)
-        return why("too many memory states");
+        return cacheSlotAndReturn(why("too many memory states"));
       if (auto arg = dyn_cast<BlockArgument>(m)) {
         Block *blk = arg.getOwner();
         if (blk->isEntryBlock())
-          return why("reaches the entry state");
+          return cacheSlotAndReturn(why("reaches the entry state"));
         for (auto it = blk->pred_begin(); it != blk->pred_end(); ++it) {
           auto br = dyn_cast<BranchOpInterface>((*it)->getTerminator());
           if (!br)
-            return cacheAndReturn(std::nullopt);
+            return cacheSlotAndReturn(std::nullopt);
           Value in = br.getSuccessorOperands(it.getSuccessorIndex())
                          [arg.getArgNumber()];
           if (!in)
-            return cacheAndReturn(std::nullopt);
+            return cacheSlotAndReturn(std::nullopt);
           work.push_back(in);
         }
         continue;
@@ -956,11 +1308,11 @@ private:
               continue;
           }
         }
-        return why("memory from", call);
+        return cacheSlotAndReturn(why("memory from", call));
       }
       auto st = m.getDefiningOp<mach::StoreOp>();
       if (!st)
-        return why("memory from", m.getDefiningOp()); // a syscall, ...
+        return cacheSlotAndReturn(why("memory from", m.getDefiningOp())); // a syscall, ...
       unsigned sw = st.getValue().getType().getIntOrFloatBitWidth() / 8;
       if (auto o = spOffset(st.getAddr())) {
         if (*o == *c && sw == w) {
@@ -972,14 +1324,14 @@ private:
           work.push_back(st.getMem());
           continue;
         }
-        return why("partly overlapping store", st);
+        return cacheSlotAndReturn(why("partly overlapping store", st));
       }
       localAssumed = true;
       work.push_back(st.getMem());
     }
     if (out.empty())
-      return cacheAndReturn(std::nullopt);
-    return cacheAndReturn(std::move(out));
+      return cacheSlotAndReturn(std::nullopt);
+    return cacheSlotAndReturn(std::move(out));
   }
   llvm::DenseSet<Value> unknownLeaf; // partial mode: contributes nothing
   llvm::DenseSet<Value> boolLeaf;    // i1 leaf: exact domain {0, 1}
@@ -995,14 +1347,21 @@ private:
   /// PRNG/counter loop exit condition) fall back to their exact small finite
   /// domain ({0, 1} or submasks of K) instead of overflowing `maxValues`.
   bool operandsComputable(Value root) {
+    if (auto it = compMemo.find(root); it != compMemo.end())
+      return it->second;
     llvm::DenseSet<Value> visited, failedLocal;
     llvm::DenseMap<Value, unsigned> inStack;
     unsigned arithDepth = 0, steps = 0;
+    bool hitCycle = false;
     std::function<bool(Value)> dfs = [&](Value x) -> bool {
-      if (auto it = inStack.find(x); it != inStack.end())
+      if (auto it = compMemo.find(x); it != compMemo.end())
+        return it->second;
+      if (auto it = inStack.find(x); it != inStack.end()) {
         // Pure phi/copy/spill cycle (loop-invariant register): computable.
         // Mutating loop cycle (e.g. counter/PRNG): fall back to finite domain.
+        hitCycle = true;
         return arithDepth == it->second;
+      }
       if (visited.count(x))
         return true;
       if (failedLocal.count(x) || failedOnce.count(x) || ++steps > 1024)
@@ -1090,6 +1449,8 @@ private:
         visited.insert(x);
       else
         failedLocal.insert(x);
+      if (!hitCycle && steps <= 1024)
+        compMemo[x] = ok;
       return ok;
     };
     return dfs(root);
@@ -1159,7 +1520,14 @@ public:
   /// union, so the sets only grow); false when it cannot be a set.
   bool eval(Value x, llvm::DenseMap<Value, std::vector<APInt>> &sets,
             std::vector<APInt> &out) {
-    auto get = [&](Value o) -> const std::vector<APInt> & { return sets[o]; };
+    static const std::vector<APInt> emptyVec;
+    auto get = [&](Value o) -> const std::vector<APInt> & {
+      if (auto it = sets.find(o); it != sets.end())
+        return it->second;
+      if (auto it = known.find(o); it != known.end())
+        return it->second;
+      return emptyVec;
+    };
     if (boolLeaf.count(x)) {
       out.push_back(APInt(1, 0));
       out.push_back(APInt(1, 1));
@@ -1216,11 +1584,15 @@ public:
             add(out, k);
         return out.size() <= maxValues;
       }
-      const ChainWrites *writes =
-          image.isSnapshot() ? &writesFor(ld.getMem()) : nullptr;
+      const ChainWrites *writes = nullptr;
       for (const APInt &a : get(ld.getAddr())) {
-        ArrayRef<uint8_t> bytes =
-            imageBytes(image, writes, a.getZExtValue(), w / 8);
+        uint64_t addr = a.getZExtValue();
+        ArrayRef<uint8_t> bytes = image.readOnlyBytes(addr, w / 8);
+        if (bytes.empty() && image.isSnapshot()) {
+          if (!writes)
+            writes = &writesFor(ld.getMem());
+          bytes = imageBytes(image, writes, addr, w / 8);
+        }
         if ((bytes.size() != w / 8 || w % 8) && partial)
           continue;
         if (bytes.size() != w / 8 || w % 8)
@@ -1446,12 +1818,14 @@ public:
     if (scale <= 0)
       return {};
     std::optional<ChainWrites> writes;
-    if (image.isSnapshot())
-      writes = writesOn(ld.getMem());
     auto tableEntry = [&](uint64_t i) -> std::optional<uint64_t> {
       uint64_t addr = uint64_t(a.c) + i * uint64_t(scale);
-      ArrayRef<uint8_t> bytes =
-          imageBytes(image, writes ? &*writes : nullptr, addr, ew / 8);
+      ArrayRef<uint8_t> bytes = image.readOnlyBytes(addr, ew / 8);
+      if (bytes.empty() && image.isSnapshot()) {
+        if (!writes)
+          writes = writesOn(ld.getMem());
+        bytes = imageBytes(image, &*writes, addr, ew / 8);
+      }
       if (bytes.empty())
         return std::nullopt;
       uint64_t e = 0;

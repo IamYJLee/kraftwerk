@@ -402,10 +402,14 @@ private:
     // addresses parked in stack slots and hidden in MBA (obfuscated code;
     // in compiled code its extra precision can turn an escape the plain
     // one handles into a failure). The one that promotes more wins.
-    int plain = attempt(false);
+    int plain = attempt(false, /*reuseLat=*/true);
+    auto plainLat = std::move(lat);
+    auto plainSlots = std::move(slots);
     int tracking = attempt(true);
-    if (tracking <= plain)
-      attempt(false);
+    if (tracking <= plain) {
+      lat = std::move(plainLat);
+      slots = std::move(plainSlots);
+    }
     if (std::max(plain, tracking) <= 0)
       return 0;
     promoted.clear();
@@ -422,9 +426,10 @@ private:
 
   /// Analyzes with or without the parked/hidden stack address tracking and
   /// collects the slots: the number of promotable slots, -1 on failure.
-  int attempt(bool track) {
+  int attempt(bool track, bool reuseLat = false) {
     trackParked = track;
-    lat.clear();
+    if (!reuseLat)
+      lat.clear();
     slots.clear();
     parkedMemo.clear();
     parked.clear();
@@ -432,7 +437,8 @@ private:
     escaped = nullptr;
     if (!track)
       proven.clear(), tried.clear();
-    analyze();
+    if (!reuseLat)
+      analyze();
     if (track)
       for (unsigned round = 0; round < 6 && proveHiddenOffsets(); ++round) {
         lat.clear();
@@ -770,7 +776,7 @@ private:
     if (!maySP)
       return {Lat::NotSP};
     if (auto it = slotMemo.find({tok0, off}); it != slotMemo.end())
-      return it->second;
+      return it->second.kind == Lat::Top ? Lat{Lat::NotSP} : it->second;
     Lat result;
     SmallVector<Value> work{tok0};
     DenseSet<Value> seen;
@@ -778,6 +784,14 @@ private:
       Value tok = work.pop_back_val();
       if (!seen.insert(tok).second)
         continue;
+      if (tok != tok0) {
+        if (auto it = slotMemo.find({tok, off}); it != slotMemo.end()) {
+          result = meet(result, it->second);
+          if (result.kind == Lat::Top)
+            break;
+          continue;
+        }
+      }
       if (seen.size() > 20000) {
         result = {Lat::Top};
         break;
@@ -864,26 +878,62 @@ private:
     // Not one tracked address (a pointer variable that may point into the
     // frame or elsewhere): read as before, as memory; the stores of stack
     // addresses there are escapes then (parkedPointerTracked).
-    if (result.kind == Lat::Top)
-      result = {Lat::NotSP};
     slotMemo[{tok0, off}] = result;
+    if (result.kind == Lat::Top)
+      return {Lat::NotSP};
     return result;
   }
 
   void analyze() {
+    // Reverse post-order over reachable blocks so forward dataflow converges
+    // in a few passes even on large CFGs.
+    SmallVector<Block *> rpo;
+    {
+      DenseSet<Block *> vis;
+      SmallVector<std::pair<Block *, Block::succ_iterator>> stk;
+      auto dfs = [&](Block *start) {
+        if (!vis.insert(start).second)
+          return;
+        stk.push_back({start, start->succ_begin()});
+        while (!stk.empty()) {
+          auto &[b, it] = stk.back();
+          if (it != b->succ_end()) {
+            Block *s = *it++;
+            if (vis.insert(s).second)
+              stk.push_back({s, s->succ_begin()});
+          } else {
+            rpo.push_back(b);
+            stk.pop_back();
+          }
+        }
+      };
+      dfs(&fn.front());
+      for (Block &b : fn.getBody())
+        dfs(&b);
+      std::reverse(rpo.begin(), rpo.end());
+    }
     bool changed = true;
     for (unsigned iter = 0; changed && iter < 1000; ++iter) {
       changed = false;
-      collectSPStores();
-      slotMemo.clear();
+      if (trackParked) {
+        collectSPStores();
+        slotMemo.clear();
+      }
       auto update = [&](Value v, Lat l) {
         auto [it, inserted] = lat.try_emplace(v, l);
-        if (!inserted && it->second == l)
+        if (inserted) {
+          if (l.kind != Lat::Bottom)
+            changed = true;
           return;
-        it->second = l;
+        }
+        Lat next = meet(it->second, l);
+        if (next == it->second)
+          return;
+        it->second = std::move(next);
         changed = true;
       };
-      for (Block &block : fn.getBody()) {
+      for (Block *blockPtr : rpo) {
+        Block &block = *blockPtr;
         if (!block.isEntryBlock()) {
           SmallVector<OperandRange> incoming;
           bool unknown = false;
