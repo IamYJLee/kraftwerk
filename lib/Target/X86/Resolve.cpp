@@ -2324,12 +2324,16 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
               forced[br] = t;
     }
     llvm::DenseSet<Block *> live = reachable(*fn, forced);
+    SmallVector<Block *> liveOrder;
+    for (Block &b : fn->getBody())
+      if (live.count(&b))
+        liveOrder.push_back(&b);
     leftReachable = 0;
     // (A return probe left unresolved is a return in the final lift.)
     auto isRetProbe = [](Operation *op) {
       return op->hasAttr("kraftwerk.ret");
     };
-    for (Block *blk : live)
+    for (Block *blk : liveOrder)
       if (isa<mach::JumpIndirectOp>(blk->getTerminator()) &&
           !isRetProbe(blk->getTerminator()) &&
           !blk->getTerminator()->hasAttr("kraftwerk.import"))
@@ -2346,7 +2350,7 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
     // Returns that are jumps on this lift (decided per lift like complete
     // target sets: an early lift may not know a call's stack effect yet).
     std::set<uint64_t> retJumpsNow;
-    for (Block *blk : live) {
+    for (Block *blk : liveOrder) {
       Operation *term = blk->getTerminator();
       auto at = addrOf(term->getLoc());
       if (!at)
@@ -2478,7 +2482,7 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
     // blocks map to the original ones by position.
     if (resolve.proveCondition) {
       std::vector<std::pair<uint64_t, cf::CondBranchOp>> cands;
-      for (Block *blk : live)
+      for (Block *blk : liveOrder)
         if (auto br = dyn_cast<cf::CondBranchOp>(blk->getTerminator()))
           if (auto at = addrOf(br->getLoc());
               at && info.condBranches.count(*at) &&
@@ -2604,7 +2608,7 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
       }
       if (getenv("KRAFTWERK_RESOLVE_DEBUG")) {
         unsigned n = 0;
-        for (Block *blk : live) {
+        for (Block *blk : liveOrder) {
           auto jmp = dyn_cast<mach::JumpIndirectOp>(blk->getTerminator());
           auto at = addrOf(blk->getTerminator()->getLoc());
           if (!jmp || !at)

@@ -473,6 +473,7 @@ static bool tryFoldByteOpaqueConst(const BinaryImage &image, Operation *rootOp,
   // First pass: count in-DAG reachable values from rootOp (bounded) to spot
   // reconvergent values (values reached along 2+ distinct paths from rootOp).
   DenseMap<Value, unsigned> reachCount;
+  SmallVector<Value> reachOrder;
   {
     SmallVector<Value> stack{rootOp->getResult(0)};
     DenseSet<Operation *> expanded;
@@ -482,7 +483,8 @@ static bool tryFoldByteOpaqueConst(const BinaryImage &image, Operation *rootOp,
       APInt c;
       if (matchPattern(v, m_ConstantInt(&c)))
         continue;
-      reachCount[v]++;
+      if (reachCount[v]++ == 0)
+        reachOrder.push_back(v);
       Operation *op = v.getDefiningOp();
       if (!op || !expanded.insert(op).second)
         continue;
@@ -499,7 +501,8 @@ static bool tryFoldByteOpaqueConst(const BinaryImage &image, Operation *rootOp,
 
   // Pick a candidate reconvergent `leaf` (reached >= 2 times, integer type 8..64 bits).
   Value leaf;
-  for (auto &[v, cnt] : reachCount) {
+  for (Value v : reachOrder) {
+    unsigned cnt = reachCount[v];
     if (cnt >= 2 && v != rootOp->getResult(0) && isInt64OrLess(v.getType()) &&
         v.getType().getIntOrFloatBitWidth() >= 8) {
       // Prefer the shallowest (closest to rootOp) reconvergent value; break ties
