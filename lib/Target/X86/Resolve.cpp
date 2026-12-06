@@ -833,63 +833,82 @@ private:
   llvm::DenseMap<Value, std::vector<APInt>> known;
 
   /// Quick bounded check whether `root` can be sliced without hitting an entry
-  /// value, an unsupported op, or an unknown load. Used for `arith.cmpi` so
-  /// statically computable comparisons stay exact while runtime comparisons
-  /// fall back to the exact i1 domain {0, 1}.
+  /// value, a loop cycle, an unsupported op, or an unknown load. Used for
+  /// `arith.cmpi` and small bitmasks so statically computable non-loop
+  /// expressions stay exact while runtime or loop-carried values (like a
+  /// PRNG/counter loop exit condition) fall back to their exact small finite
+  /// domain ({0, 1} or submasks of K) instead of overflowing `maxValues`.
   bool operandsComputable(Value root) {
-    llvm::DenseSet<Value> seen;
-    SmallVector<Value> w{root};
-    while (!w.empty()) {
-      Value x = w.pop_back_val();
-      if (!seen.insert(x).second)
-        continue;
-      if (seen.size() > 64 || failedOnce.count(x))
+    llvm::DenseSet<Value> visited, inStack;
+    std::function<bool(Value)> dfs = [&](Value x) -> bool {
+      if (inStack.count(x))
+        return false; // loop-carried cycle: do not try to unroll
+      if (visited.count(x))
+        return true;
+      if (visited.size() > 64 || failedOnce.count(x))
         return false;
-      if (known.count(x) || boolLeaf.count(x))
-        continue;
+      if (known.count(x) || boolLeaf.count(x) || maskLeaf.count(x) ||
+          signMaskLeaf.count(x))
+        return true;
+      inStack.insert(x);
+      bool ok = true;
       if (auto arg = dyn_cast<BlockArgument>(x)) {
         Block *blk = arg.getOwner();
-        if (blk->isEntryBlock())
-          return false;
-        for (auto it = blk->pred_begin(); it != blk->pred_end(); ++it) {
-          auto br = dyn_cast<BranchOpInterface>((*it)->getTerminator());
-          if (!br)
-            return false;
-          Value in = br.getSuccessorOperands(it.getSuccessorIndex())
-                         [arg.getArgNumber()];
-          if (!in)
-            return false;
-          w.push_back(in);
+        if (blk->isEntryBlock()) {
+          ok = false;
+        } else {
+          for (auto it = blk->pred_begin(); it != blk->pred_end(); ++it) {
+            auto br = dyn_cast<BranchOpInterface>((*it)->getTerminator());
+            if (!br) {
+              ok = false;
+              break;
+            }
+            Value in = br.getSuccessorOperands(it.getSuccessorIndex())
+                           [arg.getArgNumber()];
+            if (!in || !dfs(in)) {
+              ok = false;
+              break;
+            }
+          }
         }
-        continue;
-      }
-      Operation *op = x.getDefiningOp();
-      if (!supported(op))
-        return false;
-      if (auto ld = dyn_cast<mach::LoadOp>(op)) {
-        bool assumed = false;
-        if (auto srcs = stackSources(ld, assumed)) {
-          for (Value s : *srcs)
-            w.push_back(s);
-          continue;
+      } else {
+        Operation *op = x.getDefiningOp();
+        if (!supported(op)) {
+          ok = false;
+        } else if (auto ld = dyn_cast<mach::LoadOp>(op)) {
+          bool assumed = false;
+          if (auto srcs = stackSources(ld, assumed)) {
+            for (Value s : *srcs)
+              if (!dfs(s)) {
+                ok = false;
+                break;
+              }
+          } else {
+            APInt c;
+            unsigned bytes = ld.getType().getIntOrFloatBitWidth() / 8;
+            if (!image.isSnapshot() &&
+                matchPattern(ld.getAddr(), m_ConstantInt(&c)) &&
+                image.readOnlyBytes(c.getZExtValue(), bytes).size() != bytes)
+              ok = false;
+            else
+              ok = dfs(ld.getAddr());
+          }
+        } else if (auto sel = dyn_cast<arith::SelectOp>(op)) {
+          ok = dfs(sel.getTrueValue()) && dfs(sel.getFalseValue());
+        } else {
+          for (Value o : op->getOperands())
+            if (!dfs(o)) {
+              ok = false;
+              break;
+            }
         }
-        APInt c;
-        unsigned bytes = ld.getType().getIntOrFloatBitWidth() / 8;
-        if (!image.isSnapshot() && matchPattern(ld.getAddr(), m_ConstantInt(&c)) &&
-            image.readOnlyBytes(c.getZExtValue(), bytes).size() != bytes)
-          return false;
-        w.push_back(ld.getAddr());
-        continue;
       }
-      if (auto sel = dyn_cast<arith::SelectOp>(op)) {
-        w.push_back(sel.getTrueValue());
-        w.push_back(sel.getFalseValue());
-        continue;
-      }
-      for (Value o : op->getOperands())
-        w.push_back(o);
-    }
-    return true;
+      inStack.erase(x);
+      if (ok)
+        visited.insert(x);
+      return ok;
+    };
+    return dfs(root);
   }
 
   std::nullopt_t fail(Value v, const std::string &why = "") {

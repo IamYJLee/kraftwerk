@@ -2867,14 +2867,27 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
                          "stack_arg" + std::to_string(j + 1)));
       }
     } else {
-      for (unsigned r : intArgs)
-        add(state(r));
+      std::vector<llvm::Value *> liveFp;
       for (unsigned r : fpArgs) {
         llvm::Value *v = state(r);
         if (llvm::isa<llvm::PoisonValue>(v) || llvm::isa<llvm::UndefValue>(v))
           continue;
-        add(v);
+        liveFp.push_back(v);
       }
+      size_t intEnd = intArgs.size();
+      if (liveFp.empty()) {
+        while (intEnd > 0) {
+          llvm::Value *v = state(intArgs[intEnd - 1]);
+          if (llvm::isa<llvm::PoisonValue>(v) || llvm::isa<llvm::UndefValue>(v))
+            --intEnd;
+          else
+            break;
+        }
+      }
+      for (size_t j = 0; j < intEnd; ++j)
+        add(state(intArgs[j]));
+      for (llvm::Value *v : liveFp)
+        add(v);
     }
     bool returns = !s || s->returnsRax;
     bool pair = s && s->returnsRax && s->returnsPair && ci.intRets.size() > 1;
@@ -2931,6 +2944,182 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
   return rewritten;
 }
 
+
+/// Eliminates dead stores into the synthetic C-view `stack` alloca when its
+/// address only escapes through arithmetic-only `ptrtoint` hashing (e.g.
+/// obfuscated anti-tamper stack entropy mixed into globals via xor/mul) and
+/// never as a dereferenceable pointer.
+unsigned eliminateDeadStackStores(llvm::Module &m) {
+  unsigned erased = 0;
+  const llvm::DataLayout &dl = m.getDataLayout();
+  for (llvm::Function &f : m) {
+    if (f.isDeclaration())
+      continue;
+    for (llvm::Instruction &i : f.getEntryBlock()) {
+      auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&i);
+      if (!alloca || alloca->getName() != "stack")
+        continue;
+      bool pointerEscapes = false;
+      struct Range {
+        int64_t lo, hi;
+      };
+      std::vector<Range> reads;
+      std::vector<std::pair<llvm::StoreInst *, Range>> writes;
+
+      // Verify any ptrtoint(stack) is strictly mixed by non-pointer integer
+      // arithmetic (xor/mul) before any store, and never reaches inttoptr or
+      // a call argument.
+      auto checkPtrToInt = [&](llvm::PtrToIntInst *pi) -> bool {
+        llvm::SmallVector<std::pair<llvm::Value *, bool>, 16> work{{pi, false}};
+        llvm::DenseSet<llvm::Value *> seen;
+        while (!work.empty()) {
+          auto [v, mixed] = work.pop_back_val();
+          if (!seen.insert(v).second)
+            continue;
+          for (llvm::User *u : v->users()) {
+            if (llvm::isa<llvm::IntToPtrInst, llvm::CallBase>(u))
+              return false;
+            if (auto *st = llvm::dyn_cast<llvm::StoreInst>(u)) {
+              // Only allow storing an already-hashed (xor/mul) value into a
+              // non-stack address, never the raw pointer or pointer + const.
+              if (st->getPointerOperand() == v || !mixed)
+                return false;
+              continue;
+            }
+            if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(u)) {
+              bool nextMixed = mixed ||
+                               bo->getOpcode() == llvm::Instruction::Xor ||
+                               bo->getOpcode() == llvm::Instruction::Mul;
+              work.push_back({bo, nextMixed});
+              continue;
+            }
+            if (llvm::isa<llvm::TruncInst, llvm::ZExtInst, llvm::SExtInst,
+                          llvm::ICmpInst, llvm::SelectInst, llvm::PHINode>(u)) {
+              work.push_back({u, mixed});
+              continue;
+            }
+            return false;
+          }
+        }
+        return true;
+      };
+
+      for (llvm::User *u : alloca->users()) {
+        if (auto *pi = llvm::dyn_cast<llvm::PtrToIntInst>(u)) {
+          if (!checkPtrToInt(pi)) {
+            pointerEscapes = true;
+            break;
+          }
+          continue;
+        }
+        if (auto *g = llvm::dyn_cast<llvm::GetElementPtrInst>(u)) {
+          llvm::APInt off(64, 0);
+          if (!g->accumulateConstantOffset(dl, off)) {
+            pointerEscapes = true;
+            break;
+          }
+          int64_t baseOff = off.getSExtValue();
+          for (llvm::User *gu : g->users()) {
+            if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(gu)) {
+              int64_t sz = int64_t(dl.getTypeStoreSize(ld->getType()));
+              reads.push_back({baseOff, baseOff + sz});
+            } else if (auto *st = llvm::dyn_cast<llvm::StoreInst>(gu);
+                       st && st->getPointerOperand() == g) {
+              int64_t sz =
+                  int64_t(dl.getTypeStoreSize(st->getValueOperand()->getType()));
+              writes.push_back({st, {baseOff, baseOff + sz}});
+            } else {
+              pointerEscapes = true;
+              break;
+            }
+          }
+          if (pointerEscapes)
+            break;
+          continue;
+        }
+        if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(u)) {
+          int64_t sz = int64_t(dl.getTypeStoreSize(ld->getType()));
+          reads.push_back({0, sz});
+          continue;
+        }
+        if (auto *st = llvm::dyn_cast<llvm::StoreInst>(u);
+            st && st->getPointerOperand() == alloca) {
+          int64_t sz =
+              int64_t(dl.getTypeStoreSize(st->getValueOperand()->getType()));
+          writes.push_back({st, {0, sz}});
+          continue;
+        }
+        pointerEscapes = true;
+        break;
+      }
+      if (pointerEscapes)
+        continue;
+      for (auto &[st, wr] : writes) {
+        bool readOverlap = false;
+        for (const Range &rd : reads)
+          if (wr.lo < rd.hi && rd.lo < wr.hi) {
+            readOverlap = true;
+            break;
+          }
+        if (!readOverlap) {
+          llvm::Value *ptr = st->getPointerOperand();
+          st->eraseFromParent();
+          if (auto *g = llvm::dyn_cast<llvm::GetElementPtrInst>(ptr);
+              g && g->use_empty())
+            g->eraseFromParent();
+          ++erased;
+        }
+      }
+    }
+  }
+  return erased;
+}
+
+/// After LLVM -O2 collapses phi nodes from rewritten state calls into poison,
+/// trim trailing poison/undef arguments from calls to unsummarized `sub_*`
+/// helpers (e.g. `sub_1003e6a20(*x0, poison, ...)` -> `sub_1003e6a20(*x0)`).
+unsigned trimTrailingUndefSubCalls(llvm::Module &m) {
+  unsigned trimmed = 0;
+  std::vector<llvm::CallInst *> work;
+  for (llvm::Function &f : m)
+    for (llvm::Instruction &i : llvm::instructions(f))
+      if (auto *c = llvm::dyn_cast<llvm::CallInst>(&i))
+        if (llvm::Function *callee = c->getCalledFunction())
+          if (callee->isDeclaration() &&
+              callee->getName().starts_with("sub_") && c->arg_size() > 0) {
+            llvm::Value *last = c->getArgOperand(c->arg_size() - 1);
+            if (llvm::isa<llvm::PoisonValue>(last) ||
+                llvm::isa<llvm::UndefValue>(last))
+              work.push_back(c);
+          }
+  for (llvm::CallInst *c : work) {
+    unsigned n = c->arg_size();
+    while (n > 0) {
+      llvm::Value *v = c->getArgOperand(n - 1);
+      if (llvm::isa<llvm::PoisonValue>(v) || llvm::isa<llvm::UndefValue>(v))
+        --n;
+      else
+        break;
+    }
+    if (n == c->arg_size())
+      continue;
+    std::vector<llvm::Value *> args;
+    std::vector<llvm::Type *> tys;
+    for (unsigned j = 0; j < n; ++j) {
+      args.push_back(c->getArgOperand(j));
+      tys.push_back(c->getArgOperand(j)->getType());
+    }
+    auto *fty = llvm::FunctionType::get(c->getType(), tys, false);
+    llvm::IRBuilder<> b(c);
+    auto *nc = b.CreateCall(fty, c->getCalledOperand(), args, c->getName());
+    nc->setTailCallKind(c->getTailCallKind());
+    nc->setDebugLoc(c->getDebugLoc());
+    c->replaceAllUsesWith(nc);
+    c->eraseFromParent();
+    ++trimmed;
+  }
+  return trimmed;
+}
 
 /// Removes parameters of the C-view function `name` that the optimized
 /// code no longer uses (inputs an obfuscation read and cancelled out).
@@ -3438,6 +3627,10 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
       again |= rewriteImportTailJumps(*optMod, *conv, image) > 0;
       again |= fixStackProvenance(*optMod) > 0;
       if (again)
+        optimizeModule(*optMod, *tm, req.llvmOptLevel);
+      bool clean2 = eliminateDeadStackStores(*optMod) > 0;
+      clean2 |= trimTrailingUndefSubCalls(*optMod) > 0;
+      if (clean2)
         optimizeModule(*optMod, *tm, req.llvmOptLevel);
     }
     // Readability, always (exact and cheap): truncated arithmetic narrowed,
