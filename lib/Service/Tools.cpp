@@ -233,13 +233,15 @@ std::string liftToolText(ToolContext &ctx, const json::Object &a) {
                  // update the stored text.
                  uint64_t addr = argAddr(ctx, a, "addr");
                  std::string view = argStr(a, "view", "llvm_o2");
+                 std::optional<bool> snapOpt = a.getBoolean("snapshot");
                  std::string key = llvm::formatv(
                      "tool:lift:{0}:{1}:{2}:{3}:{4}:{5}:{6}:{7}",
                      ctx.session.stateOfImage(), addr, view, defaultAbi(ctx, a),
                      argBool(a, "resolve", true), argBool(a, "mba", false),
                      argBool(a, "callee_arity", true),
                      argStr(a, "returns", "rax")).str() +
-                     (argBool(a, "devirtualize", false) ? ":devirt" : "");
+                     (argBool(a, "devirtualize", false) ? ":devirt" : "") +
+                     (snapOpt.has_value() ? (*snapOpt ? ":snap" : ":nosnap") : "");
                  if (auto stored = ctx.session.cachedLift(key))
                    return *stored;
                  std::set<uint64_t> deps{addr};
@@ -267,6 +269,7 @@ LiftResult liftFor(ToolContext &ctx, const json::Object &a, bool wantText,
   req.abi = defaultAbi(ctx, a);
   req.resolve = argBool(a, "resolve", true);
   req.devirtualize = argBool(a, "devirtualize", false);
+  req.snapshot = a.getBoolean("snapshot");
   req.mba = argBool(a, "mba", false);
   req.returnRax = argStr(a, "returns", "rax") == "rax" && !req.abi.empty();
   req.cancel = ctx.cancel;
@@ -773,6 +776,7 @@ std::vector<Tool> makeTools() {
                        {"resolve", prop("boolean", "resolve jump tables and computed jumps (default true)")},
                        {"mba", prop("boolean", "simplify mixed boolean-arithmetic expressions")},
                        {"devirtualize", prop("boolean", "evaluate the function through an interpreter it runs over constant bytecode (VM devirtualization; the trace shows as vm.insn in the mach view)")},
+                       {"snapshot", prop("boolean", "treat the binary as a memory snapshot: fold loads from writable data sections (.data) when unwritten by the function")},
                        {"callee_arity", prop("boolean", "lift callees (2 levels) to give calls their real argument count (default true)")},
                        {"returns", json::Object{{"type", "string"},
                                                 {"enum", json::Array{"rax", "state"}},
@@ -1126,7 +1130,7 @@ std::vector<Tool> makeTools() {
                  // The variables of the pseudo C as the printer names them.
                  // (the lift's options as the caller lifted it)
                  json::Object la{{"addr", hex(addr)}, {"view", "c"}};
-                 for (const char *k : {"abi", "resolve", "mba", "devirtualize", "callee_arity", "returns"})
+                 for (const char *k : {"abi", "resolve", "mba", "devirtualize", "snapshot", "callee_arity", "returns"})
                    if (const json::Value *v = a.get(k))
                      la[k] = *v;
                  std::map<std::string, std::string> cur = ctx.session.varNames(addr);

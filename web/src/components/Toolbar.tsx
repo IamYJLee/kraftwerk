@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { COPYRIGHT, Logo } from './Logo';
 import { api, type RecentFile } from '../api';
 import { PANES, showPane, resetLayout } from '../App';
@@ -18,7 +18,32 @@ export function Toolbar() {
   const future = useStore((s) => s.future.length);
   const analysis = useStore((s) => s.analysis);
   const [recent, setRecent] = useState<RecentFile[]>([]);
+  const [deobfOpen, setDeobfOpen] = useState(false);
+  const deobfRef = useRef<HTMLDivElement>(null);
   useEffect(() => { api.recent().then(setRecent).catch(() => {}); }, [session?.path]);
+  useEffect(() => {
+    if (!deobfOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (deobfRef.current && !deobfRef.current.contains(e.target as Node))
+        setDeobfOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setDeobfOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [deobfOpen]);
+
+  const activeDeobf: string[] = [];
+  if (o.resolve) activeDeobf.push('resolve');
+  if (o.mba) activeDeobf.push('MBA');
+  if (o.snapshot) activeDeobf.push('snapshot');
+  if (o.devirtualize) activeDeobf.push('devirt');
+  if (o.optimize) activeDeobf.push('simplify');
 
   return (
     <div className="toolbar">
@@ -62,10 +87,42 @@ export function Toolbar() {
         </select>
       </label>
       <label title="Lift called functions (2 levels) to give calls their real argument count (with returns: rax)"><input type="checkbox" checked={o.calleeArity ?? true} disabled={o.returns !== 'rax'} onChange={(e) => setLiftOptions({ calleeArity: e.target.checked })} />callee arity</label>
-      <label title="Resolve jump tables, computed jumps and constant branches"><input type="checkbox" checked={o.resolve} onChange={(e) => setLiftOptions({ resolve: e.target.checked })} />resolve</label>
-      <label title="Simplify mixed boolean-arithmetic expressions with SiMBA"><input type="checkbox" checked={o.mba} onChange={(e) => setLiftOptions({ mba: e.target.checked })} />MBA</label>
-      <label title="Devirtualize: evaluate the function through the interpreter it calls with constant bytecode; the recovered program shows as vm.insn in the mach view, the note in Diagnostics"><input type="checkbox" checked={!!o.devirtualize} onChange={(e) => setLiftOptions({ devirtualize: e.target.checked })} />devirt</label>
-      <label title="Canonicalize, CSE, fold image constants, vectorize"><input type="checkbox" checked={o.optimize} onChange={(e) => setLiftOptions({ optimize: e.target.checked })} />simplify</label>
+      <div className="menu-wrap" ref={deobfRef}>
+        <button
+          className={`btn${deobfOpen ? ' active' : ''}`}
+          aria-expanded={deobfOpen}
+          title={activeDeobf.length ? `Deobfuscation options (active: ${activeDeobf.join(', ')})` : 'Deobfuscation options (none active)'}
+          onClick={() => setDeobfOpen((v) => !v)}
+        >
+          Deobfuscation{activeDeobf.length > 0 && <span className="menu-badge">{activeDeobf.length}</span>} ▾
+        </button>
+        {deobfOpen && (
+          <div className="menu-panel" role="menu">
+            <div className="menu-title">Deobfuscation</div>
+            <label className="menu-item" title="Iteratively resolve indirect jumps, jump tables, constant targets, and opaque or constant conditional branches">
+              <input type="checkbox" checked={o.resolve} onChange={(e) => setLiftOptions({ resolve: e.target.checked })} />
+              <span>Resolve control flow</span>
+            </label>
+            <label className="menu-item" title="Simplify mixed boolean-arithmetic (MBA) expressions with SiMBA, prove opaque predicates, and fold constant-returning MBA helper functions with Z3">
+              <input type="checkbox" checked={o.mba} onChange={(e) => setLiftOptions({ mba: e.target.checked })} />
+              <span>Simplify MBA</span>
+            </label>
+            <label className="menu-item" title="Treat the binary as a memory snapshot: fold loads from writable data sections (.data) using their initial image bytes when the function does not overwrite them (useful for obfuscated keys, jump bases, and decoy tables)">
+              <input type="checkbox" checked={!!o.snapshot} onChange={(e) => setLiftOptions({ snapshot: e.target.checked })} />
+              <span>Memory snapshot</span>
+            </label>
+            <label className="menu-item" title="Devirtualize: evaluate the function through an interpreter it calls with constant bytecode; recovered virtual instructions show as vm.insn in the mach view">
+              <input type="checkbox" checked={!!o.devirtualize} onChange={(e) => setLiftOptions({ devirtualize: e.target.checked })} />
+              <span>Devirtualize VM</span>
+            </label>
+            <div className="menu-sep" />
+            <label className="menu-item" title="Run MLIR canonicalization, CSE, read-only image constant folding, and SIMD vectorization passes">
+              <input type="checkbox" checked={o.optimize} onChange={(e) => setLiftOptions({ optimize: e.target.checked })} />
+              <span>Simplify IR</span>
+            </label>
+          </div>
+        )}
+      </div>
       <label title="LLVM optimization level for the -O tab and the assembly">
         LLVM
         <select value={o.optLevel} onChange={(e) => setLiftOptions({ optLevel: Number(e.target.value) })}>

@@ -15,6 +15,7 @@ export interface SessionInfo {
   /** What the loader wants the user to know (fat slice taken, encrypted text). */
   notes?: string[];
   entry: Hex; base: Hex; functions: number; imports: number;
+  snapshot?: boolean;
   segments: Segment[];
   loader: null | { stopReason: string; stoppedAt: Hex; apiCalls: number; slots: number };
 }
@@ -63,6 +64,9 @@ export interface LiftOptions {
   /** Evaluate the function through an interpreter it runs over constant
    *  bytecode (VM devirtualization). */
   devirtualize?: boolean;
+  /** Treat the binary as a memory snapshot: fold loads from writable data
+   *  sections when unwritten by the function. */
+  snapshot?: boolean;
   /** Lift again instead of using the result stored in the project database. */
   fresh?: boolean;
 }

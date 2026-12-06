@@ -35,6 +35,8 @@ struct LiftRequest {
   /// Devirtualize: evaluate the function through the interpreter it runs
   /// over constant bytecode (vm dialect, lib/VM/Devirtualize.cpp).
   bool devirtualize = false;
+  /// Per-lift override for BinaryImage::isSnapshot() (nullopt = inherit).
+  std::optional<bool> snapshot;
   unsigned resolveIterations = 256;
   bool mba = false;
   bool vectorize = true;

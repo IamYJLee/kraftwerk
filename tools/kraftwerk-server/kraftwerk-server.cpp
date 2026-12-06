@@ -311,6 +311,7 @@ json::Value sessionJson(Session &s) {
                  {"base", hex(s.imageBase())},
                  {"functions", int64_t(img->functions().size())},
                  {"imports", int64_t(img->importSlots().size())},
+                 {"snapshot", img->isSnapshot()},
                  {"segments", std::move(segs)}};
   {
     json::Array notes;
@@ -3099,6 +3100,7 @@ void addRoutes(httplib::Server &svr) {
         unsigned(body->getInteger("resolveIterations").value_or(256));
     lr.mba = body->getBoolean("mba").value_or(false);
     lr.devirtualize = body->getBoolean("devirtualize").value_or(false);
+    lr.snapshot = body->getBoolean("snapshot");
     lr.vectorize = body->getBoolean("vectorize").value_or(true);
     lr.returnRax = body->getString("returns").value_or("state") == "rax";
     lr.llvmOptLevel = unsigned(body->getInteger("optLevel").value_or(2));
@@ -3124,7 +3126,10 @@ void addRoutes(httplib::Server &svr) {
                               lr.resolve, lr.resolveIterations, lr.mba,
                               lr.vectorize, lr.returnRax, lr.llvmOptLevel,
                               calleeArityOpt, calleeDepthOpt)
-                          .str() + (lr.devirtualize ? ":devirt" : "");
+                          .str() + (lr.devirtualize ? ":devirt" : "") +
+                          (lr.snapshot.has_value()
+                               ? (*lr.snapshot ? ":snap" : ":nosnap")
+                               : "");
     bool fresh = body->getBoolean("fresh").value_or(false);
     if (!fresh)
       if (auto stored = s->cachedLift(key)) {

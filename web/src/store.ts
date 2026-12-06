@@ -152,7 +152,7 @@ let state: State = {
   func: null,
   history: [],
   future: [],
-  liftOptions: savedLiftOptions ?? { abi: '', resolve: true, mba: false, optimize: true, optLevel: 2, returns: 'rax', calleeArity: true },
+  liftOptions: savedLiftOptions ?? { abi: '', resolve: true, mba: false, optimize: true, optLevel: 2, returns: 'rax', calleeArity: true, snapshot: false },
   lift: null,
   outputTab: 'llvmOpt',
   theme: savedTheme,
@@ -252,6 +252,7 @@ export async function loadSession(session: SessionInfo | null) {
   // AArch64, sysv for other ELF and x86-64 Mach-O
   // (the toolbar can still change it for this session).
   if (state.liftOptions.abi !== session.abi) setLiftOptions({ abi: session.abi });
+  if (session.snapshot && !state.liftOptions.snapshot) setLiftOptions({ snapshot: true });
   setStatus(`Loading ${session.name}…`);
   const [functions] = await Promise.all([api.functions(), refreshAnnotations(), refreshSummaries()]);
   setState({ functions });
@@ -383,7 +384,7 @@ export function nameOf(addr: bigint): string | undefined {
 const liftCache = new Map<string, LiftResult>();
 
 function liftKey(addr: bigint, o: LiftOptions) {
-  return `${hex(addr)}|${o.abi}|${o.resolve}|${o.mba}|${o.optimize}|${o.optLevel}|${o.returns ?? 'state'}|${o.calleeArity ?? true}|${o.devirtualize ? 'V' : ''}|${state.session?.loader ? 'L' : ''}`;
+  return `${hex(addr)}|${o.abi}|${o.resolve}|${o.mba}|${o.optimize}|${o.optLevel}|${o.returns ?? 'state'}|${o.calleeArity ?? true}|${o.devirtualize ? 'V' : ''}|${o.snapshot ? 'S' : ''}|${state.session?.loader ? 'L' : ''}`;
 }
 
 export function clearLiftCache() { liftCache.clear(); }

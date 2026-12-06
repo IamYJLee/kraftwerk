@@ -113,6 +113,7 @@ function openDeepLink() {
   if (q.has('resolve')) opts.resolve = q.get('resolve') === '1';
   if (q.has('mba')) opts.mba = q.get('mba') === '1';
   if (q.has('devirt')) opts.devirtualize = q.get('devirt') === '1';
+  if (q.has('snapshot')) opts.snapshot = q.get('snapshot') === '1';
   if (Object.keys(opts).length) setLiftOptions(opts as any);
   const view = q.get('view');
   if (view) setState({ outputTab: view as any });

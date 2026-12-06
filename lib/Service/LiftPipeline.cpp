@@ -3449,6 +3449,7 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
 }
 
 LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
+  BinaryImage::ScopedSnapshot snapScope(req.snapshot);
   initializeLiftPipeline();
   auto t0 = std::chrono::steady_clock::now();
   LiftResult res;

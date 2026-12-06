@@ -161,10 +161,27 @@ public:
   /// data the code is known not to change): memory a function does not
   /// write itself keeps the bytes the image has, writable or not. Protected
   /// code keeps its keys and jump bases in such data. An assumption the
-  /// user makes (kraftwerk-lift --snapshot); FoldImageLoads then folds a
-  /// load whose memory chain has no store that may write it.
-  bool isSnapshot() const { return snapshot; }
+  /// user makes (kraftwerk-lift --snapshot or UI snapshot toggle);
+  /// FoldImageLoads then folds a load whose memory chain has no store that
+  /// may write it.
+  bool isSnapshot() const { return snapshotOverride().value_or(snapshot); }
   void setSnapshot(bool v) { snapshot = v; }
+  /// Thread-local RAII override for `isSnapshot()`, allowing concurrent lifts
+  /// over a shared BinaryImage to toggle snapshot mode independently.
+  struct ScopedSnapshot {
+    std::optional<bool> prev;
+    explicit ScopedSnapshot(std::optional<bool> v) : prev(snapshotOverride()) {
+      if (v.has_value())
+        snapshotOverride() = v;
+    }
+    ~ScopedSnapshot() { snapshotOverride() = prev; }
+    ScopedSnapshot(const ScopedSnapshot &) = delete;
+    ScopedSnapshot &operator=(const ScopedSnapshot &) = delete;
+  };
+  static std::optional<bool> &snapshotOverride() {
+    static thread_local std::optional<bool> ov;
+    return ov;
+  }
   /// `size` mapped bytes at `addr` in one segment, outside import slots,
   /// whatever the protection (for snapshots).
   llvm::ArrayRef<uint8_t> mappedBytes(uint64_t addr, size_t size) const;

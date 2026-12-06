@@ -157,6 +157,29 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .splash-copy { font-size: 11px; margin-top: 18px; }
 .toolbar .sep { width: 1px; height: 20px; background: var(--border); margin: 0 4px; }
 .toolbar label { display: flex; align-items: center; gap: 4px; color: var(--fg-dim); }
+.menu-wrap { position: relative; }
+.menu-badge {
+  display: inline-block; margin-left: 5px; padding: 0 5px; font-size: 11px;
+  line-height: 15px; border-radius: 9px; background: var(--accent); color: var(--bg);
+  font-weight: 600;
+}
+.btn.active { border-color: var(--accent); }
+.menu-panel {
+  position: absolute; top: calc(100% + 4px); left: 0; z-index: 200;
+  min-width: 195px; padding: 6px 0;
+  background: var(--bg2); border: 1px solid var(--border); border-radius: 6px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+.menu-title {
+  padding: 2px 12px 5px; font-size: 11px; font-weight: 600;
+  text-transform: uppercase; letter-spacing: 0.4px; color: var(--fg-dim);
+}
+.toolbar .menu-item {
+  display: flex; align-items: center; gap: 8px; padding: 5px 12px;
+  color: var(--fg); cursor: pointer; white-space: nowrap;
+}
+.toolbar .menu-item:hover { background: var(--cur); }
+.menu-sep { height: 1px; background: var(--border); margin: 5px 0; }
 .btn {
   background: var(--bg3); border: 1px solid var(--border); border-radius: 4px;
   padding: 3px 9px; cursor: pointer; color: var(--fg); white-space: nowrap;
