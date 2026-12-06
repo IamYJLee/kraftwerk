@@ -1,0 +1,9 @@
+# arm64e pointer authentication (PAC): pac*, aut*, xpac*, ldraa/ldrab, blraa/braa.
+# RUN: kraftwerk-lift --arch=aarch64 --hex \
+# RUN:   "20 08 c1 da  20 00 c1 da  e0 23 c1 da  20 18 c1 da  e0 43 c1 da  02 14 20 f8  41 08 3f d7  01 08 1f d7" \
+# RUN:   -O | FileCheck %s
+# CHECK-NOT: mach.stub
+# CHECK: %[[A:.*]] = arith.addi %arg0, %c8_i64 : i64
+# CHECK: %[[L:.*]] = mach.load %arg69[%[[A]]] : i64
+# CHECK: mach.call %[[L]](
+# CHECK: mach.jump_indirect

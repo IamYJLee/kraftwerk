@@ -126,8 +126,10 @@ def : Sem<["ADRP"], [(set (op 0), (adrp 1))]>;
 def : Sem<["B"], [(jump (pcrel 0))]>;
 def : Sem<["Bcc"], [(branch (cond 0), (pcrel 1))]>;
 def : Sem<["BL"], [(call (pcrel 0))]>;
-def : Sem<["BR"], [(jump (op 0))]>;
-def : Sem<["BLR"], [(call (op 0))]>;
+// Pointer-authenticated indirect branches/calls (arm64e): operand 0 is the
+// target register; with PAC keys absent, authentication succeeds.
+def : Sem<["BR", "BRAA", "BRAAZ", "BRAB", "BRABZ"], [(jump (op 0))]>;
+def : Sem<["BLR", "BLRAA", "BLRAAZ", "BLRAB", "BLRABZ"], [(call (op 0))]>;
 // Returns end the lifted function whatever the target register holds (as
 // x86 `ret` does with the stack slot). With PAC keys absent, retaa/retab
 // authenticate successfully.
@@ -285,7 +287,19 @@ def : Sem<["PRFMui", "PRFMroX", "PRFMroW", "PRFUMi", "PRFMl"], []>;
 // code; pointer authentication with absent keys is the identity.
 def : Sem<["NOP", "HINT", "DMB", "DSB", "ISB", "CLREX", "PACIASP", "PACIBSP",
            "AUTIASP", "AUTIBSP", "PACIAZ", "PACIBZ", "AUTIAZ", "AUTIBZ",
-           "XPACLRI"], []>;
+           "XPACLRI",
+           "PACIA", "PACIB", "PACDA", "PACDB",
+           "PACIZA", "PACIZB", "PACDZA", "PACDZB",
+           "AUTIA", "AUTIB", "AUTDA", "AUTDB",
+           "AUTIZA", "AUTIZB", "AUTDZA", "AUTDZB",
+           "XPACI", "XPACD"], []>;
+// Pointer-authenticated loads (arm64e): 64-bit load with 8-byte scaled simm9.
+def : Sem<["LDRAAindexed", "LDRABindexed"],
+          [(set (op 0), (load 64, (add (op 1), (immx 2, 8))))]>;
+def : Sem<["LDRAAwriteback", "LDRABwriteback"],
+          [(bind $a, (add (op 2), (immx 3, 8))),
+           (set (op 1), (load 64, $a)),
+           (set (op 0), $a)]>;
 def : Sem<["BRK", "UDF", "HLT"], [(trap)]>;
 def : Sem<["MRS"], [(set (op 0), (mrs 1))]>;
 def : Sem<["MSR"], [(msr 0, (op 1))]>;
