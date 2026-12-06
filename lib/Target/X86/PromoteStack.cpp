@@ -922,10 +922,14 @@ private:
   /// Whether a stack address stored to the 8-byte slot at rsp+lo stays
   /// tracked: every load of those bytes reads exactly the slot and gets a
   /// tracked stack address (slotValue), and no callee's argument area
-  /// covers it.
-  bool parkedPointerTracked(int64_t lo) {
-    if (!parkedMemo.count(lo)) {
+  /// covers it. For encoded stack addresses (`|valOff| > 1<<24`, i.e.
+  /// obfuscation `sp + key` spills), a callee cannot decode the key from the
+  /// read-only stack-argument window above `call.sp + callPush + homeSpace`.
+  bool parkedPointerTracked(int64_t lo, bool encoded = false) {
+    auto key = std::make_pair(lo, encoded);
+    if (!parkedMemo.count(key)) {
       bool ok = true;
+      int64_t callBase = int64_t(arch->callPushBytes) + ci.homeSpace;
       fn.walk([&](Operation *op) {
         if (!ok)
           return;
@@ -938,17 +942,18 @@ private:
             ok = false;
         } else if (auto call = dyn_cast<mach::CallOp>(op)) {
           Lat at = get(call.getArgs()[sp]);
-          if (at.kind != Lat::SP || lo < at.off + argArea())
+          int64_t minLo = encoded ? at.off + callBase : at.off + argArea();
+          if (at.kind != Lat::SP || lo < minLo)
             ok = false;
         } else if (isa<mach::SyscallOp, mach::OpaqueOp>(op)) {
           ok = false;
         }
       });
-      parkedMemo[lo] = ok;
+      parkedMemo[key] = ok;
     }
-    return parkedMemo[lo];
+    return parkedMemo[key];
   }
-  std::map<int64_t, bool> parkedMemo;
+  std::map<std::pair<int64_t, bool>, bool> parkedMemo;
   std::vector<std::pair<int64_t, int64_t>> parked; // slot, stored offset
 
   /// Collects the slots and checks that the frame does not escape.
@@ -1002,11 +1007,14 @@ private:
             access(st.getAddr(), st.getValue().getType());
             return;
           }
+          int64_t valOff = get(st.getValue()).off;
+          bool encoded =
+              valOff < -(int64_t(1) << 24) || valOff > (int64_t(1) << 24);
           if (trackParked && hi - lo == arch->pointerBytes &&
-              parkedPointerTracked(lo)) {
+              parkedPointerTracked(lo, encoded)) {
             // Private unless outside code can reach the slot (checked
             // against the final escape floor below).
-            parked.push_back({lo, get(st.getValue()).off});
+            parked.push_back({lo, valOff});
             access(st.getAddr(), st.getValue().getType());
             return;
           }

@@ -72,6 +72,32 @@ checksum:
         add     sp, sp, #32
         ret
 
+        .p2align 2
+bump:
+        add     x0, x0, #1
+        ret
+
+// Encoded stack pointer parked inside the low 64-byte stack-argument window
+// alongside a call: must not poison promotion of private slots above it.
+        .globl parked_call
+        .p2align 2
+parked_call:
+        sub     sp, sp, #128
+        stp     x29, x30, [sp, #112]
+        add     x9, sp, #80
+        movz    x10, #0x1234, lsl #48
+        movk    x10, #0x5678
+        add     x9, x9, x10
+        str     x9, [sp, #16]                  // encoded pointer in [sp+16]
+        mov     x11, #42
+        str     x11, [sp, #96]                 // private slot above argArea
+        bl      bump
+        ldr     x12, [sp, #96]                 // reloads 42 across the call
+        add     x0, x0, x12
+        ldp     x29, x30, [sp, #112]
+        add     sp, sp, #128
+        ret
+
         .data
         .p2align 3
 state:

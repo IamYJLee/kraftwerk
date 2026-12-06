@@ -6,18 +6,22 @@
 # RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-e,0 %S/../Inputs/aarch64/hidden-stack.s -o %t
 
 # Exact against Unicorn.
-# RUN: kraftwerk-difftest %t --abi=aapcs64 --mba --trials=100 --func=parked --func=mbaparked --func=checksum | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t --abi=aapcs64 --mba --trials=100 --func=parked --func=mbaparked --func=checksum --func=parked_call | FileCheck %s --check-prefix=DIFF
 # DIFF: PASS parked
 # DIFF: PASS mbaparked
 # DIFF: PASS checksum
+# DIFF: PASS parked_call
 
 # The locals become values (an encoded pointer escaping at an offset far
 # outside the frame used to leave every slot promotable, and the store
 # through the decoded pointer was lost: x0 + 5 came back undefined).
+# RUN: rm -f %t.kraftwerk.db
 # RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"parked","view":"c","abi":"aapcs64"}' | FileCheck %s --check-prefix=PARKED
 # PARKED: return x0 + 5;
 # RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"mbaparked","view":"c","abi":"aapcs64","mba":true}' | FileCheck %s --check-prefix=MBA
 # MBA: return x0 + 7;
 # RUN: kraftwerk-lift %t --func=checksum --abi=aapcs64 | FileCheck %s --check-prefix=SUM
-# SUM: mach.store %{{[0-9]+}}, %arg69[%c2228864_i64]
+# SUM: mach.store %{{[0-9]+}}, %arg69[%c{{[0-9]+}}_i64]
 # SUM-NOT: mach.store
+# RUN: kraftwerk-lift %t --func=parked_call --abi=aapcs64 -O | FileCheck %s --check-prefix=PCALL
+# PCALL: arith.addi {{.*}}, %c42_i64 : i64
