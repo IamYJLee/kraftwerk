@@ -1451,6 +1451,16 @@ private:
                    (opts.convention != Convention::None &&
                     arch->linkReg == arg.getArgNumber()));
       if (!save) {
+        if (auto sl = st.getValue().getDefiningOp<mach::SliceOp>();
+            sl && sl.getOffset() == 0 && size == 8) {
+          auto sarg = dyn_cast<BlockArgument>(sl.getOperand());
+          if (sarg && sarg.getOwner() == &fn.getBody().front() &&
+              sarg.getArgNumber() < ci.calleeSavedLow64.size() &&
+              ci.calleeSavedLow64.test(sarg.getArgNumber()))
+            save = true;
+        }
+      }
+      if (!save) {
         it->second.saveOnly = false;
         it->second.nonSaveStore = true;
       }

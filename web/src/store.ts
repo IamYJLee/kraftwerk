@@ -514,7 +514,7 @@ let analysisTimer: number | undefined;
 /** Whole-binary analysis (parallel, bottom-up over the call graph). */
 export async function startAnalysis(redo = false) {
   try {
-    await api.analyze(summaryAbi(), redo);
+    await api.analyze(summaryAbi(), redo, getState().liftOptions.snapshot);
   } catch (e: any) {
     setStatus(String(e.message ?? e));
   }

@@ -2112,6 +2112,8 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
       r = xmm0;
     else if (ci.calleeSaved.test(i) || i == kSp || i == kMemIdx)
       r = state(i);
+    else if (ci.calleeSavedLow64.test(i) && ev->getType()->isIntegerTy(128))
+      r = b.CreateZExt(b.CreateTrunc(state(i), b.getInt64Ty()), ev->getType());
     else
       r = llvm::PoisonValue::get(ev->getType());
     if (r->getType() != ev->getType())
@@ -2951,14 +2953,51 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
       for (llvm::Value *v : liveFp)
         add(v);
     }
+    std::vector<llvm::ExtractValueInst *> uses;
+    bool usesIntRet = false, usesFpRet = false;
+    unsigned inferredFpBits = 0;
+    for (llvm::User *u : c->users()) {
+      auto *ev = llvm::cast<llvm::ExtractValueInst>(u);
+      uses.push_back(ev);
+      if (ev->use_empty())
+        continue;
+      unsigned idx = ev->getIndices()[0];
+      if (idx == kRet)
+        usesIntRet = true;
+      else if (idx == kFpRet) {
+        usesFpRet = true;
+        // Infer float (32), double (64), or vector (128) return width from how
+        // the caller slices the FP return register.
+        unsigned maxBits = 0;
+        for (llvm::User *eu : ev->users()) {
+          if (auto *tr = llvm::dyn_cast<llvm::TruncInst>(eu))
+            maxBits = std::max(maxBits, tr->getType()->getIntegerBitWidth());
+          else if (auto *bc = llvm::dyn_cast<llvm::BitCastInst>(eu))
+            maxBits = std::max(
+                maxBits,
+                unsigned(bc->getType()->getPrimitiveSizeInBits().getFixedValue()));
+          else
+            maxBits = std::max(maxBits, ev->getType()->getIntegerBitWidth());
+        }
+        inferredFpBits = std::max(inferredFpBits, maxBits);
+      }
+    }
     bool returns = !s || s->returnsRax;
     bool pair = s && s->returnsRax && s->returnsPair && ci.intRets.size() > 1;
     unsigned fpRet = s && !s->returnsRax ? s->returnsFP : 0;
+    if (!s && !usesIntRet && usesFpRet && kFpRet != ~0u) {
+      returns = false;
+      fpRet = (inferredFpBits == 32 || inferredFpBits == 64 ||
+               inferredFpBits == 80 || inferredFpBits == 128)
+                  ? inferredFpBits
+                  : 64;
+    }
     llvm::Type *retTy = returns ? b.getIntNTy(pair ? 64 : 8 * archI.pointerBytes)
-                        : fpRet == 80 ? llvm::Type::getX86_FP80Ty(ctx)
-                        : fpRet == 64 ? llvm::Type::getDoubleTy(ctx)
-                        : fpRet == 32 ? llvm::Type::getFloatTy(ctx)
-                                      : llvm::Type::getVoidTy(ctx);
+                        : fpRet == 128 ? llvm::Type::getInt128Ty(ctx)
+                        : fpRet == 80  ? llvm::Type::getX86_FP80Ty(ctx)
+                        : fpRet == 64  ? llvm::Type::getDoubleTy(ctx)
+                        : fpRet == 32  ? llvm::Type::getFloatTy(ctx)
+                                       : llvm::Type::getVoidTy(ctx);
     auto *fty = llvm::FunctionType::get(retTy, types, false);
     llvm::CallInst *nc;
     if (!name.empty()) {
@@ -2972,10 +3011,9 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
     nc->setDebugLoc(c->getDebugLoc());
     llvm::Value *xmm0 = nullptr; // the FP result bits (xmm0, d0)
     if (fpRet)
-      xmm0 = b.CreateBitCast(nc, b.getIntNTy(fpRet));
-    std::vector<llvm::ExtractValueInst *> uses;
-    for (llvm::User *u : c->users())
-      uses.push_back(llvm::cast<llvm::ExtractValueInst>(u));
+      xmm0 = retTy->isIntegerTy()
+                 ? static_cast<llvm::Value *>(nc)
+                 : b.CreateBitCast(nc, b.getIntNTy(fpRet));
     for (llvm::ExtractValueInst *ev : uses) {
       unsigned i = ev->getIndices()[0];
       llvm::Value *r;
@@ -2993,6 +3031,10 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
                 : xmm0;
       else if (ci.calleeSaved.test(i) || i == kSp || i == kMemIdx)
         r = state(i);
+      else if (ci.calleeSavedLow64.test(i) && ev->getType()->isIntegerTy(128))
+        r = b.CreateZExt(b.CreateTrunc(state(i), b.getInt64Ty()), ev->getType());
+      else if (!s && !ev->use_empty())
+        r = b.CreateFreeze(llvm::PoisonValue::get(ev->getType()));
       else
         r = llvm::PoisonValue::get(ev->getType());
       if (r->getType() != ev->getType())

@@ -3175,6 +3175,7 @@ void addRoutes(httplib::Server &svr) {
         ao.roots = {lr.addr};
         ao.depth = calleeDepth;
         ao.skipRoots = true;
+        ao.snapshot = lr.snapshot;
         // The lift's cancel flag stops the callee analysis too.
         std::thread watch([job] {
           while (!job->done && !job->callees.cancel) {
@@ -3324,6 +3325,8 @@ void addRoutes(httplib::Server &svr) {
     ao.convention = *conv;
     ao.reuse = !body->getBoolean("redo").value_or(false);
     ao.threads = unsigned(body->getInteger("threads").value_or(0));
+    if (auto sn = body->getBoolean("snapshot"))
+      ao.snapshot = *sn;
     std::thread([s, prog, ao] { runAnalysis(*s, ao, *prog); }).detach();
     sendJson(res, json::Object{{"ok", true}});
   });

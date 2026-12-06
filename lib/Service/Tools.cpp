@@ -300,6 +300,7 @@ LiftResult liftFor(ToolContext &ctx, const json::Object &a, bool wantText,
     ao.roots = {addr};
     ao.depth = 2;
     ao.skipRoots = true;
+    ao.snapshot = req.snapshot;
     AnalysisProgress prog;
     std::atomic<bool> done{false};
     std::thread watch([&] {

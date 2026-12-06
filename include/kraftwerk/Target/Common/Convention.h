@@ -62,6 +62,7 @@ struct ConventionInfo {
   Convention convention = Convention::None;
   const ArchInfo *arch = nullptr;
   llvm::BitVector calleeSaved; // incl. the stack pointer and memory
+  llvm::BitVector calleeSavedLow64; // low 64 bits preserved (AAPCS64 v8-v15)
   llvm::BitVector returned;    // return-value registers
   llvm::BitVector arguments;   // argument registers
   /// Integer / vector argument registers in order.

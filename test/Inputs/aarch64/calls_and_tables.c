@@ -1,6 +1,17 @@
 #ifdef SHARED_IMP
 extern int ext_target(int);
+extern double ext_time(void);
+extern unsigned ext_rand(unsigned);
 int tail_imp(int x) { return ext_target(x + 1); }
+int fp_across_call(double *out) {
+  if (!out)
+    return -1;
+  double t = ext_time();
+  if (t < 100.0)
+    t += (double)ext_rand((unsigned)(100.0 - t));
+  *out = t;
+  return 0;
+}
 #else
 #include <stdint.h>
 

@@ -510,6 +510,7 @@ input[type='checkbox'] { accent-color: var(--accent); }
   --dv-inactivegroup-visiblepanel-tab-background-color: rgba(17, 12, 28, 0.55);
 }
 [data-theme='starfield'] .modal,
+[data-theme='starfield'] .menu-panel,
 [data-theme='starfield'] select option { background: #1a1326; }
 [data-theme='starfield'] .modal pre { background: #110c1c; }
 @keyframes kw-drift-far { to { transform: translateX(-460px); } }

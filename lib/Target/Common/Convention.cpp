@@ -163,10 +163,12 @@ void initA64(ConventionInfo &info, Convention c) {
     info.calleeSaved.set(i);
   if (c != Convention::AAPCS64)
     return;
-  // x19-x28 and the frame pointer x29. Only the low 64 bits of v8-v15 are
-  // preserved, so the 128-bit state values are not callee-saved.
+  // x19-x28 and the frame pointer x29. Only the low 64 bits of v8-v15 (d8-d15)
+  // are preserved by AAPCS64, tracked separately in calleeSavedLow64.
   for (unsigned r = 19; r <= 29; ++r)
     info.calleeSaved.set(r);
+  for (unsigned r = 8; r <= 15; ++r)
+    info.calleeSavedLow64.set(kV0 + r);
   for (unsigned r = 0; r < 8; ++r) {
     info.arguments.set(r);
     info.intArgs.push_back(r);
@@ -194,6 +196,7 @@ ConventionInfo common::conventionInfo(Convention c, Arch arch) {
   info.arch = &archInfo(arch);
   unsigned n = info.arch->numValues;
   info.calleeSaved.resize(n);
+  info.calleeSavedLow64.resize(n);
   info.returned.resize(n);
   info.arguments.resize(n);
   if (arch == Arch::X86_64 || arch == Arch::X86_32)

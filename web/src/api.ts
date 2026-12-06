@@ -135,7 +135,7 @@ export const api = {
     return rows.map(([addr, intArgs, fpArgs, stackArgs, returnsRax, complete, source, proto, returnsFP]) =>
       ({ addr, intArgs, fpArgs, stackArgs, returnsRax, complete, source, proto, returnsFP }) as Summary);
   },
-  analyze: (abi: string, redo = false) => req<{ ok: boolean }>('POST', '/api/analyze', { abi, redo }),
+  analyze: (abi: string, redo = false, snapshot = false) => req<{ ok: boolean }>('POST', '/api/analyze', { abi, redo, snapshot }),
   analysis: () => req<AnalysisStatus>('GET', '/api/analyze'),
   cancelAnalysis: () => req<{ ok: boolean }>('DELETE', '/api/analyze'),
   recent: () => req<RecentFile[]>('GET', '/api/recent'),

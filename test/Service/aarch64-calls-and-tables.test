@@ -15,3 +15,11 @@
 # RUN: clang --target=aarch64-linux-gnu -O2 -DSHARED_IMP -shared -fPIC -nostdlib -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/aarch64/calls_and_tables.c -o %t.so
 # RUN: kraftwerk-lift %t.so --func=tail_imp --resolve | FileCheck %s --check-prefix=IMP
 # IMP: mach.jump_indirect {{.*}}kraftwerk.import = "ext_target"
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"tail_imp","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=IMPC
+# IMPC-NOT: jump_indirect
+# IMPC: ext_target(
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"fp_across_call","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=FPC
+# FPC-NOT: __builtin_unreachable
+# FPC: ext_time(
+# FPC: ext_rand(
+# FPC: + (double)

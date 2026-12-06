@@ -258,6 +258,7 @@ void service::runAnalysis(Session &session, const AnalysisOptions &opts,
   std::vector<std::thread> pool;
   for (unsigned t = 0; t < threads; ++t)
     pool.emplace_back([&] {
+      BinaryImage::ScopedSnapshot snap(opts.snapshot);
       // Bottom-up along direct calls only: vtable slot functions are not
       // ordered before their callers, so their unions wait for step 3.
       setVtableUnion(false);
@@ -344,6 +345,7 @@ void service::runAnalysis(Session &session, const AnalysisOptions &opts,
          ++round) {
       std::vector<CallSummary> results(todo.size());
       parallelFor(todo.size(), threads, progress.cancel, [&](unsigned k) {
+        BinaryImage::ScopedSnapshot snap(opts.snapshot);
         setVtableUnion(true);
         results[k] = summarizeFunction(*img, g.nodes[todo[k]], opts.convention,
                                        lookup, opts.resolve, &progress.cancel);

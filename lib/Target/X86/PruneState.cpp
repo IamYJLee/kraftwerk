@@ -213,8 +213,10 @@ struct PruneStatePass
     ConventionInfo info = conventionInfo(*conv);
     const unsigned n = arch->numValues;
     llvm::BitVector liveAtReturn = info.calleeSaved;
+    liveAtReturn |= info.calleeSavedLow64;
     liveAtReturn |= info.returned;
     llvm::BitVector liveAtCall = info.calleeSaved;
+    liveAtCall |= info.calleeSavedLow64;
     liveAtCall |= info.arguments;
 
     OpBuilder b(fn.getContext());
@@ -236,9 +238,20 @@ struct PruneStatePass
         undefize(ret, 0, liveAtReturn);
       } else if (auto call = dyn_cast<mach::CallOp>(op)) {
         unsigned first = call.getArgs().getBeginOperandIndex();
-        for (unsigned i = 0; i < n; ++i)
-          if (info.calleeSaved[i] && i != arch->spIdx && i != arch->memIdx)
+        for (unsigned i = 0; i < n; ++i) {
+          if (info.calleeSaved[i] && i != arch->spIdx && i != arch->memIdx) {
             call.getResult(i).replaceAllUsesWith(call.getArgs()[i]);
+          } else if (info.calleeSavedLow64[i]) {
+            SmallVector<mach::SliceOp, 4> lowSlices;
+            for (Operation *u : call.getResult(i).getUsers())
+              if (auto sl = dyn_cast<mach::SliceOp>(u);
+                  sl && sl.getOffset() == 0 &&
+                  sl.getType().getIntOrFloatBitWidth() <= 64)
+                lowSlices.push_back(sl);
+            for (mach::SliceOp sl : lowSlices)
+              sl->setOperand(0, call.getArgs()[i]);
+          }
+        }
         undefize(call, first, liveAtCall);
       } else if (auto jmp = dyn_cast<mach::JumpIndirectOp>(op)) {
         Value t = jmp.getTarget();

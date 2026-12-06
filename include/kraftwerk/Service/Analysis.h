@@ -36,6 +36,8 @@ struct AnalysisOptions {
   /// Keep summaries already in the session.
   bool reuse = true;
   bool resolve = true;
+  /// Optional override for memory snapshot mode during summary lifting.
+  std::optional<bool> snapshot;
   /// Worker threads; 0: hardware concurrency.
   unsigned threads = 0;
 };
