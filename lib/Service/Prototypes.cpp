@@ -283,11 +283,80 @@ static std::optional<Prototype> aeabiPrototype(llvm::StringRef name) {
   return it->second;
 }
 
+/// Common Darwin / libdispatch / Blocks / Objective-C runtime entry points
+/// absent from the bundled glibc and Win64 headers.
+static std::optional<Prototype> darwinPrototype(llvm::StringRef name) {
+  static const std::map<std::string, Prototype> table = [] {
+    std::map<std::string, Prototype> t;
+    CType v{"void", CType::Void, 0, false}, i{"int", CType::Int, 4, false},
+        l{"long", CType::Int, 8, false}, ul{"unsigned long", CType::Int, 8, false},
+        u64{"uint64_t", CType::Int, 8, false},
+        vp{"void *", CType::Int, 8, true},
+        cvp{"const void *", CType::Int, 8, true},
+        cstr{"const char *", CType::Int, 8, true},
+        vpp{"void **", CType::Int, 8, true};
+    auto add = [&](const char *n, CType ret,
+                   std::vector<std::pair<std::string, CType>> ps) {
+      Prototype p;
+      p.name = n;
+      p.ret = ret;
+      p.params = std::move(ps);
+      p.source = "Darwin runtime";
+      t[n] = p;
+    };
+    add("dispatch_main", v, {});
+    add("dispatch_async", v, {{"queue", vp}, {"block", vp}});
+    add("dispatch_sync", v, {{"queue", vp}, {"block", vp}});
+    add("dispatch_barrier_async", v, {{"queue", vp}, {"block", vp}});
+    add("dispatch_barrier_sync", v, {{"queue", vp}, {"block", vp}});
+    add("dispatch_after", v, {{"when", u64}, {"queue", vp}, {"block", vp}});
+    add("dispatch_once", v, {{"predicate", vp}, {"block", vp}});
+    add("dispatch_queue_create", vp, {{"label", cstr}, {"attr", vp}});
+    add("dispatch_get_global_queue", vp, {{"identifier", l}, {"flags", ul}});
+    add("dispatch_semaphore_create", vp, {{"value", l}});
+    add("dispatch_semaphore_wait", l, {{"dsema", vp}, {"timeout", u64}});
+    add("dispatch_semaphore_signal", l, {{"dsema", vp}});
+    add("dispatch_retain", v, {{"object", vp}});
+    add("dispatch_release", v, {{"object", vp}});
+    add("dispatch_time", u64, {{"when", u64}, {"delta", l}});
+    add("_Block_object_assign", v, {{"dst", vp}, {"src", cvp}, {"flags", i}});
+    add("_Block_object_dispose", v, {{"object", cvp}, {"flags", i}});
+    add("_Block_copy", vp, {{"aBlock", cvp}});
+    add("_Block_release", v, {{"aBlock", cvp}});
+    add("objc_retain", vp, {{"obj", vp}});
+    add("objc_release", v, {{"obj", vp}});
+    add("objc_autorelease", vp, {{"obj", vp}});
+    add("objc_autoreleaseReturnValue", vp, {{"obj", vp}});
+    add("objc_retainAutoreleasedReturnValue", vp, {{"obj", vp}});
+    add("objc_claimAutoreleasedReturnValue", vp, {{"obj", vp}});
+    add("objc_autoreleasePoolPush", vp, {});
+    add("objc_autoreleasePoolPop", v, {{"pool", vp}});
+    add("objc_storeStrong", v, {{"location", vpp}, {"obj", vp}});
+    add("objc_destroyWeak", v, {{"location", vpp}});
+    add("objc_loadWeakRetained", vp, {{"location", vpp}});
+    add("objc_initWeak", vp, {{"location", vpp}, {"val", vp}});
+    add("objc_copyWeak", v, {{"to", vpp}, {"from", vpp}});
+    add("objc_moveWeak", v, {{"to", vpp}, {"from", vpp}});
+    return t;
+  }();
+  auto it = table.find(name.str());
+  if (it != table.end())
+    return it->second;
+  if (name.starts_with("_")) {
+    it = table.find(name.drop_front().str());
+    if (it != table.end())
+      return it->second;
+  }
+  return std::nullopt;
+}
+
 std::optional<Prototype> PrototypeDB::function(llvm::StringRef name) const {
   llvm::StringRef plain = plainName(name);
   if (plain.starts_with("__aeabi_"))
     if (auto p = aeabiPrototype(plain))
       return p;
+  if (auto p = darwinPrototype(plain))
+    return p;
   // JNI entry points found in the binary or declared in the app's DEX.
   if (auto p = extraPrototype(plain))
     return p;

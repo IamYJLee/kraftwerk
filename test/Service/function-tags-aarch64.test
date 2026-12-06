@@ -1,0 +1,25 @@
+# AArch64 automatic function feature tag detection (adrp+add tables, mov/movk
+# constants, ARMv8 crypto instructions, structural RC4, svc, cntvct_el0).
+# REQUIRES: aarch64-cross
+# RUN: %clang-a64 %S/../Inputs/tags.c -o %t
+# RUN: kraftwerk-server %t --tool=list_functions --tool-args='{"limit":100}' | FileCheck %s --check-prefix=A64
+# A64-DAG: fn_aes_sbox {{.*}} [aes]
+# A64-DAG: fn_sha256_init {{.*}} [sha256]
+# A64-DAG: fn_sha512_init {{.*}} [sha512]
+# A64-DAG: fn_sha1_init {{.*}} [sha1]
+# A64-DAG: fn_md5_step {{.*}} [md5]
+# A64-DAG: fn_chacha_init {{.*}} [chacha]
+# A64-DAG: fn_rc4_crypt {{.*}} [rc4]
+# A64-DAG: fn_xtea_enc {{.*}} [tea]
+# A64-DAG: fn_crc32_bit {{.*}} [crc32]
+# A64-DAG: fn_timer_check {{.*}} [anti-dbg]
+# A64-DAG: fn_raw_svc {{.*}} [syscall]
+# A64-DAG: fn_plain_math  size={{[0-9]+}} insns={{[0-9]+}}{{$}}
+# A64-DAG: fn_plain_copy  size={{[0-9]+}} insns={{[0-9]+}}{{$}}
+
+# Hardware ARMv8 crypto instructions (aese/aesd -> aes, pmull -> crypto).
+# RUN: %clang-a64 -march=armv8-a+crypto %S/../Inputs/aarch64/crypto.c -o %t.crypto
+# RUN: kraftwerk-server %t.crypto --tool=list_functions --tool-args='{"limit":100}' | FileCheck %s --check-prefix=HW
+# HW-DAG: aes_enc_round {{.*}} [aes]
+# HW-DAG: aes_dec_round {{.*}} [aes]
+# HW-DAG: pmull_pair {{.*}} [crypto]

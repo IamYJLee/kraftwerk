@@ -34,6 +34,7 @@ struct FunctionInfo {
   uint64_t size = 0;          // extent from the recursive-descent walk
   unsigned instructions = 0;
   std::string name;           // user name, symbol or sub_ADDR
+  std::vector<std::string> tags; // detected features (aes, sha256, rc4, vm, ...)
 };
 
 struct StringRefInfo {

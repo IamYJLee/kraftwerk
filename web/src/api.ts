@@ -27,7 +27,7 @@ export interface JobInfo {
   id: string; addr: Hex; name: string; done: boolean; cancelled: boolean;
   stored: boolean; elapsed: number; ok?: boolean; phase?: string;
 }
-export interface FunctionRow { addr: Hex; name: string; size: number; insns: number; demangled?: string }
+export interface FunctionRow { addr: Hex; name: string; size: number; insns: number; demangled?: string; tags?: string[] }
 export interface Insn {
   addr: Hex; len: number; bytes: string; text: string; mnemonic: string;
   kind: 'other' | 'jump' | 'cjump' | 'call' | 'ret' | 'ijump' | 'icall' | 'invalid' | 'trap' | 'data';
@@ -161,8 +161,12 @@ export const api = {
   loader: (args: string, stopAt: string, anyway: boolean) =>
     req<any>('POST', '/api/loader', { args, stopAt, anyway }),
   functions: async () => {
-    const rows = await req<[Hex, string, number, number, string?][]>('GET', '/api/functions');
-    return rows.map(([addr, name, size, insns, demangled]) => ({ addr, name, size, insns, demangled }));
+    const rows = await req<[Hex, string, number, number, string?, string[]?][]>('GET', '/api/functions');
+    return rows.map(([addr, name, size, insns, demangled, tags]) => ({
+      addr, name, size, insns,
+      demangled: demangled || undefined,
+      tags: tags && tags.length ? tags : undefined,
+    }));
   },
   bytes: (addr: bigint, len: number) =>
     req<{ addr: Hex; hex: string }>('GET', `/api/bytes?addr=${hex(addr)}&len=${len}`),

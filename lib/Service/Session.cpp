@@ -748,15 +748,25 @@ void Session::buildFunctions() {
     return;
   auto img = image();
   funcs.clear();
-  for (uint64_t a : img->functions()) {
-    FunctionExtent ext = disasm.walk(*img, a, 5000);
+  std::set<uint64_t> known;
+  std::vector<uint64_t> callWork;
+  auto addFunc = [&](uint64_t a) {
+    if (!known.insert(a).second)
+      return;
+    FunctionExtent ext = disasm.walk(*img, a, 5000, /*detectTags=*/true);
     FunctionInfo f;
     f.addr = a;
     f.size = ext.end - a;
-    f.instructions = ext.instructions.size();
+    f.instructions = unsigned(ext.instructions.size());
     f.name = displayName(a);
+    f.tags = std::move(ext.tags);
     funcs.push_back(std::move(f));
-  }
+    for (uint64_t c : ext.calls)
+      if (img->isExecutable(c) && !known.count(c))
+        callWork.push_back(c);
+  };
+  for (uint64_t a : img->functions())
+    addFunc(a);
   // User-named addresses and functions the user defined (p) that are not
   // known starts count as functions.
   std::set<uint64_t> extra;
@@ -767,33 +777,14 @@ void Session::buildFunctions() {
     extra.insert(userFunctions.begin(), userFunctions.end());
   }
   for (uint64_t a : extra)
-    if (img->isExecutable(a) &&
-        !std::binary_search(img->functions().begin(), img->functions().end(),
-                            a)) {
-      FunctionExtent ext = disasm.walk(*img, a, 5000);
-      funcs.push_back({a, ext.end - a, unsigned(ext.instructions.size()),
-                       displayName(a)});
-    }
+    if (img->isExecutable(a))
+      addFunc(a);
   // Direct call targets are functions too (stripped binaries know only
   // their entry point): closed over the call graph from the known starts.
-  {
-    std::set<uint64_t> known;
-    for (const FunctionInfo &f : funcs)
-      known.insert(f.addr);
-    std::vector<uint64_t> work(known.begin(), known.end());
-    while (!work.empty() && funcs.size() < 500000) {
-      uint64_t a = work.back();
-      work.pop_back();
-      FunctionExtent ext = disasm.walk(*img, a, 5000);
-      for (uint64_t c : ext.calls) {
-        if (!img->isExecutable(c) || !known.insert(c).second)
-          continue;
-        FunctionExtent ce = disasm.walk(*img, c, 5000);
-        funcs.push_back({c, ce.end - c, unsigned(ce.instructions.size()),
-                         displayName(c)});
-        work.push_back(c);
-      }
-    }
+  while (!callWork.empty() && funcs.size() < 500000) {
+    uint64_t c = callWork.back();
+    callWork.pop_back();
+    addFunc(c);
   }
   llvm::sort(funcs, [](auto &x, auto &y) { return x.addr < y.addr; });
   functionsBuilt = true;

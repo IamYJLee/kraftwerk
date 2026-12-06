@@ -2643,8 +2643,14 @@ void addRoutes(httplib::Server &svr) {
       std::string dm = llvm::demangle(f.name);
       json::Array row{hex(f.addr), f.name, int64_t(f.size),
                       int64_t(f.instructions)};
-      if (dm != f.name)
-        row.push_back(dm);
+      if (dm != f.name || !f.tags.empty())
+        row.push_back(dm != f.name ? dm : "");
+      if (!f.tags.empty()) {
+        json::Array tags;
+        for (const std::string &t : f.tags)
+          tags.push_back(t);
+        row.push_back(std::move(tags));
+      }
       arr.push_back(std::move(row));
     }
     sendJson(res, std::move(arr));

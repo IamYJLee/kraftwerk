@@ -4,7 +4,7 @@
 import { useMemo } from 'react';
 import { big, hex, type LiftOptions } from '../api';
 import { asmLanguage, cLanguage, llvmLanguage, mlirLanguage } from '../lang/languages';
-import { cancelLift, liftCurrent, navigate, setLiftOptions, setState, setStatus, useStore, displayName, type State } from '../store';
+import { cancelLift, liftCurrent, navigate, openFunction, setLiftOptions, setState, setStatus, useStore, displayName, type State } from '../store';
 import { CodeView, type LineBadge } from './CodeView';
 import { bubbleKind, bubbleTitle, openCveDiff } from './CveBubble';
 
@@ -62,8 +62,27 @@ export function OutputPane() {
   const cursor = useStore((s) => s.cursor);
   const func = useStore((s) => s.func);
   const session = useStore((s) => s.session);
+  const functions = useStore((s) => s.functions);
+  const names = useStore((s) => s.names);
   const cveMarks = useStore((s) => s.cveMarks);
   const cveId = useStore((s) => s.cve?.id ?? 'CVE');
+  const funcLinks = useMemo(() => {
+    const m = new Map<string, bigint>();
+    const addName = (raw: string, addr: bigint) => {
+      if (!raw) return;
+      m.set(raw, addr);
+      const short = raw.includes('!') ? raw.slice(raw.lastIndexOf('!') + 1) : raw;
+      const clean = short.replace(/[^A-Za-z0-9_]/g, '_');
+      if (clean) {
+        if (!m.has(clean)) m.set(clean, addr);
+        if (!m.has('__imp_' + clean)) m.set('__imp_' + clean, addr);
+        if (clean.startsWith('_') && !m.has(clean.slice(1))) m.set(clean.slice(1), addr);
+      }
+    };
+    for (const f of functions) addName(f.name, big(f.addr));
+    for (const [addr, name] of names) addName(name, addr);
+    return m;
+  }, [functions, names]);
   const viewAddrs = (() => {
     const rr = lift?.result;
     if (!rr) return undefined;
@@ -163,6 +182,10 @@ export function OutputPane() {
         <CodeView text={v.text} addrs={v.addrs} language={lang}
                   highlight={cursor !== null ? hex(cursor) : null}
                   onAddrClick={(a) => navigate(big(a), false)}
+                  funcLinks={tab === 'c' ? funcLinks : undefined}
+                  currentFuncAddr={lift?.addr}
+                  localVars={tab === 'c' ? r.pseudoC?.variables : undefined}
+                  onFuncClick={tab === 'c' ? (a) => openFunction(a) : undefined}
                   lineBadges={cveBadges}
                   onRenameWord={tab === 'c' && lift ? (word) => {
                     // Only parameters and locals: not keywords, types,
@@ -191,7 +214,7 @@ export function OutputPane() {
       </div>
       <div className="pane-body">{body}</div>
       <div className="pane-header" style={{ borderTop: '1px solid var(--border)', borderBottom: 'none', color: 'var(--fg-dim)', fontSize: 11.5 }}>
-        Double-click or Alt+click a line (or click its address) to jump there · Ctrl+F searches
+        Click a function to jump · Double-click or Alt+click a line (or click its address) to sync disassembly · Ctrl+F searches
       </div>
     </div>
   );

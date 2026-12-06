@@ -329,9 +329,10 @@ std::vector<Tool> makeTools() {
 
   t.push_back({"list_functions",
                "List known functions (address, name, size in bytes, "
-               "instruction count). Optional case-insensitive substring "
-               "filter on the name.",
-               schema({{"filter", prop("string", "substring of the name")},
+               "instruction count, and any detected feature tags such as "
+               "aes, sha256, rc4, vm, obf, simd, syscall). Optional "
+               "case-insensitive substring filter on the name or tags.",
+               schema({{"filter", prop("string", "substring of the name or tag")},
                        {"offset", prop("integer", "skip this many")},
                        {"limit", prop("integer", "at most this many (default 50)")}}),
                [](ToolContext &ctx, const json::Object &a) {
@@ -343,9 +344,26 @@ std::vector<Tool> makeTools() {
                  auto fs = ctx.session.functions();
                  x86::Convention conv = ctx.session.defaultConvention();
                  auto sums = ctx.session.summaries(conv);
+                 auto matchesFilter = [&](const FunctionInfo &f) {
+                   if (filter.empty())
+                     return true;
+                   if (llvm::StringRef(f.name).lower().find(filter) !=
+                       std::string::npos)
+                     return true;
+                   for (const std::string &tag : f.tags) {
+                     if (tag.find(filter) != std::string::npos)
+                       return true;
+                     if (filter == "crypto" &&
+                         (tag == "aes" || tag == "sha256" || tag == "sha512" ||
+                          tag == "sha1" || tag == "sha3" || tag == "md5" ||
+                          tag == "chacha" || tag == "rc4" || tag == "tea" ||
+                          tag == "crc32"))
+                       return true;
+                   }
+                   return false;
+                 };
                  for (const FunctionInfo &f : fs) {
-                   if (!filter.empty() &&
-                       llvm::StringRef(f.name).lower().find(filter) == std::string::npos)
+                   if (!matchesFilter(f))
                      continue;
                    if (seen++ < off || shown >= lim)
                      continue;
@@ -356,6 +374,15 @@ std::vector<Tool> makeTools() {
                    if (it != sums.end())
                      os << "  " << it->second.prototype(conv)
                         << (it->second.complete ? "" : " ?");
+                   if (!f.tags.empty()) {
+                     os << "  [";
+                     for (size_t i = 0; i < f.tags.size(); ++i) {
+                       if (i)
+                         os << ",";
+                       os << f.tags[i];
+                     }
+                     os << "]";
+                   }
                    os << "\n";
                  }
                  os << "; " << shown << " shown of " << seen << " matching ("

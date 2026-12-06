@@ -116,12 +116,92 @@ function badgeGutter(lineAddrs: string[], badges: Map<string, LineBadge>): Exten
   });
 }
 
+function funcLinkDecorations(
+  funcLinks: Map<string, bigint>,
+  currentFuncAddr?: bigint,
+  localVars?: Set<string>,
+): Extension {
+  return EditorView.decorations.compute([], (state) => {
+    const b = new RangeSetBuilder<Decoration>();
+    for (let ln = 1; ln <= state.doc.lines; ++ln) {
+      const line = state.doc.line(ln);
+      const t = line.text;
+      if (t.startsWith('#')) continue;
+      // Scan code portion of the line, skipping // comments and string/char literals.
+      let i = 0;
+      const n = t.length;
+      while (i < n) {
+        const ch = t[i];
+        if (ch === '/' && t[i + 1] === '/') break;
+        if (ch === '"' || ch === "'") {
+          const q = ch;
+          ++i;
+          while (i < n && t[i] !== q) {
+            if (t[i] === '\\') ++i;
+            ++i;
+          }
+          ++i;
+          continue;
+        }
+        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch === '_') {
+          const start = i;
+          while (i < n && ((t[i] >= 'A' && t[i] <= 'Z') || (t[i] >= 'a' && t[i] <= 'z') ||
+                           (t[i] >= '0' && t[i] <= '9') || t[i] === '_'))
+            ++i;
+          const id = t.slice(start, i);
+          if (localVars?.has(id)) continue;
+          let addr = funcLinks.get(id);
+          if (addr === undefined) {
+            const sub = /^sub_([0-9a-fA-F]+)$/.exec(id);
+            if (sub) {
+              try { addr = BigInt('0x' + sub[1]); } catch { /* ignore */ }
+            }
+          }
+          if (addr === undefined) continue;
+          // Skip the function's own top-level definition header (unindented line).
+          if (currentFuncAddr !== undefined && addr === currentFuncAddr && !/^\s/.test(t))
+            continue;
+          // Require call syntax `id(` or an unambiguous symbol (`sub_...`, `__imp_...`, or non-indented-less ref).
+          let j = i;
+          while (j < n && (t[j] === ' ' || t[j] === '\t')) ++j;
+          const isCall = t[j] === '(';
+          const isExplicitFunc = /^sub_[0-9a-fA-F]+$/.test(id) || id.startsWith('__imp_');
+          if (!isCall && !isExplicitFunc) continue;
+          const hexAddr = '0x' + addr.toString(16);
+          b.add(
+            line.from + start,
+            line.from + i,
+            Decoration.mark({
+              class: 'cm-func-link',
+              attributes: {
+                'data-func-addr': hexAddr,
+                title: `${id} (${hexAddr}) — click to jump`,
+              },
+            }),
+          );
+          continue;
+        }
+        ++i;
+      }
+    }
+    return b.finish();
+  });
+}
+
 export interface CodeViewProps {
   text: string;
   addrs?: string[];
   language: Extension;
   highlight?: string | null;     // hex address
   onAddrClick?: (hex: string) => void;
+  /** Map of function identifier -> address; matching calls become clickable links. */
+  funcLinks?: Map<string, bigint>;
+  /** Address of the currently displayed function (skips its own header line). */
+  currentFuncAddr?: bigint;
+  /** Parameter / local variable names of the current function (never linked). */
+  localVars?: string[];
+  /** Jump to a clicked function link. */
+  onFuncClick?: (addr: bigint) => void;
   showLineNumbers?: boolean;
   marks?: TextMark[];
   /** Bubbles in a gutter next to the lines, by normalized hex address. */
@@ -135,11 +215,13 @@ export interface CodeViewProps {
   onCursorLine?: (line: number) => void;
 }
 
-export function CodeView({ text, addrs, language, highlight, onAddrClick, showLineNumbers = true, marks, lineBadges, onRenameWord, scrollToLine, onCursorLine }: CodeViewProps) {
+export function CodeView({ text, addrs, language, highlight, onAddrClick, funcLinks, currentFuncAddr, localVars, onFuncClick, showLineNumbers = true, marks, lineBadges, onRenameWord, scrollToLine, onCursorLine }: CodeViewProps) {
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
   const clickRef = useRef(onAddrClick);
   clickRef.current = onAddrClick;
+  const funcClickRef = useRef(onFuncClick);
+  funcClickRef.current = onFuncClick;
   const renameRef = useRef(onRenameWord);
   renameRef.current = onRenameWord;
   const cursorRef = useRef(onCursorLine);
@@ -184,12 +266,25 @@ export function CodeView({ text, addrs, language, highlight, onAddrClick, showLi
       EditorView.domEventHandlers({
         mousedown(e, v) {
           if (e.button !== 0 || e.detail < 1) return false;
+          if ((e.target as HTMLElement | null)?.closest('.cm-func-link') && e.detail === 1 && !e.altKey)
+            return false;
           const pos = v.posAtCoords({ x: e.clientX, y: e.clientY });
           if (pos == null) return false;
           const line = v.state.doc.lineAt(pos).number;
           const a = addrRef.current[line - 1];
           if (a && clickRef.current && (e.detail >= 2 || e.altKey)) clickRef.current(a);
           return false;
+        },
+        click(e, v) {
+          if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return false;
+          if (v.state.selection.main.from !== v.state.selection.main.to) return false;
+          const el = (e.target as HTMLElement | null)?.closest('.cm-func-link') as HTMLElement | null;
+          const a = el?.getAttribute('data-func-addr');
+          if (!a || !funcClickRef.current) return false;
+          e.preventDefault();
+          e.stopPropagation();
+          try { funcClickRef.current(BigInt(a)); } catch { /* ignore */ }
+          return true;
         },
       }),
     ];
@@ -215,6 +310,7 @@ export function CodeView({ text, addrs, language, highlight, onAddrClick, showLi
       }));
     }
     if (marks?.length) exts.push(markDecorations(marks));
+    if (funcLinks?.size) exts.push(funcLinkDecorations(funcLinks, currentFuncAddr, localVars ? new Set(localVars) : undefined));
     if (lineBadges?.size && lineAddrs.length) exts.push(badgeGutter(lineAddrs, lineBadges));
     exts.push(foldGutter());
     const v = new EditorView({ state: EditorState.create({ doc: text, extensions: exts }), parent: host.current });
@@ -222,7 +318,7 @@ export function CodeView({ text, addrs, language, highlight, onAddrClick, showLi
     if (highlight) v.dispatch({ effects: setHighlight.of(highlight) });
     return () => { v.destroy(); view.current = null; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [text, addrs, language, showLineNumbers, marks, lineBadges]);
+  }, [text, addrs, language, showLineNumbers, marks, lineBadges, funcLinks, currentFuncAddr, localVars]);
 
   useEffect(() => {
     const v = view.current;

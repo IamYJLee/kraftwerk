@@ -1,0 +1,31 @@
+# Automatic function feature tag detection (crypto algorithms, VM, SIMD,
+# syscall, anti-dbg) and tag-aware filtering in list_functions.
+# RUN: clang -O2 -fno-stack-protector -shared %S/../Inputs/tags.c -o %t.so
+# RUN: kraftwerk-server %t.so --tool=list_functions --tool-args='{"limit":100}' | FileCheck %s --check-prefix=X64
+# X64-DAG: fn_aes_sbox {{.*}} [aes]
+# X64-DAG: fn_sha256_init {{.*}} [sha256]
+# X64-DAG: fn_sha512_init {{.*}} [sha512]
+# X64-DAG: fn_sha1_init {{.*}} [sha1]
+# X64-DAG: fn_md5_step {{.*}} [md5]
+# X64-DAG: fn_chacha_init {{.*}} [chacha]
+# X64-DAG: fn_rc4_crypt {{.*}} [rc4]
+# X64-DAG: fn_xtea_enc {{.*}} [tea]
+# X64-DAG: fn_crc32_bit {{.*}} [crc32]
+# X64-DAG: fn_rdtsc_check {{.*}} [anti-dbg]
+# X64-DAG: fn_raw_syscall {{.*}} [syscall]
+# X64-DAG: fn_plain_math  size={{[0-9]+}} insns={{[0-9]+}}{{$}}
+# X64-DAG: fn_plain_copy  size={{[0-9]+}} insns={{[0-9]+}}{{$}}
+
+# Filtering by "crypto" matches all crypto-family tags.
+# RUN: kraftwerk-server %t.so --tool=list_functions --tool-args='{"filter":"crypto","limit":100}' | FileCheck %s --check-prefix=CRYPTO
+# CRYPTO-DAG: fn_aes_sbox
+# CRYPTO-DAG: fn_sha256_init
+# CRYPTO-DAG: fn_rc4_crypt
+# CRYPTO-NOT: fn_plain_math
+# CRYPTO-NOT: fn_raw_syscall
+
+# VM interpreter detection (switch-loop bytecode VM).
+# RUN: clang -O2 -fno-stack-protector -shared %S/../Inputs/vm/vm.c -o %t.vm.so
+# RUN: kraftwerk-server %t.vm.so --tool=list_functions --tool-args='{"filter":"vm","limit":100}' | FileCheck %s --check-prefix=VM
+# VM-DAG: vm_run {{.*}} [vm]
+# VM-DAG: vm_run_keyed {{.*}} [vm]

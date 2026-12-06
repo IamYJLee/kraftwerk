@@ -50,6 +50,7 @@ struct FunctionExtent {
   std::set<uint64_t> instructions;  // addresses reached from the entry
   std::set<uint64_t> calls;         // direct call targets
   std::set<uint64_t> tailCalls;     // jumps to other known function starts
+  std::vector<std::string> tags;    // detected feature tags (aes, sha256, vm, ...)
   bool truncated = false;           // stopped at the instruction cap
 };
 
@@ -66,9 +67,11 @@ public:
                            unsigned count) const;
   /// Instructions reachable from `entry` through fall-through and direct
   /// jumps (calls are not followed, indirect jumps end a path, and jumps to
-  /// other known function starts are tail calls).
+  /// other known function starts are tail calls). When `detectTags` is true,
+  /// populates `tags` with detected crypto/VM/obfuscation/system features.
   FunctionExtent walk(const BinaryImage &image, uint64_t entry,
-                      unsigned maxInstructions = 20000) const;
+                      unsigned maxInstructions = 20000,
+                      bool detectTags = false) const;
 
 private:
   ZydisDecoder dec, dec32;
