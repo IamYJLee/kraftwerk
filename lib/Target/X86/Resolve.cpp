@@ -281,6 +281,7 @@ private:
   const BinaryImage &image;
   llvm::DenseSet<Value> active; // block arguments being evaluated
   llvm::DenseMap<std::pair<Value, Block *>, ConstantRange> memo;
+  llvm::DenseMap<Value, ChainWrites> writesMemo;
 
   /// Conditions on the single-predecessor edges from `at` up the chain.
   ConstantRange refine(ConstantRange r, Value v, Block *at) {
@@ -429,13 +430,17 @@ private:
         (r.getUnsignedMax() - r.getUnsignedMin()).ugt(4096))
       return full;
     ConstantRange out = ConstantRange::getEmpty(w);
-    std::optional<ChainWrites> writes;
-    if (image.isSnapshot())
-      writes = writesOn(ld.getMem());
+    const ChainWrites *writes = nullptr;
+    if (image.isSnapshot()) {
+      auto [it, ins] = writesMemo.try_emplace(ld.getMem());
+      if (ins)
+        it->second = writesOn(ld.getMem());
+      writes = &it->second;
+    }
     for (uint64_t i = r.getUnsignedMin().getZExtValue();
          i <= r.getUnsignedMax().getZExtValue(); ++i) {
       ArrayRef<uint8_t> bytes = imageBytes(
-          image, writes ? &*writes : nullptr,
+          image, writes,
           uint64_t(a.c) + i * uint64_t(a.terms[0].second), w / 8);
       if (bytes.empty())
         return full;
@@ -683,13 +688,31 @@ private:
   int spIdx = -1;
   llvm::DenseMap<Value, SmallVector<Value, 4>> stackSrc;
   llvm::DenseSet<Value> approxLoads, approxKnown;
+  llvm::DenseMap<Value, std::optional<int64_t>> spOffsetMemo;
+  llvm::DenseMap<Value, std::pair<bool, std::optional<SmallVector<Value, 4>>>>
+      stackSourcesMemo;
+  llvm::DenseMap<Value, ChainWrites> writesMemo;
+
+  const ChainWrites &writesFor(Value mem) {
+    auto [it, ins] = writesMemo.try_emplace(mem);
+    if (ins)
+      it->second = writesOn(mem);
+    return it->second;
+  }
 
   /// Entry sp + offset, through additions of constants and merges that
   /// agree (back edges that bring the merged value around do not count).
   std::optional<int64_t> spOffset(Value a) {
+    if (!trace) {
+      if (auto it = spOffsetMemo.find(a); it != spOffsetMemo.end())
+        return it->second;
+    }
     llvm::DenseSet<Value> visiting;
     bool cycle = false;
-    return spOffsetRec(a, visiting, cycle);
+    auto res = spOffsetRec(a, visiting, cycle);
+    if (!trace)
+      spOffsetMemo[a] = res;
+    return res;
   }
   std::optional<int64_t> spOffsetRec(Value a, llvm::DenseSet<Value> &visiting,
                                      bool &cycle) {
@@ -761,6 +784,24 @@ private:
   /// derived from sp are passed (`assumed`).
   std::optional<SmallVector<Value, 4>> stackSources(mach::LoadOp ld,
                                                     bool &assumed) {
+    if (!trace) {
+      if (auto it = stackSourcesMemo.find(ld.getResult());
+          it != stackSourcesMemo.end()) {
+        if (it->second.first)
+          assumed = true;
+        return it->second.second;
+      }
+    }
+    bool localAssumed = false;
+    auto cacheAndReturn =
+        [&](std::optional<SmallVector<Value, 4>> r)
+        -> std::optional<SmallVector<Value, 4>> {
+      if (localAssumed)
+        assumed = true;
+      if (!trace)
+        stackSourcesMemo[ld.getResult()] = {localAssumed, r};
+      return r;
+    };
     auto why = [&](const char *r, Operation *at = nullptr) {
       if (trace) {
         llvm::errs() << "    stack slot: " << r;
@@ -771,7 +812,7 @@ private:
           llvm::errs() << " (" << at->getName().getStringRef() << ")";
         llvm::errs() << "\n";
       }
-      return std::nullopt;
+      return cacheAndReturn(std::nullopt);
     };
     auto c = spOffset(ld.getAddr());
     if (!c)
@@ -793,18 +834,40 @@ private:
         for (auto it = blk->pred_begin(); it != blk->pred_end(); ++it) {
           auto br = dyn_cast<BranchOpInterface>((*it)->getTerminator());
           if (!br)
-            return std::nullopt;
+            return cacheAndReturn(std::nullopt);
           Value in = br.getSuccessorOperands(it.getSuccessorIndex())
                          [arg.getArgNumber()];
           if (!in)
-            return std::nullopt;
+            return cacheAndReturn(std::nullopt);
           work.push_back(in);
         }
         continue;
       }
+      if (auto call = m.getDefiningOp<mach::CallOp>()) {
+        // A callee's own frame lies below its sp; slots above sp + 64 are
+        // outside its stack-argument area unless their address escaped.
+        // Mark `assumed` (like an unknown-address store below) so any
+        // resolved switch keeps its default fallback.
+        if (spIdx >= 0 && unsigned(spIdx) < call.getArgs().size()) {
+          if (auto callSp = spOffset(call.getArgs()[spIdx]);
+              callSp && *c >= *callSp + 64) {
+            bool pushed = false;
+            for (Value v : call.getArgs())
+              if (isa<mach::MemType>(v.getType())) {
+                localAssumed = true;
+                work.push_back(v);
+                pushed = true;
+                break;
+              }
+            if (pushed)
+              continue;
+          }
+        }
+        return why("memory from", call);
+      }
       auto st = m.getDefiningOp<mach::StoreOp>();
       if (!st)
-        return why("memory from", m.getDefiningOp()); // a call, ...
+        return why("memory from", m.getDefiningOp()); // a syscall, ...
       unsigned sw = st.getValue().getType().getIntOrFloatBitWidth() / 8;
       if (auto o = spOffset(st.getAddr())) {
         if (*o == *c && sw == w) {
@@ -818,12 +881,12 @@ private:
         }
         return why("partly overlapping store", st);
       }
-      assumed = true;
+      localAssumed = true;
       work.push_back(st.getMem());
     }
     if (out.empty())
-      return std::nullopt;
-    return out;
+      return cacheAndReturn(std::nullopt);
+    return cacheAndReturn(std::move(out));
   }
   llvm::DenseSet<Value> unknownLeaf; // partial mode: contributes nothing
   llvm::DenseSet<Value> boolLeaf;    // i1 leaf: exact domain {0, 1}
@@ -1032,12 +1095,11 @@ public:
             add(out, k);
         return out.size() <= maxValues;
       }
-      std::optional<ChainWrites> writes;
-      if (image.isSnapshot())
-        writes = writesOn(ld.getMem());
+      const ChainWrites *writes =
+          image.isSnapshot() ? &writesFor(ld.getMem()) : nullptr;
       for (const APInt &a : get(ld.getAddr())) {
-        ArrayRef<uint8_t> bytes = imageBytes(
-            image, writes ? &*writes : nullptr, a.getZExtValue(), w / 8);
+        ArrayRef<uint8_t> bytes =
+            imageBytes(image, writes, a.getZExtValue(), w / 8);
         if ((bytes.size() != w / 8 || w % 8) && partial)
           continue;
         if (bytes.size() != w / 8 || w % 8)
@@ -2299,6 +2361,10 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
       return failure();
     auto tSimplify = std::chrono::steady_clock::now();
     PassManager pm(ctx);
+    // Intermediate resolution passes run on a throwaway scratch module; skip
+    // per-pass verifier dominance walks here (the final lifted module is
+    // still verified).
+    pm.enableVerifier(false);
     if (getenv("KRAFTWERK_RESOLVE_TIMING"))
       pm.enableTiming();
     addSimplify(pm, image, resolve.stack, resolve.mbaPass,

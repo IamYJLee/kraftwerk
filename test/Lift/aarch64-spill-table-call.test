@@ -1,0 +1,10 @@
+# ValueSets::stackSources walks past mach.call for stack slots strictly above
+# call.sp + 64, resolving jump tables whose base was spilled across a call even
+# without ABI stack promotion (and verified against Unicorn).
+# REQUIRES: aarch64-cross
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-e,0 %S/../Inputs/aarch64/spill-table-call.s -o %t
+# RUN: kraftwerk-lift %t --func=spill_dispatch --resolve --resolve-stats 2>&1 >/dev/null | FileCheck %s --check-prefix=STATS
+# STATS: spill_dispatch: {{[0-9]+}} iterations, 1 jump tables
+# RUN: kraftwerk-difftest %t --resolve --trials=100 --func=spill_dispatch:any | FileCheck %s --check-prefix=DIFF
+# DIFF-NOT: FAIL
+# DIFF: PASS spill_dispatch

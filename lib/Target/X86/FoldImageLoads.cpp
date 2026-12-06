@@ -1001,6 +1001,7 @@ struct FoldImageLoadsPass
 
   void runOnOperation() override {
     DenseMap<Operation *, x86::ChainWrites> writeCache;
+    DenseMap<Value, x86::ChainWrites> memWriteCache;
     std::map<BiasScanKey, UniqueBiasedHit> biasCache;
     // Apple AArch64 stack-probe helper (`___chkstk_darwin`): probes stack pages
     // and preserves every register and live memory by ABI.
@@ -1032,8 +1033,10 @@ struct FoldImageLoadsPass
           uint64_t a = addr.getZExtValue();
           ArrayRef<uint8_t> bytes = image.readOnlyBytes(a, w / 8);
           if (bytes.empty() && image.isSnapshot()) {
-            x86::ChainWrites writes = x86::writesOn(ld.getMem());
-            bytes = x86::imageBytes(image, &writes, a, w / 8);
+            auto [it, ins] = memWriteCache.try_emplace(ld.getMem());
+            if (ins)
+              it->second = x86::writesOn(ld.getMem());
+            bytes = x86::imageBytes(image, &it->second, a, w / 8);
           }
           if (bytes.empty())
             continue;
