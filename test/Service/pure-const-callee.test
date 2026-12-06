@@ -12,3 +12,6 @@
 # DIAG: mba: constant-returning pure callee 0x{{[0-9a-f]+}} -> 0x2 (i64)
 # RUN: kraftwerk-lift %t --func=mask_table --resolve --resolve-stats --abi=aapcs64 2>&1 >/dev/null | FileCheck %s --check-prefix=MASK
 # MASK: mask_table: {{[0-9]+}} iterations, 1 jump tables, 0 constant targets, 0 constant branches (0 proven opaque predicates, 0 revoked), 0 unresolved jumps
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"mask_table","view":"c","resolve":true,"mba":true}' | FileCheck %s --check-prefix=MASKC
+# MASKC-NOT: *(uint64_t *)
+# MASKC: return (x0 & 0xffffffff) == 0 ? x0 | 0x99 : x0 + 11;

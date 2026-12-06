@@ -586,6 +586,146 @@ static bool tryFoldByteOpaqueConst(const BinaryImage &image, Operation *rootOp,
   return true;
 }
 
+/// If `v` has an exact 2-value domain `{v0, v1}` (an `i1`, a 1-bit mask
+/// `x & (1 << k)`, or a sign-bit shift `x >>> (w-1)` / `x >>s (w-1)`), return
+/// `{v0, v1}` with `v0 == 0` and `v1 != 0`.
+static std::optional<std::pair<uint64_t, uint64_t>> binaryLeafDomain(Value v) {
+  if (!isInt64OrLess(v.getType()))
+    return std::nullopt;
+  unsigned w = v.getType().getIntOrFloatBitWidth();
+  if (w == 1)
+    return std::make_pair(uint64_t(0), uint64_t(1));
+  if (auto an = v.getDefiningOp<arith::AndIOp>()) {
+    APInt k;
+    if ((matchPattern(an.getRhs(), m_ConstantInt(&k)) ||
+         matchPattern(an.getLhs(), m_ConstantInt(&k))) &&
+        k.getActiveBits() <= 64 && k.popcount() == 1)
+      return std::make_pair(uint64_t(0), k.getZExtValue());
+  }
+  if (auto sh = v.getDefiningOp<arith::ShRUIOp>()) {
+    APInt amt;
+    if (matchPattern(sh.getRhs(), m_ConstantInt(&amt)) && amt == w - 1)
+      return std::make_pair(uint64_t(0), uint64_t(1));
+  }
+  if (auto sh = v.getDefiningOp<arith::ShRSIOp>()) {
+    APInt amt;
+    if (matchPattern(sh.getRhs(), m_ConstantInt(&amt)) && amt == w - 1)
+      return std::make_pair(uint64_t(0), maskBits(~uint64_t(0), w));
+  }
+  return std::nullopt;
+}
+
+/// Fold a read-only `mach.load` whose address depends on a single 2-valued
+/// expression `b` (`i1`, `select`, `x & (1 << k)`, or sign-bit shift):
+///   `load(addr(b))` -> `val0 == val1 ? const(val0) : select(b != 0, val1, val0)`
+/// This collapses 2-way read-only pointer-table dispatches into plain `select`
+/// / `if` branches in both MLIR and Pseudo C.
+static bool tryFoldBinarySelectLoad(
+    const BinaryImage &image, mach::LoadOp root,
+    DenseMap<Operation *, x86::ChainWrites> &writeCache) {
+  Type resTy = root.getType();
+  if (!isa<IntegerType>(resTy))
+    return false;
+  unsigned rw = resTy.getIntOrFloatBitWidth();
+  if (rw != 8 && rw != 16 && rw != 32 && rw != 64)
+    return false;
+
+  constexpr unsigned kMaxOps = 64;
+  Value leaf;
+  uint64_t leafV0 = 0, leafV1 = 0;
+  SmallVector<Operation *> order;
+  DenseSet<Value> visited, inStack;
+
+  std::function<bool(Value)> dfs = [&](Value v) -> bool {
+    if (!isInt64OrLess(v.getType()))
+      return false;
+    APInt c;
+    if (matchPattern(v, m_ConstantInt(&c)))
+      return c.getActiveBits() <= 64;
+    if (v == leaf)
+      return true;
+    if (visited.count(v))
+      return true;
+    if (inStack.count(v) || order.size() >= kMaxOps)
+      return false;
+
+    if (v != root.getResult()) {
+      if (auto dom = binaryLeafDomain(v)) {
+        if (!leaf) {
+          leaf = v;
+          leafV0 = dom->first;
+          leafV1 = dom->second;
+          return true;
+        }
+        return false; // more than one binary leaf
+      }
+    }
+
+    Operation *op = v.getDefiningOp();
+    if (!op)
+      return false;
+
+    inStack.insert(v);
+    if (auto ld = dyn_cast<mach::LoadOp>(op)) {
+      unsigned lw = ld.getType().getIntOrFloatBitWidth();
+      if (lw != 8 && lw != 16 && lw != 32 && lw != 64)
+        return false;
+      if (!dfs(ld.getAddr()))
+        return false;
+    } else if (auto sel = dyn_cast<arith::SelectOp>(op)) {
+      if (!dfs(sel.getCondition()) || !dfs(sel.getTrueValue()) ||
+          !dfs(sel.getFalseValue()))
+        return false;
+    } else if (isa<mach::SliceOp, mach::InsertOp, arith::ExtUIOp, arith::ExtSIOp,
+                   arith::TruncIOp, arith::AddIOp, arith::SubIOp, arith::MulIOp,
+                   arith::AndIOp, arith::OrIOp, arith::XOrIOp, arith::ShLIOp,
+                   arith::ShRUIOp, arith::ShRSIOp>(op)) {
+      for (Value o : op->getOperands())
+        if (!dfs(o))
+          return false;
+    } else {
+      return false;
+    }
+    inStack.erase(v);
+    visited.insert(v);
+    order.push_back(op);
+    return true;
+  };
+
+  if (!dfs(root.getResult()) || !leaf)
+    return false;
+
+  auto val0 = evalByteTableSlice(image, order, leaf, leafV0, writeCache);
+  auto val1 = evalByteTableSlice(image, order, leaf, leafV1, writeCache);
+  if (!val0 || !val1)
+    return false;
+
+  OpBuilder b(root);
+  Location loc = root.getLoc();
+  if (*val0 == *val1) {
+    Value c = arith::ConstantOp::create(b, loc, resTy,
+                                        b.getIntegerAttr(resTy, APInt(rw, *val0)));
+    root.getResult().replaceAllUsesWith(c);
+    root.erase();
+    return true;
+  }
+
+  Value cond = leaf;
+  if (!cond.getType().isInteger(1)) {
+    Value zero = arith::ConstantOp::create(
+        b, loc, cond.getType(), b.getIntegerAttr(cond.getType(), 0));
+    cond = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::ne, cond, zero);
+  }
+  Value c0 = arith::ConstantOp::create(b, loc, resTy,
+                                       b.getIntegerAttr(resTy, APInt(rw, *val0)));
+  Value c1 = arith::ConstantOp::create(b, loc, resTy,
+                                       b.getIntegerAttr(resTy, APInt(rw, *val1)));
+  Value sel = arith::SelectOp::create(b, loc, cond, c1, c0);
+  root.getResult().replaceAllUsesWith(sel);
+  root.erase();
+  return true;
+}
+
 struct FoldImageLoadsPass
     : PassWrapper<FoldImageLoadsPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FoldImageLoadsPass)
@@ -631,7 +771,8 @@ struct FoldImageLoadsPass
           changed = true;
           continue;
         }
-        if (tryFoldByteTableLoad(image, ld, writeCache))
+        if (tryFoldBinarySelectLoad(image, ld, writeCache) ||
+            tryFoldByteTableLoad(image, ld, writeCache))
           changed = true;
       }
       // Also fold 8-bit reconvergent XOR/table cancellations (`(x ^ (x ^ k)) & 0xff -> k`)
