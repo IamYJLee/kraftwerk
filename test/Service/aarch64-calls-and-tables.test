@@ -1,0 +1,17 @@
+# Regression tests for AArch64 lifting & deobfuscation:
+# 1. Branchless cset + ori + read-only table indirect jump (ValueSets i1 {0, 1}).
+# 2. Shared-cleanup chained calls whose results LLVM -O2 merges via struct phi
+#    (rewriteStateCalls scalarizes state phis back to clean C calls).
+# 3. AArch64 adrp + add + ldr + br PLT/import thunk tagged with kraftwerk.import.
+# REQUIRES: aarch64-cross
+# RUN: %clang-a64 %S/../Inputs/aarch64/calls_and_tables.c -o %t
+# RUN: kraftwerk-lift %t --func=cset_table --resolve --resolve-stats --abi=aapcs64 2>&1 >/dev/null | FileCheck %s --check-prefix=TBL
+# TBL: cset_table: {{[0-9]+}} iterations, 1 jump tables, 0 constant targets, 0 constant branches (0 proven opaque predicates, 0 revoked), 0 unresolved jumps
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"build_chain","view":"c"}' | FileCheck %s --check-prefix=C
+# C-NOT: UNSUPPORTED
+# C-NOT: __kraftwerk_call
+# C: alloc_node(
+# C: free_chain(
+# RUN: clang --target=aarch64-linux-gnu -O2 -DSHARED_IMP -shared -fPIC -nostdlib -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/aarch64/calls_and_tables.c -o %t.so
+# RUN: kraftwerk-lift %t.so --func=tail_imp --resolve | FileCheck %s --check-prefix=IMP
+# IMP: mach.jump_indirect {{.*}}kraftwerk.import = "ext_target"

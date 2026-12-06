@@ -2652,6 +2652,106 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
           if (callee->getName().starts_with("__kraftwerk_call.") &&
               c->arg_size() == kNumStateValues + 1)
             calls.push_back(c);
+  // LLVM -O2 can sink extractvalue past a struct-typed phi or select that
+  // merges multiple __kraftwerk_call results (e.g. a shared cleanup block).
+  // Splitting those back into per-field phis/selects leaves each call with
+  // direct extractvalue users so the loop below can rewrite it.
+  llvm::SmallPtrSet<llvm::Type *, 4> stateStructTys;
+  for (llvm::CallInst *c : calls)
+    if (c->getType()->isStructTy())
+      stateStructTys.insert(c->getType());
+  auto isSingleExtract = [](llvm::User *u) {
+    auto *ev = llvm::dyn_cast<llvm::ExtractValueInst>(u);
+    return ev && ev->getNumIndices() == 1;
+  };
+  bool splitChanged = !stateStructTys.empty();
+  while (splitChanged) {
+    splitChanged = false;
+    for (llvm::Function &f : m) {
+      if (f.isDeclaration())
+        continue;
+      std::vector<llvm::Instruction *> work;
+      for (llvm::Instruction &i : llvm::instructions(f)) {
+        if (!stateStructTys.count(i.getType()))
+          continue;
+        if (!llvm::isa<llvm::PHINode>(&i) && !llvm::isa<llvm::SelectInst>(&i))
+          continue;
+        bool ok = true;
+        for (llvm::User *u : i.users())
+          if (!isSingleExtract(u)) {
+            ok = false;
+            break;
+          }
+        if (ok)
+          work.push_back(&i);
+      }
+      for (llvm::Instruction *inst : work) {
+        if (inst->use_empty()) {
+          inst->eraseFromParent();
+          splitChanged = true;
+          continue;
+        }
+        std::map<unsigned, std::vector<llvm::ExtractValueInst *>> byIdx;
+        for (llvm::User *u : inst->users()) {
+          auto *ev = llvm::cast<llvm::ExtractValueInst>(u);
+          byIdx[ev->getIndices()[0]].push_back(ev);
+        }
+        if (auto *phi = llvm::dyn_cast<llvm::PHINode>(inst)) {
+          bool canPlace = true;
+          for (unsigned j = 0; j < phi->getNumIncomingValues(); ++j)
+            if (llvm::isa<llvm::CatchSwitchInst>(
+                    phi->getIncomingBlock(j)->getTerminator()))
+              canPlace = false;
+          if (!canPlace)
+            continue;
+          for (auto &[idx, evs] : byIdx) {
+            llvm::Type *elemTy = evs[0]->getType();
+            auto *nphi = llvm::PHINode::Create(
+                elemTy, phi->getNumIncomingValues(), "", phi->getIterator());
+            std::map<std::pair<llvm::BasicBlock *, llvm::Value *>,
+                     llvm::Value *>
+                edgeVal;
+            for (unsigned j = 0; j < phi->getNumIncomingValues(); ++j) {
+              llvm::Value *iv = phi->getIncomingValue(j);
+              llvm::BasicBlock *ib = phi->getIncomingBlock(j);
+              llvm::Value *&cached = edgeVal[{ib, iv}];
+              if (!cached) {
+                if (iv == phi)
+                  cached = nphi;
+                else if (llvm::isa<llvm::PoisonValue>(iv))
+                  cached = llvm::PoisonValue::get(elemTy);
+                else if (llvm::isa<llvm::UndefValue>(iv))
+                  cached = llvm::UndefValue::get(elemTy);
+                else
+                  cached = llvm::ExtractValueInst::Create(
+                      iv, {idx}, "", ib->getTerminator()->getIterator());
+              }
+              nphi->addIncoming(cached, ib);
+            }
+            for (llvm::ExtractValueInst *ev : evs) {
+              ev->replaceAllUsesWith(nphi);
+              ev->eraseFromParent();
+            }
+          }
+          phi->eraseFromParent();
+          splitChanged = true;
+        } else if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(inst)) {
+          llvm::IRBuilder<> b(sel);
+          for (auto &[idx, evs] : byIdx) {
+            llvm::Value *tv = b.CreateExtractValue(sel->getTrueValue(), {idx});
+            llvm::Value *fv = b.CreateExtractValue(sel->getFalseValue(), {idx});
+            llvm::Value *nsel = b.CreateSelect(sel->getCondition(), tv, fv);
+            for (llvm::ExtractValueInst *ev : evs) {
+              ev->replaceAllUsesWith(nsel);
+              ev->eraseFromParent();
+            }
+          }
+          sel->eraseFromParent();
+          splitChanged = true;
+        }
+      }
+    }
+  }
   unsigned rewritten = 0;
   llvm::LLVMContext &ctx = m.getContext();
   for (llvm::CallInst *c : calls) {
@@ -3077,6 +3177,11 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
 #endif
   PassManager pm(module.getContext());
   bool cleanup = req.optimize || conv || req.mba;
+  if (cleanup) {
+    pm.addPass(createCanonicalizerPass());
+    pm.addPass(createCSEPass());
+    pm.addNestedPass<func::FuncOp>(x86::createFoldImageLoadsPass(image));
+  }
   if (conv && *conv != x86::Convention::None) {
     x86::PromoteStackOptions po;
     po.convention = *conv;

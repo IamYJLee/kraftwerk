@@ -527,6 +527,10 @@ public:
       if (auto arg = dyn_cast<BlockArgument>(x)) {
         Block *blk = arg.getOwner();
         if (blk->isEntryBlock()) {
+          if (x.getType().isInteger(1)) {
+            boolLeaf.insert(x);
+            continue;
+          }
           if (partial) {
             unknownLeaf.insert(x);
             continue;
@@ -546,11 +550,15 @@ public:
         continue;
       }
       Operation *op = x.getDefiningOp();
-      if (!supported(op) && partial) {
-        unknownLeaf.insert(x);
-        continue;
-      }
       if (!supported(op)) {
+        if (x.getType().isInteger(1)) {
+          boolLeaf.insert(x);
+          continue;
+        }
+        if (partial) {
+          unknownLeaf.insert(x);
+          continue;
+        }
         std::string why = op ? op->getName().getStringRef().str() : "?";
         if (auto call = dyn_cast_or_null<mach::CallOp>(op)) {
           std::string callee = "?";
@@ -584,6 +592,16 @@ public:
         push(sel.getTrueValue(), x);
         push(sel.getFalseValue(), x);
         continue;
+      }
+      // An i1 comparison over runtime values (e.g. AArch64 `cset` feeding a
+      // branchless 2-entry table index) has the exact domain {0, 1}. Keep
+      // exact operand evaluation when its operands are statically computable.
+      if (auto cmp = dyn_cast<arith::CmpIOp>(op)) {
+        if (!operandsComputable(cmp.getLhs()) ||
+            !operandsComputable(cmp.getRhs())) {
+          boolLeaf.insert(x);
+          continue;
+        }
       }
       for (Value o : op->getOperands())
         push(o, x);
@@ -774,8 +792,69 @@ private:
     return out;
   }
   llvm::DenseSet<Value> unknownLeaf; // partial mode: contributes nothing
+  llvm::DenseSet<Value> boolLeaf;    // i1 leaf: exact domain {0, 1}
   llvm::DenseSet<Value> failedOnce;
   llvm::DenseMap<Value, std::vector<APInt>> known;
+
+  /// Quick bounded check whether `root` can be sliced without hitting an entry
+  /// value, an unsupported op, or an unknown load. Used for `arith.cmpi` so
+  /// statically computable comparisons stay exact while runtime comparisons
+  /// fall back to the exact i1 domain {0, 1}.
+  bool operandsComputable(Value root) {
+    llvm::DenseSet<Value> seen;
+    SmallVector<Value> w{root};
+    while (!w.empty()) {
+      Value x = w.pop_back_val();
+      if (!seen.insert(x).second)
+        continue;
+      if (seen.size() > 64 || failedOnce.count(x))
+        return false;
+      if (known.count(x) || boolLeaf.count(x))
+        continue;
+      if (auto arg = dyn_cast<BlockArgument>(x)) {
+        Block *blk = arg.getOwner();
+        if (blk->isEntryBlock())
+          return false;
+        for (auto it = blk->pred_begin(); it != blk->pred_end(); ++it) {
+          auto br = dyn_cast<BranchOpInterface>((*it)->getTerminator());
+          if (!br)
+            return false;
+          Value in = br.getSuccessorOperands(it.getSuccessorIndex())
+                         [arg.getArgNumber()];
+          if (!in)
+            return false;
+          w.push_back(in);
+        }
+        continue;
+      }
+      Operation *op = x.getDefiningOp();
+      if (!supported(op))
+        return false;
+      if (auto ld = dyn_cast<mach::LoadOp>(op)) {
+        bool assumed = false;
+        if (auto srcs = stackSources(ld, assumed)) {
+          for (Value s : *srcs)
+            w.push_back(s);
+          continue;
+        }
+        APInt c;
+        unsigned bytes = ld.getType().getIntOrFloatBitWidth() / 8;
+        if (!image.isSnapshot() && matchPattern(ld.getAddr(), m_ConstantInt(&c)) &&
+            image.readOnlyBytes(c.getZExtValue(), bytes).size() != bytes)
+          return false;
+        w.push_back(ld.getAddr());
+        continue;
+      }
+      if (auto sel = dyn_cast<arith::SelectOp>(op)) {
+        w.push_back(sel.getTrueValue());
+        w.push_back(sel.getFalseValue());
+        continue;
+      }
+      for (Value o : op->getOperands())
+        w.push_back(o);
+    }
+    return true;
+  }
 
   std::nullopt_t fail(Value v, const std::string &why = "") {
     failedOnce.insert(v);
@@ -842,6 +921,11 @@ public:
   bool eval(Value x, llvm::DenseMap<Value, std::vector<APInt>> &sets,
             std::vector<APInt> &out) {
     auto get = [&](Value o) -> const std::vector<APInt> & { return sets[o]; };
+    if (boolLeaf.count(x)) {
+      out.push_back(APInt(1, 0));
+      out.push_back(APInt(1, 1));
+      return true;
+    }
     if (unknownLeaf.count(x))
       return true; // partial mode: no values
     if (auto arg = dyn_cast<BlockArgument>(x)) {
@@ -1744,7 +1828,8 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
     };
     for (Block *blk : live)
       if (isa<mach::JumpIndirectOp>(blk->getTerminator()) &&
-          !isRetProbe(blk->getTerminator()))
+          !isRetProbe(blk->getTerminator()) &&
+          !blk->getTerminator()->hasAttr("kraftwerk.import"))
         ++leftReachable;
     RangeAnalysis ra(*fn, image);
     ValueSets vs(image);
@@ -2131,7 +2216,10 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
     st.unresolved = leftReachable;
     if (!converged) {
       st.unresolved = 0;
-      fn->walk([&](mach::JumpIndirectOp) { ++st.unresolved; });
+      fn->walk([&](mach::JumpIndirectOp j) {
+        if (!j->hasAttr("kraftwerk.import"))
+          ++st.unresolved;
+      });
     }
   }
   st.indirectTargets = opts.indirectTargets;

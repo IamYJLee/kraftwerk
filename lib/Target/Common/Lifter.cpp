@@ -521,23 +521,92 @@ FailureOr<func::FuncOp> common::liftFunction(FrontEnd &fe, ModuleOp module,
     auto ld = target.getDefiningOp<mach::LoadOp>();
     if (!ld)
       return;
-    // Slot addresses are still sums of constants before canonicalization.
-    std::function<std::optional<uint64_t>(Value)> fold =
-        [&](Value v) -> std::optional<uint64_t> {
+    // Slot addresses can be constant arith expressions before canonicalization
+    // (e.g. AArch64 adrp + add emits cmpi/select/shli around the immediate).
+    std::function<std::optional<APInt>(Value, unsigned)> fold =
+        [&](Value v, unsigned depth) -> std::optional<APInt> {
+      if (depth > 32)
+        return std::nullopt;
       APInt c;
       if (matchPattern(v, m_ConstantInt(&c)))
-        return c.getZExtValue();
-      if (auto add = v.getDefiningOp<arith::AddIOp>()) {
-        auto a = fold(add.getLhs()), b2 = fold(add.getRhs());
-        if (a && b2)
-          return *a + *b2;
+        return c.getBitWidth() <= 64 ? std::optional<APInt>(c) : std::nullopt;
+      Operation *def = v.getDefiningOp();
+      if (!def)
+        return std::nullopt;
+      if (auto sel = dyn_cast<arith::SelectOp>(def)) {
+        auto cond = fold(sel.getCondition(), depth + 1);
+        if (!cond)
+          return std::nullopt;
+        return fold(cond->getBoolValue() ? sel.getTrueValue()
+                                         : sel.getFalseValue(),
+                    depth + 1);
+      }
+      if (auto cmp = dyn_cast<arith::CmpIOp>(def)) {
+        auto a = fold(cmp.getLhs(), depth + 1);
+        auto b = fold(cmp.getRhs(), depth + 1);
+        if (!a || !b)
+          return std::nullopt;
+        bool r = false;
+        switch (cmp.getPredicate()) {
+        case arith::CmpIPredicate::eq:  r = (*a == *b); break;
+        case arith::CmpIPredicate::ne:  r = (*a != *b); break;
+        case arith::CmpIPredicate::ult: r = a->ult(*b); break;
+        case arith::CmpIPredicate::ule: r = a->ule(*b); break;
+        case arith::CmpIPredicate::ugt: r = a->ugt(*b); break;
+        case arith::CmpIPredicate::uge: r = a->uge(*b); break;
+        case arith::CmpIPredicate::slt: r = a->slt(*b); break;
+        case arith::CmpIPredicate::sle: r = a->sle(*b); break;
+        case arith::CmpIPredicate::sgt: r = a->sgt(*b); break;
+        case arith::CmpIPredicate::sge: r = a->sge(*b); break;
+        }
+        return APInt(1, r);
+      }
+      if (auto ext = dyn_cast<arith::ExtUIOp>(def)) {
+        auto a = fold(ext.getIn(), depth + 1);
+        unsigned w = ext.getType().getIntOrFloatBitWidth();
+        return a && w <= 64 ? std::optional<APInt>(a->zext(w)) : std::nullopt;
+      }
+      if (auto ext = dyn_cast<arith::ExtSIOp>(def)) {
+        auto a = fold(ext.getIn(), depth + 1);
+        unsigned w = ext.getType().getIntOrFloatBitWidth();
+        return a && w <= 64 ? std::optional<APInt>(a->sext(w)) : std::nullopt;
+      }
+      if (auto tr = dyn_cast<arith::TruncIOp>(def)) {
+        auto a = fold(tr.getIn(), depth + 1);
+        unsigned w = tr.getType().getIntOrFloatBitWidth();
+        return a && w <= 64 ? std::optional<APInt>(a->trunc(w)) : std::nullopt;
+      }
+      if (def->getNumOperands() == 2) {
+        auto a = fold(def->getOperand(0), depth + 1);
+        auto b = fold(def->getOperand(1), depth + 1);
+        if (!a || !b)
+          return std::nullopt;
+        if (isa<arith::AddIOp>(def))
+          return *a + *b;
+        if (isa<arith::SubIOp>(def))
+          return *a - *b;
+        if (isa<arith::AndIOp>(def))
+          return *a & *b;
+        if (isa<arith::OrIOp>(def))
+          return *a | *b;
+        if (isa<arith::XOrIOp>(def))
+          return *a ^ *b;
+        if (isa<arith::ShLIOp>(def))
+          return b->ult(a->getBitWidth()) ? a->shl(*b)
+                                          : APInt(a->getBitWidth(), 0);
+        if (isa<arith::ShRUIOp>(def))
+          return b->ult(a->getBitWidth()) ? a->lshr(*b)
+                                          : APInt(a->getBitWidth(), 0);
+        if (isa<arith::ShRSIOp>(def))
+          return b->ult(a->getBitWidth()) ? a->ashr(*b)
+                                          : APInt(a->getBitWidth(), 0);
       }
       return std::nullopt;
     };
-    auto slot = fold(ld.getAddr());
+    auto slot = fold(ld.getAddr(), 0);
     if (!slot)
       return;
-    if (auto imp = image.importAt(*slot))
+    if (auto imp = image.importAt(slot->getZExtValue()))
       op->setAttr("kraftwerk.import", StringAttr::get(op->getContext(), *imp));
   });
   if (options.emitStateWrapper)
