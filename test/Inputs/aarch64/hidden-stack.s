@@ -98,6 +98,63 @@ parked_call:
         add     sp, sp, #128
         ret
 
+// Merged encoded stack pointers (`cond ? (&a + K) : (&b + K)`) parked in
+// `[sp+16]`, reloaded across a call, decoded, and written, plus an
+// alignment-based `orr x14, (sp+80), #4`: private slot `[sp+72]` below
+// `min(96, 104)` must still promote cleanly.
+        .globl merged_sp
+        .p2align 2
+merged_sp:
+        sub     sp, sp, #128
+        stp     x29, x30, [sp, #112]
+        movz    x10, #0x1234, lsl #48
+        movk    x10, #0x5678
+        mov     x11, #42
+        str     x11, [sp, #72]                 // private slot below merged SPs
+        add     x13, sp, #80                   // 16-byte aligned
+        orr     x14, x13, #4                   // sp + 84 via alignment orr
+        mov     w15, #3
+        str     w15, [x14]
+        cbz     x1, 1f
+        add     x9, sp, #96
+        b       2f
+1:      add     x9, sp, #104
+2:      add     x9, x9, x10
+        str     x9, [sp, #16]                  // parked SPSet in arg window
+        bl      bump
+        movz    x10, #0x1234, lsl #48
+        movk    x10, #0x5678
+        ldr     x12, [sp, #16]                 // reload across call
+        sub     x12, x12, x10
+        str     x0, [x12]                      // store through SPSet
+        ldr     x11, [sp, #72]                 // must promote to constant 42
+        ldr     w15, [sp, #84]                 // must promote to constant 3
+        add     x0, x0, x11
+        add     x0, x0, x15
+        ldp     x29, x30, [sp, #112]
+        add     sp, sp, #128
+        ret
+
+// Merge of NotSP and SP(sp+96) passed in an argument register to a call:
+// must lower escapeFloor to sp+96 (not abort), so [sp+72] still promotes.
+        .globl merged_notsp
+        .p2align 2
+merged_notsp:
+        sub     sp, sp, #128
+        stp     x29, x30, [sp, #112]
+        mov     x11, #99
+        str     x11, [sp, #72]
+        cbz     x1, 1f
+        add     x7, sp, #96
+        b       2f
+1:      mov     x7, x0
+2:      bl      bump
+        ldr     x11, [sp, #72]
+        add     x0, x0, x11
+        ldp     x29, x30, [sp, #112]
+        add     sp, sp, #128
+        ret
+
         .data
         .p2align 3
 state:

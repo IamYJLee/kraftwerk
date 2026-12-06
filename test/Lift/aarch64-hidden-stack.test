@@ -6,11 +6,13 @@
 # RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-e,0 %S/../Inputs/aarch64/hidden-stack.s -o %t
 
 # Exact against Unicorn.
-# RUN: kraftwerk-difftest %t --abi=aapcs64 --mba --trials=100 --func=parked --func=mbaparked --func=checksum --func=parked_call | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t --abi=aapcs64 --mba --trials=100 --func=parked --func=mbaparked --func=checksum --func=parked_call --func=merged_sp --func=merged_notsp | FileCheck %s --check-prefix=DIFF
 # DIFF: PASS parked
 # DIFF: PASS mbaparked
 # DIFF: PASS checksum
 # DIFF: PASS parked_call
+# DIFF: PASS merged_sp
+# DIFF: PASS merged_notsp
 
 # The locals become values (an encoded pointer escaping at an offset far
 # outside the frame used to leave every slot promotable, and the store
@@ -25,3 +27,7 @@
 # SUM-NOT: mach.store
 # RUN: kraftwerk-lift %t --func=parked_call --abi=aapcs64 -O | FileCheck %s --check-prefix=PCALL
 # PCALL: arith.addi {{.*}}, %c42_i64 : i64
+# RUN: kraftwerk-lift %t --func=merged_sp --abi=aapcs64 -O | FileCheck %s --check-prefix=MSP
+# MSP: arith.addi {{.*}}, %c45_i64 : i64
+# RUN: kraftwerk-lift %t --func=merged_notsp --abi=aapcs64 -O | FileCheck %s --check-prefix=MNOTSP
+# MNOTSP: arith.addi {{.*}}, %c99_i64 : i64

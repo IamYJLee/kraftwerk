@@ -5,6 +5,10 @@
 # RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-e,0 %S/../Inputs/aarch64/spill-table-call.s -o %t
 # RUN: kraftwerk-lift %t --func=spill_dispatch --resolve --resolve-stats 2>&1 >/dev/null | FileCheck %s --check-prefix=STATS
 # STATS: spill_dispatch: {{[0-9]+}} iterations, 1 jump tables
-# RUN: kraftwerk-difftest %t --resolve --trials=100 --func=spill_dispatch:any | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-lift %t --func=correlated_mul9 --resolve -O | FileCheck %s --check-prefix=CORR
+# CORR-NOT: mach.trap
+# CORR-NOT: mach.jump_indirect
+# RUN: kraftwerk-difftest %t --resolve --trials=100 --func=spill_dispatch:any --func=correlated_mul9:any | FileCheck %s --check-prefix=DIFF
 # DIFF-NOT: FAIL
 # DIFF: PASS spill_dispatch
+# DIFF: PASS correlated_mul9
