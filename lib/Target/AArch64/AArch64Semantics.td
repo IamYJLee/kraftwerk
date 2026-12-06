@@ -323,6 +323,21 @@ def : Sem<["RAX1"],
 def : Sem<["XAR"],
           [(bind $x, (xor (op 1), (op 2))),
            (set (op 0), (lanes 64, $l, $x, (ror $l, (immx 3, 1))))]>;
+// ARMv8 Crypto Extension (AES and 64-bit polynomial multiply).
+def : Sem<["AESErr"],
+          [(set (op 0), (opaque "a64_aese", 128, (op 1), (op 2)))]>;
+def : Sem<["AESDrr"],
+          [(set (op 0), (opaque "a64_aesd", 128, (op 1), (op 2)))]>;
+def : Sem<["AESMCrr"],
+          [(set (op 0), (opaque "a64_aesmc", 128, (op 1)))]>;
+def : Sem<["AESIMCrr"],
+          [(set (op 0), (opaque "a64_aesimc", 128, (op 1)))]>;
+def : Sem<["PMULLv1i64"],
+          [(set (op 0), (opaque "a64_pmull", 128, (op 1), (op 2)))]>;
+def : Sem<["PMULLv2i64"],
+          [(set (op 0), (opaque "a64_pmull", 128,
+                                (slice (op 1), 64, 64),
+                                (slice (op 2), 64, 64)))]>;
 
 //===--- System calls ------------------------------------------------------===//
 

@@ -107,3 +107,4 @@ def ssatl    : SemOp<"ssatl">;     // (ssatl LIKE, V): signed saturate to LIKE's
 def usatl    : SemOp<"usatl">;     // (usatl LIKE, V): unsigned saturate
 def uqhalve  : SemOp<"uqhalve">;   // (uqhalve V): unsigned saturating narrow
 def fcmp     : SemOp<"fcmp">;      // (fcmp "PRED", A, B): i1 (oeq, oge, ...)
+def opaque   : SemOp<"opaque">;    // (opaque "KIND", W, ARGS...): mach.opaque

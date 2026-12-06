@@ -1,0 +1,29 @@
+# ARMv8 Crypto Extension: aese, aesd, aesmc, aesimc, pmull, pmull2.
+# RUN: kraftwerk-lift --arch=aarch64 --hex \
+# RUN:   "20 48 28 4e  20 58 28 4e  00 68 28 4e  00 78 28 4e  02 e0 e1 0e  03 e0 e1 4e  c0 03 5f d6" \
+# RUN:   -O | FileCheck %s --check-prefix=IR
+# IR-NOT: mach.stub
+# IR: mach.opaque "a64_aese"
+# IR: mach.opaque "a64_aesd"
+# IR: mach.opaque "a64_aesmc"
+# IR: mach.opaque "a64_aesimc"
+# IR: mach.opaque "a64_pmull"
+# IR: mach.opaque "a64_pmull"
+
+# Differential test against Unicorn ARM64 (raw and AAPCS64).
+# REQUIRES: aarch64-cross
+# RUN: %clang-a64 -march=armv8-a+crypto %S/../Inputs/aarch64/crypto.c -o %t
+# RUN: kraftwerk-lift --survey %t | FileCheck %s --check-prefix=SURVEY
+# SURVEY: functions: 3 (0 found through calls), lifted without gaps: 3
+# RUN: kraftwerk-difftest %t --trials=100 \
+# RUN:   --func=aes_enc_round:ptr,ptr,ptr \
+# RUN:   --func=aes_dec_round:ptr,ptr,ptr \
+# RUN:   --func=pmull_pair:ptr,ptr,ptr \
+# RUN:   | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t --trials=100 --abi=aapcs64 \
+# RUN:   --func=aes_enc_round:ptr,ptr,ptr \
+# RUN:   --func=aes_dec_round:ptr,ptr,ptr \
+# RUN:   --func=pmull_pair:ptr,ptr,ptr \
+# RUN:   | FileCheck %s --check-prefix=DIFF
+# DIFF-NOT: FAIL
+# DIFF-COUNT-3: PASS

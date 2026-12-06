@@ -210,6 +210,13 @@ public:
   Value ext(unsigned i);
   /// The `lw`-bit lanes reversed within each `cont`-bit container.
   Value revin(unsigned cont, unsigned lw, Value a);
+  /// Target-specific operation lowered via mach.opaque (e.g. ARMv8 crypto).
+  template <typename... Vs>
+  Value opaque(const char *kind, unsigned width, Vs... args) {
+    return opaqueV(kind, width, {Value(args)...});
+  }
+  Value opaqueV(llvm::StringRef kind, unsigned width,
+                llvm::ArrayRef<Value> args);
 
   //===--- Control -----------------------------------------------------===//
   Value nextPc();

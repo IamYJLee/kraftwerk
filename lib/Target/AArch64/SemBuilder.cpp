@@ -488,6 +488,11 @@ Value SemBuilder::revLanes(unsigned lw, Value a) {
   return lanes(lw, a, [&](Value x) { return bswap(x); });
 }
 
+Value SemBuilder::opaqueV(llvm::StringRef kind, unsigned width,
+                          llvm::ArrayRef<Value> args) {
+  return mach::OpaqueOp::create(b, loc, b.getIntegerType(width), kind, args);
+}
+
 /// System register encodings (op0:op1:CRn:CRm:op2) as MC gives them.
 static constexpr unsigned sysreg(unsigned op0, unsigned op1, unsigned crn,
                                  unsigned crm, unsigned op2) {

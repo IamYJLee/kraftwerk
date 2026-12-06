@@ -181,6 +181,119 @@ extern "C" uint64_t kraftwerkA64Syscall(uint64_t nr, uint64_t a0, uint64_t a1,
   return fakeSyscall(nr, a);
 }
 
+// Portable ARMv8 Crypto Extension reference helpers for JIT difftesting.
+uint8_t aesGfMul(uint8_t a, uint8_t b) {
+  uint8_t p = 0;
+  for (unsigned i = 0; i < 8; ++i) {
+    if (b & 1)
+      p ^= a;
+    bool hi = (a & 0x80) != 0;
+    a <<= 1;
+    if (hi)
+      a ^= 0x1b;
+    b >>= 1;
+  }
+  return p;
+}
+
+struct AesTables {
+  uint8_t sbox[256];
+  uint8_t invSbox[256];
+  AesTables() {
+    auto rotl8 = [](uint8_t v, unsigned s) -> uint8_t {
+      return uint8_t((v << s) | (v >> (8 - s)));
+    };
+    for (unsigned x = 0; x < 256; ++x) {
+      uint8_t inv = 1;
+      for (unsigned k = 0; k < 254; ++k)
+        inv = aesGfMul(inv, uint8_t(x));
+      uint8_t s = inv ^ rotl8(inv, 1) ^ rotl8(inv, 2) ^ rotl8(inv, 3) ^
+                  rotl8(inv, 4) ^ 0x63;
+      sbox[x] = s;
+      invSbox[s] = uint8_t(x);
+    }
+  }
+};
+
+const AesTables &aesTables() {
+  static const AesTables t;
+  return t;
+}
+
+extern "C" unsigned __int128 kraftwerkA64Aese(unsigned __int128 state,
+                                              unsigned __int128 key) {
+  static constexpr uint8_t kShiftRows[16] = {0, 5, 10, 15, 4, 9, 14, 3,
+                                             8, 13, 2, 7, 12, 1, 6, 11};
+  unsigned __int128 x = state ^ key;
+  uint8_t in[16], out[16];
+  std::memcpy(in, &x, 16);
+  const auto &t = aesTables();
+  for (unsigned i = 0; i < 16; ++i)
+    out[i] = t.sbox[in[kShiftRows[i]]];
+  unsigned __int128 r;
+  std::memcpy(&r, out, 16);
+  return r;
+}
+
+extern "C" unsigned __int128 kraftwerkA64Aesd(unsigned __int128 state,
+                                              unsigned __int128 key) {
+  static constexpr uint8_t kInvShiftRows[16] = {0, 13, 10, 7, 4, 1, 14, 11,
+                                                8, 5, 2, 15, 12, 9, 6, 3};
+  unsigned __int128 x = state ^ key;
+  uint8_t in[16], out[16];
+  std::memcpy(in, &x, 16);
+  const auto &t = aesTables();
+  for (unsigned i = 0; i < 16; ++i)
+    out[i] = t.invSbox[in[kInvShiftRows[i]]];
+  unsigned __int128 r;
+  std::memcpy(&r, out, 16);
+  return r;
+}
+
+extern "C" unsigned __int128 kraftwerkA64Aesmc(unsigned __int128 v) {
+  uint8_t in[16], out[16];
+  std::memcpy(in, &v, 16);
+  for (unsigned c = 0; c < 4; ++c) {
+    uint8_t a0 = in[4 * c + 0], a1 = in[4 * c + 1];
+    uint8_t a2 = in[4 * c + 2], a3 = in[4 * c + 3];
+    out[4 * c + 0] = aesGfMul(2, a0) ^ aesGfMul(3, a1) ^ a2 ^ a3;
+    out[4 * c + 1] = a0 ^ aesGfMul(2, a1) ^ aesGfMul(3, a2) ^ a3;
+    out[4 * c + 2] = a0 ^ a1 ^ aesGfMul(2, a2) ^ aesGfMul(3, a3);
+    out[4 * c + 3] = aesGfMul(3, a0) ^ a1 ^ a2 ^ aesGfMul(2, a3);
+  }
+  unsigned __int128 r;
+  std::memcpy(&r, out, 16);
+  return r;
+}
+
+extern "C" unsigned __int128 kraftwerkA64Aesimc(unsigned __int128 v) {
+  uint8_t in[16], out[16];
+  std::memcpy(in, &v, 16);
+  for (unsigned c = 0; c < 4; ++c) {
+    uint8_t a0 = in[4 * c + 0], a1 = in[4 * c + 1];
+    uint8_t a2 = in[4 * c + 2], a3 = in[4 * c + 3];
+    out[4 * c + 0] = aesGfMul(0x0e, a0) ^ aesGfMul(0x0b, a1) ^
+                     aesGfMul(0x0d, a2) ^ aesGfMul(0x09, a3);
+    out[4 * c + 1] = aesGfMul(0x09, a0) ^ aesGfMul(0x0e, a1) ^
+                     aesGfMul(0x0b, a2) ^ aesGfMul(0x0d, a3);
+    out[4 * c + 2] = aesGfMul(0x0d, a0) ^ aesGfMul(0x09, a1) ^
+                     aesGfMul(0x0e, a2) ^ aesGfMul(0x0b, a3);
+    out[4 * c + 3] = aesGfMul(0x0b, a0) ^ aesGfMul(0x0d, a1) ^
+                     aesGfMul(0x09, a2) ^ aesGfMul(0x0e, a3);
+  }
+  unsigned __int128 r;
+  std::memcpy(&r, out, 16);
+  return r;
+}
+
+extern "C" unsigned __int128 kraftwerkA64Pmull(uint64_t a, uint64_t b) {
+  unsigned __int128 res = 0, a128 = a;
+  for (unsigned i = 0; i < 64; ++i)
+    if ((b >> i) & 1)
+      res ^= a128 << i;
+  return res;
+}
+
 struct Jitted {
   std::unique_ptr<mlir::ExecutionEngine> engine;
   void (*fn)(void *) = nullptr;
@@ -270,6 +383,21 @@ Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
         JITSymbolFlags::Exported};
     map[interner("__kraftwerk_jump_indirect")] = {
         orc::ExecutorAddr::fromPtr(&kraftwerkA64JumpIndirect),
+        JITSymbolFlags::Exported};
+    map[interner("__kraftwerk_a64_aese")] = {
+        orc::ExecutorAddr::fromPtr(&kraftwerkA64Aese),
+        JITSymbolFlags::Exported};
+    map[interner("__kraftwerk_a64_aesd")] = {
+        orc::ExecutorAddr::fromPtr(&kraftwerkA64Aesd),
+        JITSymbolFlags::Exported};
+    map[interner("__kraftwerk_a64_aesmc")] = {
+        orc::ExecutorAddr::fromPtr(&kraftwerkA64Aesmc),
+        JITSymbolFlags::Exported};
+    map[interner("__kraftwerk_a64_aesimc")] = {
+        orc::ExecutorAddr::fromPtr(&kraftwerkA64Aesimc),
+        JITSymbolFlags::Exported};
+    map[interner("__kraftwerk_a64_pmull")] = {
+        orc::ExecutorAddr::fromPtr(&kraftwerkA64Pmull),
         JITSymbolFlags::Exported};
     for (const std::string &n : callStubs)
       map[interner(n)] = {orc::ExecutorAddr::fromPtr(&kraftwerkA64CallOut),
