@@ -106,7 +106,7 @@ static bool isNoReturnImport(llvm::StringRef name) {
       "__fortify_chk_fail", "__android_log_assert", "abort_message",
       "__libc_fatal", "err", "errx", "verr", "verrx", "ExitProcess",
       "TerminateProcess", "RaiseFailFastException", "__chk_fail",
-      "_invalid_parameter_noinfo_noreturn", "__std_terminate"};
+      "_invalid_parameter_noinfo_noreturn", "__std_terminate", "dispatch_main"};
   for (const char *n : kNames)
     if (name == n)
       return true;

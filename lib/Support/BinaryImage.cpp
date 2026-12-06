@@ -267,6 +267,28 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
       if (cs->VirtualSize > seg.bytes.size())
         seg.bytes.resize(cs->VirtualSize, 0);
     }
+    if (auto *mo = dyn_cast<MachOObjectFile>(obj)) {
+      // Mach-O: LLVM marks __TEXT,__const as isData(), so take writability
+      // from the enclosing segment's initprot (VM_PROT_WRITE = 2).
+      seg.writable = false;
+      for (const auto &lc : mo->load_commands()) {
+        uint64_t vm = 0, vmsz = 0;
+        uint32_t initprot = 0;
+        if (lc.C.cmd == MachO::LC_SEGMENT_64) {
+          auto sc = mo->getSegment64LoadCommand(lc);
+          vm = sc.vmaddr; vmsz = sc.vmsize; initprot = sc.initprot;
+        } else if (lc.C.cmd == MachO::LC_SEGMENT) {
+          auto sc = mo->getSegmentLoadCommand(lc);
+          vm = sc.vmaddr; vmsz = sc.vmsize; initprot = sc.initprot;
+        } else {
+          continue;
+        }
+        if (seg.addr >= vm && seg.addr < vm + vmsz) {
+          seg.writable = (initprot & 2 /* VM_PROT_WRITE */) != 0;
+          break;
+        }
+      }
+    }
     img.segs.push_back(std::move(seg));
   }
   std::sort(img.segs.begin(), img.segs.end(),

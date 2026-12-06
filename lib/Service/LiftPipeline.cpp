@@ -2840,6 +2840,14 @@ std::optional<std::vector<std::string>> dropUnusedParams(llvm::Module &m,
   llvm::Function *f = m.getFunction(name);
   if (!f || f->isDeclaration())
     return std::nullopt;
+  // Bail out if the function's address is taken (non-call use or mismatched arity).
+  llvm::SmallVector<llvm::CallInst *> selfCalls;
+  for (llvm::Use &u : f->uses()) {
+    auto *ci = llvm::dyn_cast<llvm::CallInst>(u.getUser());
+    if (!ci || ci->getCalledOperand() != f || ci->arg_size() != f->arg_size())
+      return std::nullopt;
+    selfCalls.push_back(ci);
+  }
   std::vector<unsigned> keep;
   for (llvm::Argument &a : f->args())
     if (!a.use_empty())
@@ -2863,6 +2871,16 @@ std::optional<std::vector<std::string>> dropUnusedParams(llvm::Module &m,
     nf->getArg(j)->setName(old->getName());
     names.push_back(old->getName().str());
     old->replaceAllUsesWith(nf->getArg(j));
+  }
+  for (llvm::CallInst *ci : selfCalls) {
+    llvm::SmallVector<llvm::Value *> newArgs;
+    for (unsigned i : keep)
+      newArgs.push_back(ci->getArgOperand(i));
+    auto *nc = llvm::CallInst::Create(nf, newArgs, ci->getName(), ci->getIterator());
+    nc->setTailCallKind(ci->getTailCallKind());
+    nc->setDebugLoc(ci->getDebugLoc());
+    ci->replaceAllUsesWith(nc);
+    ci->eraseFromParent();
   }
   f->eraseFromParent();
   nf->setName(name);
@@ -3094,6 +3112,11 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
     pm.addNestedPass<func::FuncOp>(x86::createFoldImageLoadsPass(image));
     if (req.vectorize)
       pm.addPass(createMachVectorize());
+    for (int r = 0; r < 3; ++r) {
+      pm.addPass(createCanonicalizerPass());
+      pm.addPass(createCSEPass());
+      pm.addNestedPass<func::FuncOp>(x86::createFoldImageLoadsPass(image));
+    }
     pm.addPass(createCanonicalizerPass());
     pm.addPass(createCSEPass());
   }
