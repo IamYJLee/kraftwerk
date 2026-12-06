@@ -70,6 +70,9 @@ struct PureCallFoldOptions {
   /// Optional map filled with detected constant-returning pure callees:
   /// calleeAddr -> {bitWidth (64/32/8), constantValue}.
   std::map<uint64_t, std::pair<unsigned, uint64_t>> *detectedConstants = nullptr;
+  /// When true, only specialize indirect-jump dispatcher thunks (do not fold
+  /// or inline ordinary pure helper functions).
+  bool onlyThunkDispatchers = false;
 };
 
 /// Detects pure constant-returning callees (including MBA functions proven

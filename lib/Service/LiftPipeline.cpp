@@ -2572,6 +2572,18 @@ unsigned rewriteImportTailJumps(llvm::Module &m, x86::Convention conv,
               c->arg_size() == kNumStateValues + 1 &&
               llvm::isa_and_nonnull<llvm::UnreachableInst>(c->getNextNode()))
             jumps.push_back(c);
+  const common::ArchInfo &archI = *convInfo(conv).arch;
+  std::vector<unsigned> intArgs, fpArgs;
+  argRegs(conv, intArgs, fpArgs);
+  auto sanitize = [](std::string n) {
+    size_t bang = n.find('!');
+    if (bang != std::string::npos)
+      n = n.substr(bang + 1);
+    for (char &c : n)
+      if (!(std::isalnum((unsigned char)c) || c == '_' || c == '.'))
+        c = '_';
+    return n;
+  };
   unsigned n = 0;
   for (llvm::CallInst *c : jumps) {
     auto *ld = llvm::dyn_cast<llvm::LoadInst>(c->getArgOperand(0));
@@ -2583,12 +2595,62 @@ unsigned rewriteImportTailJumps(llvm::Module &m, x86::Convention conv,
     auto imp = k ? image.importAt(k->getZExtValue()) : std::nullopt;
     if (!imp)
       continue;
-    auto proto = PrototypeDB::forConvention(conv).function(*imp);
-    if (!proto)
-      continue;
     llvm::Instruction *unreachable = c->getNextNode();
     llvm::Function *f = c->getFunction();
-    llvm::CallInst *nc = typedImportCall(c, *proto, conv, *imp);
+    llvm::CallInst *nc = nullptr;
+    if (auto proto = PrototypeDB::forConvention(conv).function(*imp)) {
+      std::string targetImp = *imp;
+      std::string shortName = llvm::StringRef(*imp).rsplit('!').second.str();
+      if (shortName.empty())
+        shortName = *imp;
+      if (m.getFunction(shortName) == f)
+        targetImp = "__imp_" + shortName;
+      nc = typedImportCall(c, *proto, conv, targetImp);
+    }
+    if (!nc) {
+      std::string sym = sanitize(*imp);
+      if (sym.empty())
+        continue;
+      if (m.getFunction(sym) == f)
+        sym = "__imp_" + sym;
+      auto state = [&](unsigned i) { return c->getArgOperand(1 + i); };
+      std::vector<llvm::Value *> args;
+      std::vector<llvm::Type *> types;
+      auto add = [&](llvm::Value *v) {
+        args.push_back(v);
+        types.push_back(v->getType());
+      };
+      std::vector<llvm::Value *> liveFp;
+      for (unsigned r : fpArgs) {
+        llvm::Value *v = state(r);
+        if (llvm::isa<llvm::PoisonValue>(v) || llvm::isa<llvm::UndefValue>(v))
+          continue;
+        liveFp.push_back(v);
+      }
+      size_t intEnd = intArgs.size();
+      if (liveFp.empty()) {
+        while (intEnd > 0) {
+          llvm::Value *v = state(intArgs[intEnd - 1]);
+          if (llvm::isa<llvm::PoisonValue>(v) || llvm::isa<llvm::UndefValue>(v))
+            --intEnd;
+          else
+            break;
+        }
+      }
+      for (size_t j = 0; j < intEnd; ++j)
+        add(state(intArgs[j]));
+      for (llvm::Value *v : liveFp)
+        add(v);
+      llvm::IRBuilder<> cb(c);
+      llvm::Type *retTy = cb.getIntNTy(8 * archI.pointerBytes);
+      auto *fty = llvm::FunctionType::get(retTy, types, false);
+      llvm::FunctionCallee callee = m.getOrInsertFunction(sym, fty);
+      nc = cb.CreateCall(fty, callee.getCallee(), args, "ret");
+      nc->setDebugLoc(c->getDebugLoc());
+      c->eraseFromParent();
+      if (ld && ld->use_empty())
+        ld->eraseFromParent();
+    }
     if (!nc)
       continue;
     nc->setTailCall();
@@ -3406,16 +3468,21 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
   std::map<uint64_t, std::pair<unsigned, uint64_t>> pureConstants;
   if (cleanup) {
     pm.addNestedPass<func::FuncOp>(x86::createFoldImageLoadsPass(image));
+    pm.addPass(createCanonicalizerPass());
+    pm.addPass(createCSEPass());
     if (req.vectorize)
       pm.addPass(createMachVectorize());
     for (int r = 0; r < 3; ++r) {
-      if (req.mba && r < 2) {
+      if ((req.mba || req.resolve) && r < 2) {
         x86::PureCallFoldOptions pco;
         if (conv)
           pco.convention = *conv;
+        pco.onlyThunkDispatchers = !req.mba;
 #ifdef KRAFTWERK_HAVE_SIMBA
-        pco.mbaPass = [] { return mba::createSimplifyMBAPass({}); };
-        pco.proveConstantValue = mba::proveConstantValue;
+        if (req.mba) {
+          pco.mbaPass = [] { return mba::createSimplifyMBAPass({}); };
+          pco.proveConstantValue = mba::proveConstantValue;
+        }
 #endif
         pco.detectedConstants = &pureConstants;
         pm.addNestedPass<func::FuncOp>(x86::createFoldPureCallsPass(image, pco));
@@ -3423,6 +3490,11 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
       pm.addPass(createCanonicalizerPass());
       pm.addPass(createCSEPass());
       pm.addNestedPass<func::FuncOp>(x86::createFoldImageLoadsPass(image));
+    }
+    if ((req.resolve || req.mba) && conv) {
+      x86::PromoteStackOptions po;
+      po.convention = *conv;
+      pm.addNestedPass<func::FuncOp>(x86::createPromoteStackPass(po));
     }
     pm.addPass(createCanonicalizerPass());
     pm.addPass(createCSEPass());

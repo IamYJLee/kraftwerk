@@ -1,0 +1,20 @@
+# Encrypted-parameter dispatcher thunks are specialized at call sites:
+# - call_tail_thunk rewrites `bl thunk_dispatch` into a direct call to
+#   `real_callee(x0 + 7, 42)` and removes the dead encrypted stack struct.
+# - call_ret_thunk inlines the return arm directly to `x0 + 102` with no call.
+# REQUIRES: aarch64-cross
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-e,0 %S/../Inputs/aarch64/encrypted-thunk.s -o %t
+# RUN: kraftwerk-lift %t --func=call_tail_thunk --resolve --abi=aapcs64 | FileCheck %s --check-prefix=TAIL
+# TAIL: func.func @call_tail_thunk
+# TAIL-NOT: 848574113
+# TAIL-NOT: mach.store
+# TAIL: mach.call
+# RUN: kraftwerk-lift %t --func=call_ret_thunk --resolve --abi=aapcs64 | FileCheck %s --check-prefix=RET
+# RET: func.func @call_ret_thunk
+# RET-NOT: mach.call
+# RET-NOT: mach.store
+# RET: arith.constant 102 : i64
+# RUN: kraftwerk-difftest %t --resolve --abi=aapcs64 --trials=100 --func=call_tail_thunk:any --func=call_ret_thunk:any | FileCheck %s --check-prefix=DIFF
+# DIFF-NOT: FAIL
+# DIFF: PASS call_tail_thunk
+# DIFF: PASS call_ret_thunk

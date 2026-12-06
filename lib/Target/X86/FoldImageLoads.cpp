@@ -985,6 +985,66 @@ static bool tryFoldUniqueBiasedOuterTable(
   return true;
 }
 
+static std::optional<APInt> evalConstAddr(Value v, unsigned depth = 0) {
+  if (!v || depth > 8)
+    return std::nullopt;
+  APInt k;
+  if (matchPattern(v, m_ConstantInt(&k)))
+    return k.getBitWidth() <= 64 ? std::optional<APInt>(k) : std::nullopt;
+  Operation *def = v.getDefiningOp();
+  if (!def)
+    return std::nullopt;
+  if (auto ex = dyn_cast<arith::ExtUIOp>(def)) {
+    auto a = evalConstAddr(ex.getIn(), depth + 1);
+    unsigned w = ex.getType().getIntOrFloatBitWidth();
+    return a && w <= 64 ? std::optional<APInt>(a->zext(w)) : std::nullopt;
+  }
+  if (auto ex = dyn_cast<arith::ExtSIOp>(def)) {
+    auto a = evalConstAddr(ex.getIn(), depth + 1);
+    unsigned w = ex.getType().getIntOrFloatBitWidth();
+    return a && w <= 64 ? std::optional<APInt>(a->sext(w)) : std::nullopt;
+  }
+  if (auto tr = dyn_cast<arith::TruncIOp>(def)) {
+    auto a = evalConstAddr(tr.getIn(), depth + 1);
+    unsigned w = tr.getType().getIntOrFloatBitWidth();
+    return a && w <= 64 ? std::optional<APInt>(a->trunc(w)) : std::nullopt;
+  }
+  if (auto sl = dyn_cast<mach::SliceOp>(def)) {
+    auto a = evalConstAddr(sl.getOperand(), depth + 1);
+    unsigned w = sl.getType().getIntOrFloatBitWidth();
+    unsigned off = sl.getOffset();
+    return a && w <= 64 && off + w <= a->getBitWidth()
+               ? std::optional<APInt>(a->lshr(off).trunc(w))
+               : std::nullopt;
+  }
+  if (def->getNumOperands() == 2) {
+    auto a = evalConstAddr(def->getOperand(0), depth + 1);
+    auto b = evalConstAddr(def->getOperand(1), depth + 1);
+    if (!a || !b)
+      return std::nullopt;
+    if (isa<arith::AddIOp>(def))
+      return *a + *b;
+    if (isa<arith::SubIOp>(def))
+      return *a - *b;
+    if (isa<arith::AndIOp>(def))
+      return *a & *b;
+    if (isa<arith::OrIOp>(def))
+      return *a | *b;
+    if (isa<arith::XOrIOp>(def))
+      return *a ^ *b;
+    if (isa<arith::ShLIOp>(def))
+      return b->ult(a->getBitWidth()) ? a->shl(*b)
+                                      : APInt(a->getBitWidth(), 0);
+    if (isa<arith::ShRUIOp>(def))
+      return b->ult(a->getBitWidth()) ? a->lshr(*b)
+                                      : APInt(a->getBitWidth(), 0);
+    if (isa<arith::ShRSIOp>(def))
+      return b->ult(a->getBitWidth()) ? a->ashr(*b)
+                                      : APInt(a->getBitWidth(), 0);
+  }
+  return std::nullopt;
+}
+
 struct FoldImageLoadsPass
     : PassWrapper<FoldImageLoadsPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FoldImageLoadsPass)
@@ -1021,16 +1081,15 @@ struct FoldImageLoadsPass
     }
     DominanceInfo dom(getOperation());
     // Iterate briefly because folding a constant pointer-base load exposes
-    // table addresses for subsequent byte-table folds.
-    for (int round = 0; round < 3; ++round) {
+    // chained pointer addresses and table bases for subsequent folds.
+    for (int round = 0; round < 4; ++round) {
       bool changed = false;
       SmallVector<mach::LoadOp> loads;
       getOperation().walk([&](mach::LoadOp ld) { loads.push_back(ld); });
       for (mach::LoadOp ld : loads) {
-        APInt addr;
-        if (matchPattern(ld.getAddr(), m_ConstantInt(&addr))) {
+        if (auto addr = evalConstAddr(ld.getAddr())) {
           unsigned w = ld.getType().getIntOrFloatBitWidth();
-          uint64_t a = addr.getZExtValue();
+          uint64_t a = addr->getZExtValue();
           ArrayRef<uint8_t> bytes = image.readOnlyBytes(a, w / 8);
           if (bytes.empty() && image.isSnapshot()) {
             auto [it, ins] = memWriteCache.try_emplace(ld.getMem());
@@ -1071,6 +1130,26 @@ struct FoldImageLoadsPass
       if (!changed)
         break;
     }
+    // Tag indirect calls and tail jumps whose target load address became a
+    // constant import slot after folding (e.g. indexed pointer tables).
+    getOperation().walk([&](Operation *op) {
+      if (op->hasAttr("kraftwerk.import"))
+        return;
+      Value target;
+      if (auto c = dyn_cast<mach::CallOp>(op))
+        target = c.getTarget();
+      else if (auto j = dyn_cast<mach::JumpIndirectOp>(op))
+        target = j.getTarget();
+      else
+        return;
+      auto ld = target.getDefiningOp<mach::LoadOp>();
+      if (!ld)
+        return;
+      if (auto slot = evalConstAddr(ld.getAddr()))
+        if (auto imp = image.importAt(slot->getZExtValue()))
+          op->setAttr("kraftwerk.import",
+                      StringAttr::get(op->getContext(), *imp));
+    });
   }
 
   const BinaryImage &image;

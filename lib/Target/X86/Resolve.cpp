@@ -2006,17 +2006,154 @@ struct CanonicalizeKeepCFGPass
 };
 
 struct PureCalleeInfo {
-  enum Kind { Impure, FullConst, LowBitsConst, InlineSmall };
+  enum Kind { Impure, FullConst, LowBitsConst, InlineSmall, ThunkDispatcher };
   Kind kind = Impure;
   unsigned bits = 0;
   uint64_t constVal = 0;
   int64_t spDelta = 0;
+  unsigned thunkArgIdx = 0;
+  uint64_t thunkJmpAddr = 0;
   llvm::BitVector preservedArgs;
   OwningOpRef<ModuleOp> inlineMod;
   func::FuncOp inlineFn;
 };
 
 using PureCalleeCache = std::map<uint64_t, PureCalleeInfo>;
+
+static std::pair<Value, int64_t> decomposeBaseOffset(Value v,
+                                                     unsigned depth = 0) {
+  if (!v || depth >= 6)
+    return {v, 0};
+  APInt k;
+  if (auto add = v.getDefiningOp<arith::AddIOp>()) {
+    if (matchPattern(add.getRhs(), m_ConstantInt(&k)) &&
+        k.getBitWidth() <= 64) {
+      auto [b, o] = decomposeBaseOffset(add.getLhs(), depth + 1);
+      return {b, o + k.getSExtValue()};
+    }
+    if (matchPattern(add.getLhs(), m_ConstantInt(&k)) &&
+        k.getBitWidth() <= 64) {
+      auto [b, o] = decomposeBaseOffset(add.getRhs(), depth + 1);
+      return {b, o + k.getSExtValue()};
+    }
+  }
+  if (auto sub = v.getDefiningOp<arith::SubIOp>()) {
+    if (matchPattern(sub.getRhs(), m_ConstantInt(&k)) &&
+        k.getBitWidth() <= 64) {
+      auto [b, o] = decomposeBaseOffset(sub.getLhs(), depth + 1);
+      return {b, o - k.getSExtValue()};
+    }
+  }
+  return {v, 0};
+}
+
+/// Fold simple additive/XOR cancellations (`(a - b) + b -> a`, `(a ^ b) ^ b -> a`)
+/// that expose constant jump targets after substituting caller struct fields.
+static void foldSimpleCancellations(func::FuncOp fn) {
+  for (int round = 0; round < 3; ++round) {
+    bool changed = false;
+    SmallVector<Operation *, 32> ops;
+    fn.walk([&](Operation *op) {
+      if (isa<arith::AddIOp, arith::SubIOp, arith::XOrIOp>(op))
+        ops.push_back(op);
+    });
+    for (Operation *op : ops) {
+      Value repl;
+      if (auto add = dyn_cast<arith::AddIOp>(op)) {
+        if (auto sub = add.getLhs().getDefiningOp<arith::SubIOp>();
+            sub && sub.getRhs() == add.getRhs())
+          repl = sub.getLhs();
+        else if (auto sub = add.getRhs().getDefiningOp<arith::SubIOp>();
+                 sub && sub.getRhs() == add.getLhs())
+          repl = sub.getLhs();
+      } else if (auto sub = dyn_cast<arith::SubIOp>(op)) {
+        if (auto add = sub.getLhs().getDefiningOp<arith::AddIOp>()) {
+          if (add.getRhs() == sub.getRhs())
+            repl = add.getLhs();
+          else if (add.getLhs() == sub.getRhs())
+            repl = add.getRhs();
+        }
+      } else if (auto xo = dyn_cast<arith::XOrIOp>(op)) {
+        if (auto x2 = xo.getLhs().getDefiningOp<arith::XOrIOp>()) {
+          if (x2.getRhs() == xo.getRhs())
+            repl = x2.getLhs();
+          else if (x2.getLhs() == xo.getRhs())
+            repl = x2.getRhs();
+        } else if (auto x2 = xo.getRhs().getDefiningOp<arith::XOrIOp>()) {
+          if (x2.getRhs() == xo.getLhs())
+            repl = x2.getLhs();
+          else if (x2.getLhs() == xo.getLhs())
+            repl = x2.getRhs();
+        }
+      }
+      if (repl && repl != op->getResult(0)) {
+        op->getResult(0).replaceAllUsesWith(repl);
+        changed = true;
+      }
+    }
+    if (!changed)
+      break;
+  }
+}
+
+/// Detect whether `target` in a single-block indirect-jump callee depends on a
+/// load through an integer argument register `r` (direct `[arg_r + off]` or
+/// one-level nested `[load(arg_r + off1) + off2]`).
+static std::optional<unsigned>
+findThunkArgIdx(func::FuncOp calleeFn, Value target,
+                const common::ArchInfo &arch,
+                const common::ConventionInfo &dci) {
+  llvm::SmallDenseSet<unsigned, 8> intArgs;
+  for (unsigned r : dci.intArgs)
+    if (r < arch.numValues && r != arch.spIdx)
+      intArgs.insert(r);
+  if (intArgs.empty())
+    return std::nullopt;
+
+  auto argIdxOf = [&](Value v) -> std::optional<unsigned> {
+    auto ba = dyn_cast<BlockArgument>(v);
+    if (!ba || ba.getOwner() != &calleeFn.getBody().front())
+      return std::nullopt;
+    unsigned idx = ba.getArgNumber();
+    return intArgs.contains(idx) ? std::optional<unsigned>(idx) : std::nullopt;
+  };
+
+  llvm::DenseSet<Value> seen;
+  SmallVector<Value, 32> work{target};
+  unsigned budget = 64;
+  while (!work.empty() && budget--) {
+    Value v = work.pop_back_val();
+    if (!seen.insert(v).second)
+      continue;
+    Operation *op = v.getDefiningOp();
+    if (!op)
+      continue;
+    if (auto ld = dyn_cast<mach::LoadOp>(op)) {
+      auto [base, off] = decomposeBaseOffset(ld.getAddr());
+      (void)off;
+      if (auto r = argIdxOf(base))
+        return r;
+      // One-level nested struct pointer: `[load(arg_r + off1) + off2]`.
+      if (auto innerLd = base.getDefiningOp<mach::LoadOp>()) {
+        auto [ibase, ioff] = decomposeBaseOffset(innerLd.getAddr());
+        (void)ioff;
+        if (auto r = argIdxOf(ibase))
+          return r;
+      }
+      continue;
+    }
+    if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::AndIOp,
+            arith::OrIOp, arith::XOrIOp, arith::ShLIOp, arith::ShRUIOp,
+            arith::ShRSIOp, arith::ExtUIOp, arith::ExtSIOp, arith::TruncIOp,
+            arith::CmpIOp, arith::SelectOp, mach::SliceOp, mach::InsertOp,
+            mach::ConcatOp>(op)) {
+      for (Value o : op->getOperands())
+        if (isa<IntegerType>(o.getType()))
+          work.push_back(o);
+    }
+  }
+  return std::nullopt;
+}
 
 static common::Convention defaultConvForArch(common::Arch a) {
   switch (a) {
@@ -2096,6 +2233,35 @@ static PureCalleeInfo analyzePureCallee(uint64_t calleeAddr, MLIRContext *ctx,
   if (failed(pm.run(*mod)))
     return out;
 
+  common::ConventionInfo dci =
+      common::conventionInfo(defaultConvForArch(arch->arch), arch->arch);
+
+  // Detect a single-block indirect-jump dispatcher thunk whose target depends
+  // on fields loaded through an integer argument pointer (e.g. an encrypted
+  // stack parameter struct). Call sites can specialize it with the caller's
+  // stored struct fields.
+  if (calleeFn.getBody().hasOneBlock()) {
+    Block &blk = calleeFn.getBody().front();
+    if (auto ji = dyn_cast<mach::JumpIndirectOp>(blk.getTerminator());
+        ji && !ji->hasAttr("kraftwerk.import") &&
+        !matchPattern(ji.getTarget(), m_Constant()) &&
+        blk.getOperations().size() <= 160) {
+      if (auto jmpAddr = addrOf(ji->getLoc())) {
+        if (auto argIdx = findThunkArgIdx(calleeFn, ji.getTarget(), *arch, dci)) {
+          out.kind = PureCalleeInfo::ThunkDispatcher;
+          out.thunkArgIdx = *argIdx;
+          out.thunkJmpAddr = *jmpAddr;
+          out.inlineMod = std::move(mod);
+          out.inlineFn = calleeFn;
+          return out;
+        }
+      }
+    }
+  }
+
+  if (opts.onlyThunkDispatchers)
+    return out;
+
   bool hasLoad = false, hasImpure = false;
   unsigned opCount = 0;
   SmallVector<func::ReturnOp, 4> returns;
@@ -2144,8 +2310,6 @@ static PureCalleeInfo analyzePureCallee(uint64_t calleeAddr, MLIRContext *ctx,
   }
   out.spDelta = *spDelta;
 
-  common::ConventionInfo dci =
-      common::conventionInfo(defaultConvForArch(arch->arch), arch->arch);
   if (dci.intRets.empty())
     return out;
   unsigned retIdx = dci.intRets[0];
@@ -2238,6 +2402,424 @@ static PureCalleeInfo analyzePureCallee(uint64_t calleeAddr, MLIRContext *ctx,
   return out;
 }
 
+static bool memChainDisjointFromCallerSlot(Value mem, Value entryMem,
+                                           Value entrySp,
+                                           bool slotAboveEntrySp) {
+  for (unsigned steps = 0; steps < 64 && mem != entryMem; ++steps) {
+    auto st = mem.getDefiningOp<mach::StoreOp>();
+    if (!st)
+      return false;
+    if (!slotAboveEntrySp)
+      return false;
+    auto ty = dyn_cast<IntegerType>(st.getValue().getType());
+    if (!ty || ty.getWidth() % 8 != 0)
+      return false;
+    int64_t bytes = ty.getWidth() / 8;
+    auto [stBase, stOff] = decomposeBaseOffset(st.getAddr());
+    if (stBase != entrySp || stOff + bytes > 0)
+      return false;
+    mem = st.getMem();
+  }
+  return mem == entryMem;
+}
+
+static bool trySpecializeThunkCall(mach::CallOp call, func::FuncOp callerFn,
+                                   uint64_t calleeAddr,
+                                   const PureCalleeInfo &info,
+                                   const BinaryImage &image,
+                                   const PureCallFoldOptions &opts,
+                                   const common::ArchInfo &arch) {
+  if (!info.inlineFn || info.thunkArgIdx >= arch.numValues)
+    return false;
+
+  Value callerPtr = call.getArgs()[info.thunkArgIdx];
+  auto ptrDecomp = decomposeBaseOffset(callerPtr);
+  Value ptrBase = ptrDecomp.first;
+  int64_t ptrOff = ptrDecomp.second;
+  auto spDecomp = decomposeBaseOffset(call.getArgs()[arch.spIdx]);
+  Value spBase = spDecomp.first;
+  int64_t callSpOff = spDecomp.second;
+  bool ptrIsCallerStack =
+      (ptrBase == callerFn.getArgument(arch.spIdx) && spBase == ptrBase &&
+       ptrOff >= callSpOff);
+
+  struct CallerField {
+    int64_t relOff;
+    unsigned bytes;
+    Value val;
+  };
+  SmallVector<CallerField, 16> fields;
+  SmallVector<std::pair<int64_t, int64_t>, 16> covered;
+  Value curMem = call.getArgs()[arch.memIdx];
+  for (unsigned steps = 0; steps < 64; ++steps) {
+    auto st = curMem.getDefiningOp<mach::StoreOp>();
+    if (!st)
+      break;
+    curMem = st.getMem();
+    auto stTy = dyn_cast<IntegerType>(st.getValue().getType());
+    if (!stTy || stTy.getWidth() % 8 != 0)
+      break;
+    unsigned stBytes = stTy.getWidth() / 8;
+    auto [stBase, stOff] = decomposeBaseOffset(st.getAddr());
+    if (stBase == ptrBase) {
+      int64_t rel = stOff - ptrOff;
+      int64_t lo = rel, hi = rel + int64_t(stBytes);
+      bool overlaps = false;
+      for (auto [clo, chi] : covered)
+        if (lo < chi && clo < hi) {
+          overlaps = true;
+          break;
+        }
+      if (!overlaps && rel >= -512 && rel <= 512)
+        fields.push_back({rel, stBytes, st.getValue()});
+      covered.push_back({lo, hi});
+    } else if (ptrIsCallerStack && matchPattern(st.getAddr(), m_Constant())) {
+      continue;
+    } else {
+      break;
+    }
+  }
+  if (fields.empty())
+    return false;
+
+  MLIRContext *ctx = callerFn.getContext();
+  auto substituteEntryLoads = [&](func::FuncOp targetFn,
+                                  SmallVectorImpl<Value> &extraCallerVals) {
+    Block &entry = targetFn.getBody().front();
+    Value calleePtr = entry.getArgument(info.thunkArgIdx);
+    Value calleeSp = entry.getArgument(arch.spIdx);
+    Value calleeMem = entry.getArgument(arch.memIdx);
+    OpBuilder sb(ctx);
+    sb.setInsertionPoint(&entry.front());
+    IRMapping valMap;
+
+    std::function<Value(Value, unsigned &)> cloneExpr = [&](Value v,
+                                                            unsigned &budget) -> Value {
+      auto [vb, vo] = decomposeBaseOffset(v);
+      if (vb == ptrBase && v.getType() == calleePtr.getType()) {
+        if (vo == ptrOff) {
+          valMap.map(v, calleePtr);
+          return calleePtr;
+        }
+        auto it = valMap.lookupOrNull(v);
+        if (it)
+          return it;
+        auto ty = cast<IntegerType>(calleePtr.getType());
+        Value dc = arith::ConstantOp::create(
+            sb, calleePtr.getLoc(), sb.getIntegerAttr(ty, vo - ptrOff));
+        Value res = arith::AddIOp::create(sb, calleePtr.getLoc(), calleePtr, dc);
+        valMap.map(v, res);
+        return res;
+      }
+      if (Value existing = valMap.lookupOrNull(v))
+        return existing;
+      APInt k;
+      if (matchPattern(v, m_ConstantInt(&k))) {
+        Value c = arith::ConstantOp::create(
+            sb, calleePtr.getLoc(), sb.getIntegerAttr(v.getType(), k));
+        valMap.map(v, c);
+        return c;
+      }
+      if (Operation *op = v.getDefiningOp();
+          op && op->getNumResults() == 1 && budget > 0 &&
+          isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::AndIOp,
+              arith::OrIOp, arith::XOrIOp, arith::ShLIOp, arith::ShRUIOp,
+              arith::ShRSIOp, arith::ExtUIOp, arith::ExtSIOp, arith::TruncIOp,
+              arith::CmpIOp, arith::SelectOp, mach::SliceOp, mach::InsertOp,
+              mach::ConcatOp>(op)) {
+        bool allInt = true;
+        for (Value o : op->getOperands()) {
+          auto ity = dyn_cast<IntegerType>(o.getType());
+          if (!ity || ity.getWidth() > 64) {
+            allInt = false;
+            break;
+          }
+        }
+        if (allInt) {
+          --budget;
+          for (Value o : op->getOperands())
+            (void)cloneExpr(o, budget);
+          Operation *cloned = sb.clone(*op, valMap);
+          valMap.map(v, cloned->getResult(0));
+          return cloned->getResult(0);
+        }
+      }
+      BlockArgument extra =
+          entry.addArgument(v.getType(), calleePtr.getLoc());
+      extraCallerVals.push_back(v);
+      valMap.map(v, extra);
+      return extra;
+    };
+
+    bool anySubst = false;
+    for (int round = 0; round < 2; ++round) {
+      bool roundChanged = false;
+      SmallVector<mach::LoadOp, 16> loads;
+      for (Operation &op : entry)
+        if (auto ld = dyn_cast<mach::LoadOp>(op))
+          loads.push_back(ld);
+      for (mach::LoadOp ld : loads) {
+        auto ldTy = dyn_cast<IntegerType>(ld.getType());
+        if (!ldTy || ldTy.getWidth() % 8 != 0)
+          continue;
+        unsigned ldBytes = ldTy.getWidth() / 8;
+        auto [ldBase, ldOff] = decomposeBaseOffset(ld.getAddr());
+        if (ldBase != calleePtr)
+          continue;
+        const CallerField *match = nullptr;
+        for (const CallerField &f : fields)
+          if (f.relOff == ldOff && f.bytes == ldBytes) {
+            match = &f;
+            break;
+          }
+        if (!match)
+          continue;
+        bool aboveEntrySp = ptrIsCallerStack && (ptrOff + ldOff >= callSpOff);
+        if (!memChainDisjointFromCallerSlot(ld.getMem(), calleeMem, calleeSp,
+                                            aboveEntrySp))
+          continue;
+        unsigned budget = 64;
+        Value repl = cloneExpr(match->val, budget);
+        if (repl.getType() != ld.getType())
+          continue;
+        ld.getResult().replaceAllUsesWith(repl);
+        ld.erase();
+        roundChanged = true;
+        anySubst = true;
+      }
+      if (!roundChanged)
+        break;
+    }
+    if (!extraCallerVals.empty()) {
+      targetFn.setFunctionType(FunctionType::get(
+          ctx, entry.getArgumentTypes(), targetFn.getResultTypes()));
+    }
+    return anySubst;
+  };
+
+  ScopedDiagnosticHandler silence(ctx, [](Diagnostic &) { return success(); });
+
+  // 1. Probe the cached entry block to resolve the indirect jump target.
+  std::optional<uint64_t> resolvedDst;
+  {
+    OwningOpRef<ModuleOp> probeMod = ModuleOp::create(UnknownLoc::get(ctx));
+    auto probeFn = cast<func::FuncOp>(info.inlineFn->clone());
+    probeMod->push_back(probeFn);
+    SmallVector<Value, 4> probeExtra;
+    if (!substituteEntryLoads(probeFn, probeExtra))
+      return false;
+    foldSimpleCancellations(probeFn);
+    PassManager pm(ctx);
+    pm.addPass(createCanonicalizerPass());
+    pm.addPass(createCSEPass());
+    pm.addNestedPass<func::FuncOp>(createFoldImageLoadsPass(image));
+    pm.addPass(createCanonicalizerPass());
+    pm.addPass(createCSEPass());
+    if (failed(pm.run(*probeMod)))
+      return false;
+    foldSimpleCancellations(probeFn);
+    PassManager pm2(ctx);
+    pm2.addPass(createCanonicalizerPass());
+    pm2.addPass(createCSEPass());
+    if (failed(pm2.run(*probeMod)))
+      return false;
+    if (!probeFn.getBody().hasOneBlock())
+      return false;
+    auto ji = dyn_cast<mach::JumpIndirectOp>(
+        probeFn.getBody().front().getTerminator());
+    if (!ji)
+      return false;
+    APInt dstInt;
+    if (matchPattern(ji.getTarget(), m_ConstantInt(&dstInt)) &&
+        dstInt.getBitWidth() <= 64) {
+      resolvedDst = dstInt.getZExtValue();
+    } else if (opts.proveConstantValue) {
+      resolvedDst = opts.proveConstantValue(ji.getTarget(), 0);
+    }
+  }
+  if (!resolvedDst || !image.isExecutable(*resolvedDst)) {
+    if (getenv("KRAFTWERK_THUNK_DEBUG"))
+      llvm::errs() << "thunk 0x" << llvm::utohexstr(calleeAddr)
+                   << ": probe did not resolve target\n";
+    return false;
+  }
+  if (getenv("KRAFTWERK_THUNK_DEBUG"))
+    llvm::errs() << "thunk 0x" << llvm::utohexstr(calleeAddr)
+                 << ": probe resolved -> 0x" << llvm::utohexstr(*resolvedDst)
+                 << "\n";
+
+  // 2. Lift the thunk with the resolved jump target, apply the same entry-load
+  // substitutions, and simplify it.
+  OwningOpRef<ModuleOp> specMod = ModuleOp::create(UnknownLoc::get(ctx));
+  LiftOptions lopts;
+  lopts.maxInstructions = 512;
+  lopts.stubUntranslatable = true;
+  lopts.indirectTargets[info.thunkJmpAddr] = {*resolvedDst};
+  auto specOrErr =
+      liftForImage(*specMod, image, calleeAddr, "thunk_spec", lopts);
+  if (failed(specOrErr))
+    return false;
+  func::FuncOp specFn = *specOrErr;
+  if (specFn.isExternal() || specFn.getNumArguments() != arch.numValues)
+    return false;
+
+  {
+    PassManager prePm(ctx);
+    prePm.addPass(createCanonicalizerPass());
+    prePm.addPass(createCSEPass());
+    if (failed(prePm.run(*specMod)))
+      return false;
+  }
+
+  SmallVector<Value, 4> specExtra;
+  if (!substituteEntryLoads(specFn, specExtra)) {
+    if (getenv("KRAFTWERK_THUNK_DEBUG"))
+      llvm::errs() << "thunk 0x" << llvm::utohexstr(calleeAddr)
+                   << ": spec substituteEntryLoads failed\n";
+    return false;
+  }
+  foldSimpleCancellations(specFn);
+
+  {
+    PassManager pm(ctx);
+    auto canon = [&] {
+      pm.addPass(createCanonicalizerPass());
+      pm.addPass(createCSEPass());
+    };
+    canon();
+    pm.addNestedPass<func::FuncOp>(createFoldImageLoadsPass(image));
+    canon();
+    if (opts.convention != Convention::None)
+      pm.addNestedPass<func::FuncOp>(createPruneStatePass(opts.convention));
+    PromoteStackOptions po;
+    po.convention = opts.convention;
+    for (int r = 0; r < 2; ++r) {
+      pm.addNestedPass<func::FuncOp>(createPromoteStackPass(po));
+      canon();
+      pm.addNestedPass<func::FuncOp>(createFoldImageLoadsPass(image));
+      canon();
+    }
+    if (opts.mbaPass) {
+      pm.addNestedPass<func::FuncOp>(opts.mbaPass());
+      canon();
+      pm.addNestedPass<func::FuncOp>(createFoldImageLoadsPass(image));
+      pm.addNestedPass<func::FuncOp>(createPromoteStackPass(po));
+      canon();
+    }
+    if (failed(pm.run(*specMod)))
+      return false;
+    foldSimpleCancellations(specFn);
+    PassManager pm2(ctx);
+    pm2.addPass(createCanonicalizerPass());
+    pm2.addPass(createCSEPass());
+    pm2.addNestedPass<func::FuncOp>(createFoldImageLoadsPass(image));
+    pm2.addNestedPass<func::FuncOp>(createPromoteStackPass(po));
+    pm2.addPass(createCanonicalizerPass());
+    pm2.addPass(createCSEPass());
+    if (failed(pm2.run(*specMod)))
+      return false;
+  }
+
+  if (!specFn.getBody().hasOneBlock()) {
+    if (getenv("KRAFTWERK_THUNK_DEBUG")) {
+      llvm::errs() << "thunk 0x" << llvm::utohexstr(calleeAddr)
+                   << ": spec has " << specFn.getBody().getBlocks().size()
+                   << " blocks\n";
+      specFn.print(llvm::errs());
+      llvm::errs() << "\n";
+    }
+    return false;
+  }
+  Block &specBlk = specFn.getBody().front();
+  Value specEntrySp = specBlk.getArgument(arch.spIdx);
+  Value specEntryMem = specBlk.getArgument(arch.memIdx);
+
+  unsigned opCount = 0;
+  for (Operation &op : specBlk.without_terminator()) {
+    ++opCount;
+    if (opCount > 64)
+      return false;
+    if (auto ld = dyn_cast<mach::LoadOp>(op)) {
+      if (ld.getMem() != specEntryMem)
+        return false;
+      continue;
+    }
+    if (op.getDialect() && op.getDialect()->getNamespace() == "arith")
+      continue;
+    if (isa<mach::SliceOp, mach::InsertOp, mach::ConcatOp, mach::FlagOpOp,
+            mach::UndefOp>(op))
+      continue;
+    return false;
+  }
+
+  auto buildMapping = [&]() {
+    IRMapping map;
+    for (unsigned i = 0; i < arch.numValues; ++i)
+      map.map(specBlk.getArgument(i), call.getArgs()[i]);
+    for (unsigned k = 0; k < specExtra.size(); ++k)
+      map.map(specBlk.getArgument(arch.numValues + k), specExtra[k]);
+    return map;
+  };
+
+  OpBuilder b(call);
+  Location loc = call.getLoc();
+  if (auto ji = dyn_cast<mach::JumpIndirectOp>(specBlk.getTerminator())) {
+    if (ji.getState().size() != arch.numValues ||
+        ji.getState()[arch.spIdx] != specEntrySp ||
+        ji.getState()[arch.memIdx] != specEntryMem) {
+      if (getenv("KRAFTWERK_THUNK_DEBUG")) {
+        llvm::errs() << "thunk 0x" << llvm::utohexstr(calleeAddr)
+                     << ": tail-call sp/mem mismatch\n";
+        specFn.print(llvm::errs());
+        llvm::errs() << "\n";
+      }
+      return false;
+    }
+    IRMapping map = buildMapping();
+    for (Operation &op : specBlk.without_terminator())
+      b.clone(op, map);
+    Value newTarget = map.lookupOrDefault(ji.getTarget());
+    SmallVector<Value, 72> newArgs;
+    newArgs.reserve(arch.numValues);
+    for (Value a : ji.getState())
+      newArgs.push_back(map.lookupOrDefault(a));
+    auto newCall = mach::CallOp::create(b, loc, call.getResultTypes(),
+                                        newTarget, newArgs);
+    if (auto imp = ji->getAttrOfType<StringAttr>("kraftwerk.import"))
+      newCall->setAttr("kraftwerk.import", imp);
+    else if (auto ld = newTarget.getDefiningOp<mach::LoadOp>()) {
+      APInt slot;
+      if (matchPattern(ld.getAddr(), m_ConstantInt(&slot)) &&
+          slot.getBitWidth() <= 64)
+        if (auto imp = image.importAt(slot.getZExtValue()))
+          newCall->setAttr("kraftwerk.import", StringAttr::get(ctx, *imp));
+    }
+    for (unsigned i = 0; i < arch.numValues; ++i)
+      call.getResult(i).replaceAllUsesWith(newCall.getResult(i));
+    call.erase();
+    return true;
+  }
+
+  if (auto ret = dyn_cast<func::ReturnOp>(specBlk.getTerminator())) {
+    if (ret.getNumOperands() != arch.numValues)
+      return false;
+    if (ret.getOperand(arch.memIdx) != specEntryMem)
+      return false;
+    if (!constantSpDelta(ret.getOperand(arch.spIdx), specEntrySp))
+      return false;
+    IRMapping map = buildMapping();
+    for (Operation &op : specBlk.without_terminator())
+      b.clone(op, map);
+    for (unsigned i = 0; i < arch.numValues; ++i)
+      call.getResult(i).replaceAllUsesWith(
+          map.lookupOrDefault(ret.getOperand(i)));
+    call.erase();
+    return true;
+  }
+
+  return false;
+}
+
 struct FoldPureCallsPass
     : PassWrapper<FoldPureCallsPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FoldPureCallsPass)
@@ -2306,6 +2888,12 @@ struct FoldPureCallsPass
       }
       PureCalleeInfo &info = it->second;
       if (info.kind == PureCalleeInfo::Impure)
+        continue;
+      if (info.kind == PureCalleeInfo::ThunkDispatcher) {
+        (void)trySpecializeThunkCall(call, fn, addr, info, image, opts, *arch);
+        continue;
+      }
+      if (opts.onlyThunkDispatchers)
         continue;
       if (info.bits && opts.detectedConstants)
         (*opts.detectedConstants)[addr] = {info.bits, info.constVal};

@@ -1059,8 +1059,21 @@ private:
           work.push_back(s2.getResult());
           continue;
         }
-        if (isa<func::ReturnOp>(u))
+        if (auto call = dyn_cast<mach::CallOp>(u)) {
+          if (opts.convention != Convention::None && hi <= 0) {
+            Lat at = get(call.getArgs()[sp]);
+            if (at.kind == Lat::SP && lo >= at.off + argArea()) {
+              work.push_back(call.getResult(arch->memIdx));
+              continue;
+            }
+          }
+          return true;
+        }
+        if (isa<func::ReturnOp>(u)) {
+          if (hi > 0)
+            return true;
           continue;
+        }
         if (auto br = dyn_cast<BranchOpInterface>(u)) {
           for (unsigned i = 0; i < u->getNumSuccessors(); ++i) {
             SuccessorOperands so = br.getSuccessorOperands(i);
@@ -1156,6 +1169,7 @@ private:
       }
     };
     std::vector<std::pair<int64_t, unsigned>> spSetRanges;
+    std::vector<std::pair<int64_t, int64_t>> deadTopSlots;
     auto access = [&](Operation *op, Value addr, Type t) {
       Lat l = get(addr);
       if (l.kind == Lat::Top || l.kind == Lat::Bottom) {
@@ -1192,36 +1206,45 @@ private:
         // reads (forwarded above) does not escape.
         Lat dest = get(st.getAddr());
         Lat val = get(st.getValue());
-        if (dest.kind == Lat::SP && val.isSP()) {
+        if (dest.kind == Lat::SP && (val.isSP() || val.kind == Lat::Top)) {
           int64_t lo = dest.off,
                   hi = dest.off +
                        st.getValue().getType().getIntOrFloatBitWidth() / 8;
-          if (!storedValueObserved(st, lo, hi)) {
-            access(op, st.getAddr(), st.getValue().getType());
-            return;
-          }
-          auto allEncoded = [&]() {
-            auto isEnc = [](int64_t o) {
-              return o < -(int64_t(1) << 24) || o > (int64_t(1) << 24);
-            };
-            if (val.kind == Lat::SP)
-              return isEnc(val.off);
-            for (int64_t o : val.offs)
-              if (!isEnc(o))
-                return false;
-            return true;
-          };
-          if (trackParked && hi - lo == arch->pointerBytes &&
-              parkedPointerTracked(lo, allEncoded())) {
-            // Private unless outside code can reach the slot (checked
-            // against the final escape floor below).
-            if (val.kind == Lat::SP)
+          if (hi <= 0 && !storedValueObserved(st, lo, hi)) {
+            if (val.kind == Lat::Top)
+              deadTopSlots.push_back({lo, hi});
+            else if (val.kind == Lat::SP)
               parked.push_back({lo, val.off});
             else
               for (int64_t o : val.offs)
                 parked.push_back({lo, o});
             access(op, st.getAddr(), st.getValue().getType());
             return;
+          }
+          if (val.isSP()) {
+            auto allEncoded = [&]() {
+              auto isEnc = [](int64_t o) {
+                return o < -(int64_t(1) << 24) || o > (int64_t(1) << 24);
+              };
+              if (val.kind == Lat::SP)
+                return isEnc(val.off);
+              for (int64_t o : val.offs)
+                if (!isEnc(o))
+                  return false;
+              return true;
+            };
+            if (trackParked && hi - lo == arch->pointerBytes &&
+                parkedPointerTracked(lo, allEncoded())) {
+              // Private unless outside code can reach the slot (checked
+              // against the final escape floor below).
+              if (val.kind == Lat::SP)
+                parked.push_back({lo, val.off});
+              else
+                for (int64_t o : val.offs)
+                  parked.push_back({lo, o});
+              access(op, st.getAddr(), st.getValue().getType());
+              return;
+            }
           }
         }
         static const bool debug = getenv("KRAFTWERK_PROMOTE_DEBUG") != nullptr;
@@ -1272,6 +1295,11 @@ private:
           changed = true;
         }
     }
+    for (auto [lo, hi] : deadTopSlots)
+      if (hi > escapeFloor) {
+        fail("stack address stored to memory");
+        return false;
+      }
     markSaveSlots();
     static const bool debug = getenv("KRAFTWERK_PROMOTE_DEBUG") != nullptr;
     // Overlapping accesses form regions. A region whose widest access

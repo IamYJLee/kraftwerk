@@ -136,3 +136,7 @@
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"via_thunk","abi":"win64"}' | FileCheck %s --check-prefix=THUNKLIFT
 # THUNKLIFT: define {{.*}}i64 @via_thunk(i64 %rcx)
 # THUNKLIFT: call i32 @SetEvent(ptr
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"SetEvent","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=THUNKSELF
+# THUNKSELF: BOOL SetEvent(HANDLE rcx) {
+# THUNKSELF-NOT: jump_indirect
+# THUNKSELF: __imp_SetEvent(rcx);

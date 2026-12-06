@@ -773,6 +773,36 @@ int main(int argc, char **argv) {
       !abi.empty() || mbaSimplify) {
     pm.addNestedPass<mlir::func::FuncOp>(
         kraftwerk::x86::createFoldImageLoadsPass(*image));
+    pm.addPass(mlir::createCanonicalizerPass());
+    pm.addPass(mlir::createCSEPass());
+    if (resolve || mbaSimplify) {
+      kraftwerk::x86::PureCallFoldOptions pco;
+      if (!abi.empty())
+        if (auto c = parseConv(abi))
+          pco.convention = *c;
+      pco.onlyThunkDispatchers = !mbaSimplify;
+#ifdef KRAFTWERK_HAVE_SIMBA
+      if (mbaSimplify) {
+        pco.mbaPass = [] { return kraftwerk::mba::createSimplifyMBAPass({}); };
+        pco.proveConstantValue = kraftwerk::mba::proveConstantValue;
+      }
+#endif
+      pm.addNestedPass<mlir::func::FuncOp>(
+          kraftwerk::x86::createFoldPureCallsPass(*image, pco));
+      pm.addPass(mlir::createCanonicalizerPass());
+      pm.addPass(mlir::createCSEPass());
+      pm.addNestedPass<mlir::func::FuncOp>(
+          kraftwerk::x86::createFoldImageLoadsPass(*image));
+      if (!abi.empty()) {
+        if (auto c = parseConv(abi)) {
+          kraftwerk::x86::PromoteStackOptions po;
+          po.convention = *c;
+          po.stackArgBytes = stackArgBytes;
+          pm.addNestedPass<mlir::func::FuncOp>(
+              kraftwerk::x86::createPromoteStackPass(po));
+        }
+      }
+    }
     if (!noVectorize)
       pm.addPass(kraftwerk::createMachVectorize());
     pm.addPass(mlir::createCanonicalizerPass());
