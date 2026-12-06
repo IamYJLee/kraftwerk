@@ -314,6 +314,15 @@ def : Sem<["FMOVWSr", "FMOVSWr", "FMOVXDr", "FMOVDXr"], [(set (op 0), (op 1))]>;
 def : Sem<["CNTv8i8", "CNTv16i8"],
           [(set (op 0), (lanes 8, $x, (op 1), (ctpop $x)))]>;
 def : Sem<["ADDVv8i8v", "ADDVv16i8v"], [(set (op 0), (hadd 8, (op 1)))]>;
+// ARMv8.2 SHA-3 vector instructions (EOR3, BCAX, RAX1, XAR).
+def : Sem<["EOR3"], [(set (op 0), (xor (xor (op 1), (op 2)), (op 3)))]>;
+def : Sem<["BCAX"], [(set (op 0), (xor (op 1), (and (op 2), (not (op 3)))))]>;
+def : Sem<["RAX1"],
+          [(bind $r, (lanes 64, $x, (op 2), (ror $x, (cst 63, 64)))),
+           (set (op 0), (xor (op 1), $r))]>;
+def : Sem<["XAR"],
+          [(bind $x, (xor (op 1), (op 2))),
+           (set (op 0), (lanes 64, $l, $x, (ror $l, (immx 3, 1))))]>;
 
 //===--- System calls ------------------------------------------------------===//
 

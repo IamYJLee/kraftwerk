@@ -1,0 +1,10 @@
+# ARMv8.2 SHA-3 vector instructions: eor3, bcax, rax1, xar.
+# RUN: kraftwerk-lift --arch=aarch64 --hex \
+# RUN:   "20 0c 02 ce  24 0c 22 ce  25 8c 62 ce  26 20 82 ce  c0 03 5f d6" \
+# RUN:   -O | FileCheck %s
+# CHECK-NOT: mach.stub
+# CHECK: arith.xori %arg37, %arg38 : i128
+# CHECK: arith.xori {{.*}}, %arg39 : i128
+# CHECK: arith.andi %arg38, {{.*}} : i128
+# CHECK: arith.shrui {{.*}} : vector<2xi64>
+# CHECK: arith.shli {{.*}} : vector<2xi64>

@@ -21,6 +21,7 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "mlir/Pass/Pass.h"
@@ -726,6 +727,261 @@ static bool tryFoldBinarySelectLoad(
   return true;
 }
 
+struct UniqueBiasedHit {
+  bool unique = false;
+  uint64_t slotAddr = 0;
+  uint64_t rawVal = 0;
+  uint64_t biasedPtr = 0;
+};
+
+struct BiasScanKey {
+  uint64_t segAddr;
+  uint64_t align8;
+  uint64_t bias;
+  bool operator<(const BiasScanKey &o) const {
+    return std::tie(segAddr, align8, bias) <
+           std::tie(o.segAddr, o.align8, o.bias);
+  }
+};
+
+/// Scan a read-only segment `seg` at 8-byte alignment `align8` for slots whose
+/// 64-bit value + `bias` points into a mapped read-only region of `image`.
+/// Returns `{unique = true, ...}` only if strictly ONE slot in the entire
+/// segment produces a valid read-only pointer.
+static UniqueBiasedHit scanUniqueBiasedSlot(
+    const BinaryImage &image, const BinaryImage::Segment &seg, uint64_t align8,
+    uint64_t bias, std::map<BiasScanKey, UniqueBiasedHit> &cache) {
+  BiasScanKey key{seg.addr, align8 & 7, bias};
+  if (auto it = cache.find(key); it != cache.end())
+    return it->second;
+
+  UniqueBiasedHit hit;
+  unsigned count = 0;
+  uint64_t start = seg.addr + (((align8 & 7) - (seg.addr & 7)) & 7);
+  uint64_t end = seg.addr + seg.bytes.size();
+  for (uint64_t slot = start; slot + 8 <= end; slot += 8) {
+    ArrayRef<uint8_t> bytes = image.readOnlyBytes(slot, 8);
+    if (bytes.size() != 8)
+      continue;
+    uint64_t raw = 0;
+    for (unsigned i = 0; i < 8; ++i)
+      raw |= uint64_t(bytes[i]) << (8 * i);
+    uint64_t ptr = raw + bias;
+    if (!image.readOnlyBytes(ptr, 8).empty()) {
+      ++count;
+      if (count > 1) {
+        hit.unique = false;
+        break;
+      }
+      hit.unique = true;
+      hit.slotAddr = slot;
+      hit.rawVal = raw;
+      hit.biasedPtr = ptr;
+    }
+  }
+  cache.emplace(key, hit);
+  return hit;
+}
+
+/// Check if `v` (a biased pointer `load(...) + bias`) is dereferenced as the
+/// address of a `mach.load` (either directly or after adding an offset).
+static bool isDereferencedAsPointer(Value v, unsigned depth = 0) {
+  if (depth > 3)
+    return false;
+  for (OpOperand &use : v.getUses()) {
+    Operation *u = use.getOwner();
+    if (auto ld = dyn_cast<mach::LoadOp>(u)) {
+      if (use.getOperandNumber() == 1) // addr operand
+        return true;
+    } else if (isa<arith::AddIOp, arith::SubIOp>(u)) {
+      if (isDereferencedAsPointer(u->getResult(0), depth + 1))
+        return true;
+    }
+  }
+  return false;
+}
+
+/// Fold a 2-level biased read-only outer pointer-table load:
+///   outer = load(baseConst + (ext(f(x)) << 3))
+///   innerBase = outer + biasConst   (biasConst != 0, dereferenced by a load)
+/// When strictly ONE 8-byte slot in `baseConst`'s read-only segment produces a
+/// valid mapped read-only pointer `*(slot) + biasConst`, any other value of `x`
+/// would immediately trap on the inner dereference. We fold `outer` to that
+/// unique slot's value and propagate the uniquely solved `x` within blocks
+/// dominated by `outer`.
+static bool tryFoldUniqueBiasedOuterTable(
+    const BinaryImage &image, mach::LoadOp ld,
+    std::map<BiasScanKey, UniqueBiasedHit> &biasCache, DominanceInfo &dom) {
+  if (!ld.getType().isInteger(64))
+    return false;
+
+  // Find a non-zero constant bias added to `ld` whose result is dereferenced.
+  std::optional<uint64_t> bias;
+  for (Operation *u : ld.getResult().getUsers()) {
+    APInt k;
+    if (auto add = dyn_cast<arith::AddIOp>(u)) {
+      if ((add.getLhs() == ld.getResult() &&
+           matchPattern(add.getRhs(), m_ConstantInt(&k))) ||
+          (add.getRhs() == ld.getResult() &&
+           matchPattern(add.getLhs(), m_ConstantInt(&k)))) {
+        if (k.getBitWidth() <= 64 && !k.isZero() &&
+            isDereferencedAsPointer(add.getResult())) {
+          bias = k.getZExtValue();
+          break;
+        }
+      }
+    } else if (auto sub = dyn_cast<arith::SubIOp>(u)) {
+      if (sub.getLhs() == ld.getResult() &&
+          matchPattern(sub.getRhs(), m_ConstantInt(&k)) &&
+          k.getBitWidth() <= 64 && !k.isZero() &&
+          isDereferencedAsPointer(sub.getResult())) {
+        bias = uint64_t(0) - k.getZExtValue();
+        break;
+      }
+    }
+  }
+  if (!bias)
+    return false;
+
+  // Decompose addr = baseConst + (ext(idxExpr) << 3).
+  auto addrAdd = ld.getAddr().getDefiningOp<arith::AddIOp>();
+  if (!addrAdd)
+    return false;
+  APInt baseAP;
+  Value scaled;
+  if (matchPattern(addrAdd.getLhs(), m_ConstantInt(&baseAP)))
+    scaled = addrAdd.getRhs();
+  else if (matchPattern(addrAdd.getRhs(), m_ConstantInt(&baseAP)))
+    scaled = addrAdd.getLhs();
+  else
+    return false;
+  if (baseAP.getActiveBits() > 64)
+    return false;
+  uint64_t baseConst = baseAP.getZExtValue();
+
+  auto shl = scaled.getDefiningOp<arith::ShLIOp>();
+  APInt shiftAmt;
+  if (!shl || !matchPattern(shl.getRhs(), m_ConstantInt(&shiftAmt)) ||
+      shiftAmt != 3)
+    return false;
+
+  Value extVal = shl.getLhs();
+  Value idxExpr = extVal;
+  bool isSignedExt = false;
+  if (auto e = extVal.getDefiningOp<arith::ExtSIOp>()) {
+    idxExpr = e.getIn();
+    isSignedExt = true;
+  } else if (auto e = extVal.getDefiningOp<arith::ExtUIOp>()) {
+    idxExpr = e.getIn();
+    isSignedExt = false;
+  }
+  if (!isInt64OrLess(idxExpr.getType()))
+    return false;
+  unsigned idxW = idxExpr.getType().getIntOrFloatBitWidth();
+
+  // Locate the read-only segment containing `baseConst`.
+  const BinaryImage::Segment *seg = nullptr;
+  for (const BinaryImage::Segment &s : image.segments()) {
+    if (baseConst >= s.addr && baseConst < s.addr + s.bytes.size()) {
+      seg = &s;
+      break;
+    }
+  }
+  if (!seg || image.readOnlyBytes(baseConst, 8).empty())
+    return false;
+
+  UniqueBiasedHit hit =
+      scanUniqueBiasedSlot(image, *seg, baseConst & 7, *bias, biasCache);
+  if (!hit.unique)
+    return false;
+
+  int64_t diffBytes = int64_t(hit.slotAddr - baseConst);
+  if ((diffBytes & 7) != 0)
+    return false;
+  int64_t delta = diffBytes / 8;
+  if (idxW < 64) {
+    if (isSignedExt) {
+      int64_t lo = -(int64_t(1) << (idxW - 1));
+      int64_t hi = (int64_t(1) << (idxW - 1)) - 1;
+      if (delta < lo || delta > hi)
+        return false;
+    } else {
+      if (delta < 0 || uint64_t(delta) >= (uint64_t(1) << idxW))
+        return false;
+    }
+  }
+
+  // Invert up to 2 bijective ops on `idxExpr` (`x + c`, `x - c`, `x ^ c`) to
+  // recover the underlying runtime key `x` and its unique value `solvedVal`.
+  Value key = idxExpr;
+  uint64_t solvedVal = maskBits(uint64_t(delta), idxW);
+  for (int step = 0; step < 2; ++step) {
+    APInt k;
+    if (auto add = key.getDefiningOp<arith::AddIOp>()) {
+      if (matchPattern(add.getRhs(), m_ConstantInt(&k)) && k.getBitWidth() <= 64) {
+        solvedVal = maskBits(solvedVal - k.getZExtValue(), idxW);
+        key = add.getLhs();
+        continue;
+      }
+      if (matchPattern(add.getLhs(), m_ConstantInt(&k)) && k.getBitWidth() <= 64) {
+        solvedVal = maskBits(solvedVal - k.getZExtValue(), idxW);
+        key = add.getRhs();
+        continue;
+      }
+    } else if (auto sub = key.getDefiningOp<arith::SubIOp>()) {
+      if (matchPattern(sub.getRhs(), m_ConstantInt(&k)) && k.getBitWidth() <= 64) {
+        solvedVal = maskBits(solvedVal + k.getZExtValue(), idxW);
+        key = sub.getLhs();
+        continue;
+      }
+      if (matchPattern(sub.getLhs(), m_ConstantInt(&k)) && k.getBitWidth() <= 64) {
+        solvedVal = maskBits(k.getZExtValue() - solvedVal, idxW);
+        key = sub.getRhs();
+        continue;
+      }
+    } else if (auto xr = key.getDefiningOp<arith::XOrIOp>()) {
+      if (matchPattern(xr.getRhs(), m_ConstantInt(&k)) && k.getBitWidth() <= 64) {
+        solvedVal = maskBits(solvedVal ^ k.getZExtValue(), idxW);
+        key = xr.getLhs();
+        continue;
+      }
+      if (matchPattern(xr.getLhs(), m_ConstantInt(&k)) && k.getBitWidth() <= 64) {
+        solvedVal = maskBits(solvedVal ^ k.getZExtValue(), idxW);
+        key = xr.getRhs();
+        continue;
+      }
+    }
+    break;
+  }
+
+  Block *ldBlock = ld->getBlock();
+  OpBuilder b(ld);
+  Location loc = ld.getLoc();
+  Value rawC = arith::ConstantOp::create(
+      b, loc, ld.getType(), b.getIntegerAttr(ld.getType(), hit.rawVal));
+  ld.getResult().replaceAllUsesWith(rawC);
+  ld.erase();
+
+  // Propagate `key == solvedVal` to every use in `ldBlock` (where `ld`
+  // unconditionally executed) and blocks dominated by `ldBlock`.
+  if (!matchPattern(key, m_Constant())) {
+    Type keyTy = key.getType();
+    unsigned kw = keyTy.getIntOrFloatBitWidth();
+    OpBuilder kb(ldBlock, ldBlock->begin());
+    Value keyC = arith::ConstantOp::create(
+        kb, loc, keyTy, kb.getIntegerAttr(keyTy, APInt(kw, solvedVal)));
+    SmallVector<OpOperand *, 8> toReplace;
+    for (OpOperand &use : key.getUses()) {
+      Block *ub = use.getOwner()->getBlock();
+      if (ub == ldBlock || dom.dominates(ldBlock, ub))
+        toReplace.push_back(&use);
+    }
+    for (OpOperand *u : toReplace)
+      u->set(keyC);
+  }
+  return true;
+}
+
 struct FoldImageLoadsPass
     : PassWrapper<FoldImageLoadsPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FoldImageLoadsPass)
@@ -742,6 +998,24 @@ struct FoldImageLoadsPass
 
   void runOnOperation() override {
     DenseMap<Operation *, x86::ChainWrites> writeCache;
+    std::map<BiasScanKey, UniqueBiasedHit> biasCache;
+    // Apple AArch64 stack-probe helper (`___chkstk_darwin`): probes stack pages
+    // and preserves every register and live memory by ABI.
+    SmallVector<mach::CallOp> probes;
+    getOperation().walk([&](mach::CallOp call) {
+      auto imp = call->getAttrOfType<StringAttr>("kraftwerk.import");
+      if (!imp)
+        return;
+      if (imp.getValue().ends_with("__chkstk_darwin") &&
+          call.getArgs().size() == call.getResults().size())
+        probes.push_back(call);
+    });
+    for (mach::CallOp call : probes) {
+      for (unsigned i = 0; i < call.getNumResults(); ++i)
+        call.getResult(i).replaceAllUsesWith(call.getArgs()[i]);
+      call.erase();
+    }
+    DominanceInfo dom(getOperation());
     // Iterate briefly because folding a constant pointer-base load exposes
     // table addresses for subsequent byte-table folds.
     for (int round = 0; round < 3; ++round) {
@@ -772,6 +1046,7 @@ struct FoldImageLoadsPass
           continue;
         }
         if (tryFoldBinarySelectLoad(image, ld, writeCache) ||
+            tryFoldUniqueBiasedOuterTable(image, ld, biasCache, dom) ||
             tryFoldByteTableLoad(image, ld, writeCache))
           changed = true;
       }
