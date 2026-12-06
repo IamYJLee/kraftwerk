@@ -1,7 +1,8 @@
 Kraftwerk(TM) (c) 2026 Peter Garba
-MLIR-based lifter and deobfuscator for x86-64, i386, AArch64, ARMv7, Android DEX
-and JavaScript, with deobfuscation (jump-table resolution, MBA simplification
-with SiMBA++, VM devirtualization) and Kraftwerk Studio, a local web UI.
+MLIR-based lifter and deobfuscator for x86-64, i386, AArch64, ARMv7, Android DEX,
+JavaScript and WebAssembly, with deobfuscation (jump-table resolution, MBA
+simplification with SiMBA++, VM devirtualization) and Kraftwerk Studio, a local
+web UI.
 
 Contents
   bin/kraftwerk-server   Kraftwerk Studio: kraftwerk-server BINARY, then open
@@ -9,12 +10,14 @@ Contents
   bin/kraftwerk-lift     command-line lifter (--help)
   bin/kraftwerk-dex      Android DEX/APK lifter and deobfuscator (--help)
   bin/kraftwerk-js       JavaScript / HTML lifter and deobfuscator (--help)
+  bin/kraftwerk-wasm     WebAssembly lifter and deobfuscator (--help)
 
 Quick start
   kraftwerk-server path/to/binary
   kraftwerk-lift path/to/binary --func=main --resolve --abi=sysv --emit=llvm
   kraftwerk-dex --emit=java --deobfuscate app.apk
   kraftwerk-js --deobfuscate obfuscated.js
+  kraftwerk-wasm --deobfuscate --emit=c module.wasm
 
 Studio's agent pane talks to a local OpenAI-compatible LLM endpoint
 (default http://127.0.0.1:8080/v1, e.g. llama-server); everything else runs

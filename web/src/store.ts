@@ -9,6 +9,7 @@ import {
 } from './api';
 import { loadDexSession, refreshDexAnnotations } from './components/DexPanes';
 import { loadJsSession, refreshJsView } from './components/JsPanes';
+import { loadWasmSession } from './components/WasmPanes';
 
 export type ThemeName =
   | 'dark' | 'light' | 'solarized-dark' | 'solarized-light' | 'nord' | 'monokai' | 'classic'
@@ -218,6 +219,14 @@ export async function loadSession(session: SessionInfo | null) {
   if (!session) return;
   // Lift options are remembered across binaries: an ABI of the other
   // architecture falls back to none.
+  if (session.kind === 'wasm') {
+    await loadWasmSession(session.name);
+    try {
+      const saved = await api.getExtra('agent');
+      if (saved && Array.isArray(saved.chat)) setState({ chat: saved.chat, agentItems: saved.items ?? [] });
+    } catch { /* none */ }
+    return;
+  }
   if (session.kind === 'js') {
     await loadJsSession(session.name);
     try {

@@ -5,7 +5,10 @@
 #include "kraftwerk/Support/Copyright.h"
 #include "kraftwerk/Target/Wasm/Deobfuscate.h"
 #include "kraftwerk/Target/Wasm/LiftWasm.h"
+#include "kraftwerk/Target/Wasm/VMDevirt.h"
 #include "kraftwerk/Wasm/Decoder.h"
+#include "kraftwerk/Wasm/Fingerprints.h"
+#include "kraftwerk/Wasm/Interpreter.h"
 #include "kraftwerk/Wasm/Module.h"
 #include "kraftwerk/Wasm/WAT.h"
 
@@ -28,7 +31,7 @@ static cl::opt<bool> listFuncs("list-functions",
 static cl::opt<std::string> funcOpt("func",
                                     cl::desc("function name or index to inspect/lift"));
 static cl::opt<std::string> emitOpt(
-    "emit", cl::desc("wat | sections | strings | ir | llvm | llvm-opt | c"),
+    "emit", cl::desc("wat | sections | strings | libraries | ir | vmir | llvm | llvm-opt | c"),
     cl::init("wat"));
 static cl::opt<bool> showOffsets("offsets",
                                  cl::desc("show file byte offsets in WAT output"));
@@ -45,9 +48,18 @@ static cl::opt<bool> mbaOpt(
 static cl::opt<bool> snapshotOpt(
     "snapshot",
     cl::desc("treat active data segments as read-only when folding constant loads"));
+static cl::opt<bool> runStartOpt(
+    "run-start",
+    cl::desc("run start/__wasm_call_ctors in the sandboxed interpreter before extracting strings or folding data"));
+static cl::opt<std::string> emulateOpt(
+    "emulate",
+    cl::desc("run FUNC(arg0,arg1,...) in the sandboxed Wasm interpreter and print the result"));
 static cl::opt<bool> deobfStatsOpt(
     "deobfuscate-stats",
     cl::desc("print deobfuscation statistics on stderr"));
+static cl::opt<bool> devirtOpt(
+    "devirtualize",
+    cl::desc("devirtualize bytecode interpreters running over constant data segments"));
 
 int main(int argc, char **argv) {
   InitLLVM init(argc, argv);
@@ -86,14 +98,91 @@ int main(int argc, char **argv) {
     return 0;
   }
 
+  if (!emulateOpt.empty()) {
+    StringRef spec(emulateOpt);
+    StringRef fnName = spec.take_until([](char c) { return c == '('; }).trim();
+    auto idx = mod.findFunc(fnName);
+    if (!idx) {
+      errs() << "function not found: " << fnName << "\n";
+      return 1;
+    }
+    const FuncType *ft = mod.funcType(*idx);
+    std::vector<WasmVal> args;
+    size_t lp = spec.find('(');
+    size_t rp = spec.rfind(')');
+    if (lp != StringRef::npos && rp != StringRef::npos && rp > lp + 1) {
+      SmallVector<StringRef> parts;
+      spec.slice(lp + 1, rp).split(parts, ',');
+      for (size_t i = 0; i < parts.size(); ++i) {
+        StringRef tok = parts[i].trim();
+        ValType vt = (ft && i < ft->params.size()) ? ft->params[i] : ValType::I32;
+        if (vt == ValType::I64) {
+          int64_t v = 0;
+          tok.getAsInteger(0, v);
+          args.push_back(WasmVal::i64(v));
+        } else if (vt == ValType::F64) {
+          args.push_back(WasmVal::f64(std::stod(tok.str())));
+        } else if (vt == ValType::F32) {
+          args.push_back(WasmVal::f32(std::stof(tok.str())));
+        } else {
+          int64_t v = 0;
+          tok.getAsInteger(0, v);
+          args.push_back(WasmVal::i32(static_cast<int32_t>(v)));
+        }
+      }
+    }
+    Interpreter interp(mod);
+    if (runStartOpt) {
+      auto ir = interp.runInit();
+      if (!ir.ok)
+        errs() << "; warning: start/init failed: " << ir.error << "\n";
+    }
+    ExecResult res = interp.call(*idx, args);
+    if (!res.ok) {
+      errs() << "emulate failed (" << res.steps << " steps): " << res.error << "\n";
+      return 1;
+    }
+    outs() << mod.funcDisplayName(*idx) << " -> ";
+    if (res.results.empty()) {
+      outs() << "void";
+    } else {
+      for (size_t i = 0; i < res.results.size(); ++i) {
+        if (i) outs() << ", ";
+        outs() << res.results[i].format();
+      }
+    }
+    outs() << " (" << res.steps << " steps)\n";
+    return 0;
+  }
+
   if (emitOpt == "sections") {
     outs() << printSectionsSummary(mod);
     return 0;
   }
 
+  if (emitOpt == "libraries") {
+    auto libs = identifyWasmLibraries(mod);
+    if (libs.empty()) {
+      outs() << "; no recognized toolchains, runtimes, or crypto constants\n";
+    } else {
+      for (const auto &m : libs)
+        outs() << m.kind << "\t" << m.name << "\t" << m.detail << "\n";
+    }
+    return 0;
+  }
+
   if (emitOpt == "strings") {
-    for (const DataString &s : mod.extractStrings())
-      outs() << formatv("0x{0:x-6}  seg {1}  \"{2}\"\n", s.addr, s.segIdx, s.value);
+    if (runStartOpt) {
+      Interpreter interp(mod);
+      auto ir = interp.runInit();
+      if (!ir.ok)
+        errs() << "; warning: start/init failed: " << ir.error << "\n";
+      for (const DataString &s : interp.extractMemoryStrings())
+        outs() << formatv("0x{0:x-6}  page {1}  \"{2}\"\n", s.addr, s.segIdx, s.value);
+    } else {
+      for (const DataString &s : mod.extractStrings())
+        outs() << formatv("0x{0:x-6}  seg {1}  \"{2}\"\n", s.addr, s.segIdx, s.value);
+    }
     return 0;
   }
 
@@ -113,7 +202,8 @@ int main(int argc, char **argv) {
     return 0;
   }
 
-  if (emitOpt == "ir" || emitOpt == "llvm" || emitOpt == "llvm-opt" || emitOpt == "c") {
+  if (emitOpt == "ir" || emitOpt == "vmir" || emitOpt == "llvm" ||
+      emitOpt == "llvm-opt" || emitOpt == "c") {
     mlir::MLIRContext ctx;
     LiftOptions lopts;
     lopts.cleanup = true;
@@ -134,17 +224,56 @@ int main(int argc, char **argv) {
       return 1;
     }
 
+    std::unique_ptr<Interpreter> startInterp;
+    if (runStartOpt && (deobfuscateOpt || devirtOpt || emitOpt == "vmir")) {
+      startInterp = std::make_unique<Interpreter>(mod);
+      auto ir = startInterp->runInit();
+      if (!ir.ok) {
+        if (deobfStatsOpt)
+          errs() << "; start/init not applied: " << ir.error << "\n";
+        startInterp.reset();
+      }
+    }
+
+    if (devirtOpt || emitOpt == "vmir") {
+      VMDevirtOptions vopts;
+      std::map<uint32_t, std::vector<uint8_t>> snap;
+      if (startInterp) {
+        for (uint32_t p = 0; p < 16; ++p) {
+          if (auto sl = startInterp->readSlice(static_cast<uint64_t>(p) * 65536, 65536))
+            snap[p] = std::move(*sl);
+        }
+        vopts.memorySnapshot = &snap;
+      }
+      auto runOne = [&](uint32_t fi) {
+        auto vr = devirtualizeWasmFunction(mod, fi, **mlirMod, vopts);
+        if (deobfStatsOpt && vr.devirtualized)
+          errs() << "; " << mod.funcDisplayName(fi) << ": " << vr.note << "\n";
+      };
+      if (targetIdx) {
+        runOne(*targetIdx);
+      } else {
+        for (const FuncBody &fb : mod.functions)
+          runOne(fb.funcIdx);
+      }
+    }
+
     if (deobfuscateOpt) {
       DeobfuscateOptions dopts;
       dopts.mba = mbaOpt;
       dopts.opaquePredicates = mbaOpt;
-      dopts.snapshot = snapshotOpt;
+      dopts.snapshot = snapshotOpt || runStartOpt;
+      if (startInterp) {
+        dopts.readSnapshotBytes = [&startInterp](uint64_t addr, size_t len) {
+          return startInterp->readSlice(addr, len);
+        };
+      }
       DeobfuscateStats st = deobfuscateWasmIR(**mlirMod, mod, dopts);
       if (deobfStatsOpt)
         errs() << "; deobfuscation: " << st.format() << "\n";
     }
 
-    if (emitOpt == "ir") {
+    if (emitOpt == "ir" || emitOpt == "vmir") {
       (*mlirMod)->print(outs());
       outs() << "\n";
       return 0;

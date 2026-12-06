@@ -15,6 +15,8 @@
 #include "kraftwerk/Service/DexTools.h"
 #include "kraftwerk/Service/JsSession.h"
 #include "kraftwerk/Service/JsTools.h"
+#include "kraftwerk/Service/WasmSession.h"
+#include "kraftwerk/Service/WasmTools.h"
 #include "kraftwerk/Service/VarNames.h"
 #include "kraftwerk/Service/JNI.h"
 #include "kraftwerk/Service/Disassembler.h"
@@ -259,6 +261,7 @@ struct State {
   std::shared_ptr<Session> session;
   std::shared_ptr<DexSession> dex; // a DEX/APK instead of a native binary
   std::shared_ptr<JsSession> js;   // a JavaScript file
+  std::shared_ptr<WasmSession> wasm; // a WebAssembly module
   std::map<std::string, std::shared_ptr<Job>> jobs;
   std::deque<std::string> jobOrder;
   unsigned nextJob = 1;
@@ -281,6 +284,10 @@ struct State {
   std::shared_ptr<JsSession> currentJs() {
     std::lock_guard<std::mutex> g(mu);
     return js;
+  }
+  std::shared_ptr<WasmSession> currentWasm() {
+    std::lock_guard<std::mutex> g(mu);
+    return wasm;
   }
 };
 
@@ -426,7 +433,19 @@ json::Value jsSessionJson(JsSession &j) {
                       {"lines", int64_t(std::count(v->text.begin(), v->text.end(), '\n'))}};
 }
 
+json::Value wasmSessionJson(WasmSession &w) {
+  return json::Object{{"kind", "wasm"},
+                      {"path", u8(w.path())},
+                      {"name", u8(w.name())},
+                      {"format", "WebAssembly"},
+                      {"functions", int64_t(w.module().totalFuncCount())},
+                      {"imports", int64_t(w.module().importedFuncCount)},
+                      {"exports", int64_t(w.module().exports.size())}};
+}
+
 json::Value currentSessionJson() {
+  if (auto w = state.currentWasm())
+    return wasmSessionJson(*w);
   if (auto j = state.currentJs())
     return jsSessionJson(*j);
   if (auto d = state.currentDex())
@@ -437,6 +456,22 @@ json::Value currentSessionJson() {
 }
 
 bool openSession(const std::string &path, std::string &err) {
+  if (WasmSession::looksLikeWasm(path)) {
+    auto w = WasmSession::open(path);
+    if (!w) {
+      err = llvm::toString(w.takeError());
+      return false;
+    }
+    std::shared_ptr<WasmSession> wp = std::move(*w);
+    addRecentPath(path, "WebAssembly");
+    std::lock_guard<std::mutex> g(state.mu);
+    state.wasm = wp;
+    state.js = nullptr;
+    state.dex = nullptr;
+    state.session = nullptr;
+    state.results = {};
+    return true;
+  }
   if (JsSession::looksLikeJs(path)) {
     auto j = JsSession::open(path);
     if (!j) {
@@ -447,6 +482,7 @@ bool openSession(const std::string &path, std::string &err) {
     addRecentPath(path, "JavaScript");
     std::lock_guard<std::mutex> g(state.mu);
     state.js = jp;
+    state.wasm = nullptr;
     state.dex = nullptr;
     state.session = nullptr;
     state.results = {};
@@ -462,6 +498,7 @@ bool openSession(const std::string &path, std::string &err) {
     addRecentPath(path, dp->format());
     std::lock_guard<std::mutex> g(state.mu);
     state.dex = dp;
+    state.wasm = nullptr;
     state.js = nullptr;
     state.session = nullptr;
     state.results = {};
@@ -480,6 +517,7 @@ bool openSession(const std::string &path, std::string &err) {
   {
     std::lock_guard<std::mutex> g(state.mu);
     state.session = sp;
+    state.wasm = nullptr;
     state.dex = nullptr;
     state.js = nullptr;
     state.results = {};
@@ -886,8 +924,73 @@ void runJsAgent(json::Object body, std::shared_ptr<JsSession> js, EventStream &e
   ev.send("done", json::Object{});
 }
 
+void runWasmAgent(json::Object body, std::shared_ptr<WasmSession> wasm, EventStream &ev) {
+  AgentConfig cfg;
+  {
+    std::lock_guard<std::mutex> g(state.mu);
+    cfg = state.agent;
+  }
+  state.agentCancel = false;
+  json::Array messages;
+  messages.push_back(json::Object{{"role", "system"}, {"content", wasmAgentSystemPrompt(*wasm)}});
+  if (const json::Object *ctx = body.getObject("context")) {
+    if (auto f = ctx->getString("function"); f && !f->empty())
+      messages.push_back(json::Object{{"role", "system"}, {"content", json::fixUTF8("Current function: " + f->str())}});
+  }
+  if (const json::Array *hist = body.getArray("messages"))
+    for (const json::Value &m : *hist)
+      messages.push_back(m);
+  WasmToolContext tctx{*wasm, state.results,
+                       [&](const std::string &type, json::Value data) { ev.send(type, std::move(data)); }};
+  for (unsigned step = 0; step < cfg.maxSteps; ++step) {
+    std::string error;
+    auto msg = streamCompletion(cfg, messages, ev, error, wasmToolSchemas());
+    if (!msg) {
+      ev.send("error", json::Object{{"message", error}});
+      break;
+    }
+    json::Object forHistory = *msg;
+    forHistory.erase("reasoning_content");
+    ev.send("message", json::Object(forHistory));
+    messages.push_back(json::Object(forHistory));
+    const json::Array *tcs = msg->getArray("tool_calls");
+    if (!tcs || tcs->empty())
+      break;
+    for (const json::Value &tv : *tcs) {
+      const json::Object *tc = tv.getAsObject();
+      const json::Object *fn = tc ? tc->getObject("function") : nullptr;
+      if (!fn) continue;
+      std::string id = tc->getString("id").value_or("").str();
+      std::string name = fn->getString("name").value_or("").str();
+      std::string args = fn->getString("arguments").value_or("{}").str();
+      ev.send("tool_call", json::Object{{"id", id}, {"name", name}, {"arguments", args}});
+      auto t0 = std::chrono::steady_clock::now();
+      std::string out = runWasmTool(tctx, name, args);
+      double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      std::string forModel = out;
+      if (out.size() > cfg.maxToolChars) {
+        unsigned rid = state.results.next++;
+        state.results.results[rid] = out;
+        forModel = json::fixUTF8(out.substr(0, cfg.maxToolChars)) +
+                   formatv("\n[cut: {0} of {1} characters shown; result#{2}]", cfg.maxToolChars, out.size(), rid).str();
+      }
+      ev.send("tool_result", json::Object{{"id", id}, {"name", name},
+                                          {"content", json::fixUTF8(out.substr(0, 200000))},
+                                          {"chars", int64_t(out.size())}, {"seconds", secs}});
+      json::Object toolMsg{{"role", "tool"}, {"tool_call_id", id}, {"name", name}, {"content", forModel}};
+      ev.send("message", json::Object(toolMsg));
+      messages.push_back(std::move(toolMsg));
+      if (!ev.alive() || state.agentCancel.load()) break;
+    }
+    if (!ev.alive() || state.agentCancel.load()) break;
+  }
+  ev.send("done", json::Object{});
+}
+
 void runAgent(json::Object body, httplib::DataSink &sink) {
   EventStream ev(sink);
+  if (auto w = state.currentWasm())
+    return runWasmAgent(std::move(body), w, ev);
   if (auto js = state.currentJs())
     return runJsAgent(std::move(body), js, ev);
   if (auto dex = state.currentDex())
@@ -2857,7 +2960,88 @@ void addRoutes(httplib::Server &svr) {
     sendJson(res, json::Object{{"ok", true}});
   });
 
+  // --- WebAssembly sessions ---
+  svr.Get("/api/wasm/functions", [](const httplib::Request &, httplib::Response &res) {
+    auto w = state.currentWasm();
+    if (!w) return sendError(res, "no WebAssembly module is open", 409);
+    json::Array arr;
+    for (const auto &f : w->functions())
+      arr.push_back(json::Object{{"index", int64_t(f.index)}, {"name", u8(f.name)},
+                                 {"signature", u8(f.signature)}, {"imported", f.imported},
+                                 {"exported", f.exported}, {"size", int64_t(f.byteSize)},
+                                 {"insns", int64_t(f.insns)}});
+    sendJson(res, std::move(arr));
+  });
+  svr.Get("/api/wasm/wat", [](const httplib::Request &req, httplib::Response &res) {
+    auto w = state.currentWasm();
+    if (!w) return sendError(res, "no WebAssembly module is open", 409);
+    uint32_t idx = 0;
+    if (llvm::StringRef(req.get_param_value("func")).getAsInteger(0, idx))
+      return sendError(res, "bad func index");
+    auto out = w->wat(idx, true);
+    json::Array offs;
+    for (uint32_t o : out.lineOffsets) offs.push_back(int64_t(o));
+    sendJson(res, json::Object{{"text", u8(out.text)}, {"offsets", std::move(offs)}});
+  });
+  svr.Get("/api/wasm/lift", [](const httplib::Request &req, httplib::Response &res) {
+    auto w = state.currentWasm();
+    if (!w) return sendError(res, "no WebAssembly module is open", 409);
+    uint32_t idx = 0;
+    if (llvm::StringRef(req.get_param_value("func")).getAsInteger(0, idx))
+      return sendError(res, "bad func index");
+    bool deobf = !req.has_param("deobf") || req.get_param_value("deobf") != "0";
+    bool mba = !req.has_param("mba") || req.get_param_value("mba") != "0";
+    bool runStart = req.has_param("run_start") && req.get_param_value("run_start") == "1";
+    bool devirt = req.has_param("devirt") && req.get_param_value("devirt") == "1";
+    auto out = w->lift(idx, deobf, mba, runStart, devirt);
+    sendJson(res, json::Object{{"ok", out.ok}, {"pseudo", u8(out.pseudoC)},
+                               {"ir", u8(out.ir)}, {"llvm", u8(out.llvm)},
+                               {"llvmOpt", u8(out.llvmOpt)}, {"stats", u8(out.stats)},
+                               {"error", u8(out.error)}});
+  });
+  svr.Get("/api/wasm/strings", [](const httplib::Request &req, httplib::Response &res) {
+    auto w = state.currentWasm();
+    if (!w) return sendError(res, "no WebAssembly module is open", 409);
+    bool runStart = req.has_param("run_start") && req.get_param_value("run_start") == "1";
+    json::Array arr;
+    for (const auto &s : w->strings(runStart))
+      arr.push_back(json::Object{{"addr", hex(s.addr)}, {"value", u8(s.value)}});
+    sendJson(res, std::move(arr));
+  });
+  svr.Get("/api/wasm/libraries", [](const httplib::Request &, httplib::Response &res) {
+    auto w = state.currentWasm();
+    if (!w) return sendError(res, "no WebAssembly module is open", 409);
+    json::Array arr;
+    for (const auto &m : w->libraries())
+      arr.push_back(json::Object{{"kind", u8(m.kind)}, {"name", u8(m.name)}, {"detail", u8(m.detail)}});
+    sendJson(res, std::move(arr));
+  });
+  svr.Post("/api/wasm/rename", [](const httplib::Request &req, httplib::Response &res) {
+    auto w = state.currentWasm();
+    if (!w) return sendError(res, "no WebAssembly module is open", 409);
+    auto body = parseBody(req, res);
+    if (!body) return;
+    auto idx = body->getInteger("index");
+    if (!idx || *idx < 0) return sendError(res, "missing index");
+    w->renameFunc(static_cast<uint32_t>(*idx), body->getString("name").value_or("").str());
+    sendJson(res, json::Object{{"ok", true}});
+  });
+  svr.Post("/api/wasm/comment", [](const httplib::Request &req, httplib::Response &res) {
+    auto w = state.currentWasm();
+    if (!w) return sendError(res, "no WebAssembly module is open", 409);
+    auto body = parseBody(req, res);
+    if (!body) return;
+    auto off = body->getInteger("offset");
+    if (!off || *off < 0) return sendError(res, "missing offset");
+    w->setComment(static_cast<uint32_t>(*off), body->getString("comment").value_or("").str());
+    sendJson(res, json::Object{{"ok", true}});
+  });
+
   svr.Get("/api/extra", [](const httplib::Request &req, httplib::Response &res) {
+    if (auto w = state.currentWasm()) {
+      std::string v = w->extra(req.get_param_value("key"));
+      return res.set_content(v.empty() ? "null" : v, "application/json");
+    }
     if (auto j = state.currentJs()) {
       std::string v = j->extra(req.get_param_value("key"));
       return res.set_content(v.empty() ? "null" : v, "application/json");
@@ -2876,6 +3060,10 @@ void addRoutes(httplib::Server &svr) {
     if (!v) {
       llvm::consumeError(v.takeError());
       return sendError(res, "invalid JSON");
+    }
+    if (auto w = state.currentWasm()) {
+      w->setExtra(req.get_param_value("key"), req.body);
+      return sendJson(res, json::Object{{"ok", true}});
     }
     if (auto j = state.currentJs()) {
       j->setExtra(req.get_param_value("key"), req.body);
@@ -3406,7 +3594,10 @@ void addRoutes(httplib::Server &svr) {
   });
 
   svr.Get("/api/agent/tools", [](const httplib::Request &, httplib::Response &res) {
-    sendJson(res, state.currentJs() ? jsToolSchemas() : state.currentDex() ? dexToolSchemas() : toolSchemas());
+    sendJson(res, state.currentWasm() ? wasmToolSchemas()
+                  : state.currentJs() ? jsToolSchemas()
+                  : state.currentDex() ? dexToolSchemas()
+                  : toolSchemas());
   });
 
   svr.Post("/api/agent/stop", [](const httplib::Request &, httplib::Response &res) {
@@ -3425,6 +3616,10 @@ void addRoutes(httplib::Server &svr) {
       llvm::raw_string_ostream os(args);
       args.clear();
       os << *a;
+    }
+    if (auto w = state.currentWasm()) {
+      WasmToolContext wctx{*w, state.results, nullptr};
+      return sendJson(res, json::Object{{"output", runWasmTool(wctx, name, args)}});
     }
     if (auto js = state.currentJs()) {
       JsToolContext jctx{*js, state.results, nullptr};
@@ -3645,6 +3840,17 @@ int main(int argc, char **argv) {
       if (!job->error.empty())
         llvm::errs() << job->error << "\n";
       return job->error.empty() ? 0 : 1;
+    }
+    if (!oneTool.empty() && WasmSession::looksLikeWasm(inputFile)) {
+      auto w = WasmSession::open(inputFile);
+      if (!w) {
+        llvm::errs() << inputFile << ": " << llvm::toString(w.takeError()) << "\n";
+        return 1;
+      }
+      WasmToolContext wctx{**w, state.results, nullptr};
+      std::string out = runWasmTool(wctx, oneTool, oneToolArgs);
+      llvm::outs() << out;
+      return llvm::StringRef(out).starts_with("error:") ? 1 : 0;
     }
     if (!oneTool.empty() && JsSession::looksLikeJs(inputFile)) {
       auto j = JsSession::open(inputFile);

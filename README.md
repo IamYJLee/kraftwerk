@@ -6,32 +6,35 @@
 
 <p align="center">
   An MLIR-based lifter and deobfuscator for obfuscated code.<br>
-  x86-64 · i386 · AArch64 · ARMv7 · Android DEX · JavaScript<br>
-  ELF · PE · Mach-O (macOS, iOS) · APK / DEX · JS / HTML
+  x86-64 · i386 · AArch64 · ARMv7 · Android DEX · JavaScript · WebAssembly<br>
+  ELF · PE · Mach-O (macOS, iOS) · APK / DEX · JS / HTML · Wasm
 </p>
 
 ---
 
-Kraftwerk lifts machine code, Dalvik bytecode and JavaScript into MLIR,
-simplifies it there, and gives you LLVM IR, pseudo C, Java or deobfuscated
+Kraftwerk lifts machine code, Dalvik bytecode, JavaScript and WebAssembly into
+MLIR, simplifies it there, and gives you LLVM IR, pseudo C, Java or deobfuscated
 JavaScript back. It is built for code that does not want to be read:
 computed jumps, opaque predicates, mixed boolean-arithmetic (MBA), encrypted
 strings, flattened control flow and virtual-machine protection.
 
 - **Exact lifting.** Registers are SSA values from the first instruction;
   flags are lazy; memory is an explicit token chain. Semantics are
-  differentially tested against Unicorn and real hardware.
+  differentially tested against Unicorn, real hardware and Node/V8 WebAssembly.
 - **Deobfuscation that proves what it does.** Jump tables and computed jumps
   are resolved exactly (unresolved edges stay visible), MBA expressions are
   simplified with [SiMBA++](https://github.com/pgarba/SiMBA-) and proven equivalent, DEX strings are decrypted
-  and flattened methods un-flattened, and JavaScript is deobfuscated in a
+  and flattened methods un-flattened, JavaScript is deobfuscated in a
   sandboxed evaluator and MLIR pipeline (string arrays including base64/RC4,
   proxy objects, control-flow unflattening, `eval`/`Function`/JSFuck
-  unpacking, anti-debug/self-defending guards, and int32 MBA / Z3 opaque
-  predicates).
-- **VM devirtualization**: a native or JavaScript function that runs an
-  interpreter over constant bytecode is evaluated through it; the recovered
-  program is kept in the IR as a `vm` dialect.
+  unpacking, anti-debug/self-defending guards, embedded `.wasm` extraction,
+  and int32 MBA / Z3 opaque predicates), and WebAssembly modules are lifted
+  through a `wasm` dialect with shadow-stack promotion, `br_table` unflattening,
+  constant data-segment folding, sandboxed `start`/constructor execution and
+  SiMBA++/Z3 simplification.
+- **VM devirtualization**: a native, JavaScript or WebAssembly function that
+  runs an interpreter over constant bytecode is evaluated through it; the
+  recovered program is kept in the IR as a `vm` dialect.
 - **CVE matching**: give a CVE id and Kraftwerk fetches the advisory and the
   fix commit, finds the changed functions in the binary (also stripped) and
   checks their lifted code for the fix. Guards the fix adds
@@ -77,6 +80,9 @@ kraftwerk-dex --emit=java --deobfuscate app.apk
 
 # Deobfuscate JavaScript (or inline <script> blocks in HTML)
 kraftwerk-js --deobfuscate obfuscated.js
+
+# Lift and deobfuscate a WebAssembly module to pseudo C
+kraftwerk-wasm --deobfuscate --emit=c module.wasm
 ```
 
 Every tool prints its options with `--help`.
@@ -245,6 +251,29 @@ function checksum(_0x5bd287) {
 }
 ```
 
+### WebAssembly
+
+`test/Inputs/wasm/vm.c` compiles four bytecode VMs (a `br_table` stack VM, a
+rolling-key XOR-encrypted VM, a branching register VM, and a `call_indirect`
+handler-table VM) to `.wasm` with `clang --target=wasm32 -O2`. With
+`--devirtualize`, each interpreter collapses directly to clean pseudo C and
+difftests bit-for-bit against Node/V8:
+
+```sh
+kraftwerk-wasm vm.wasm --func=vm_abs_diff --devirtualize --emit=c
+kraftwerk-wasm vm.wasm --func=vm_table --devirtualize --emit=c
+```
+
+```c
+uint32_t vm_abs_diff(uint32_t a0, uint32_t a1) {
+    return a0 < a1 ? a1 - a0 : a0 - a1;
+}
+
+uint32_t vm_table(uint32_t a0, uint32_t a1) {
+    return (a1 ^ 3) * (a0 + 7);
+}
+```
+
 ### More from the command line
 
 ```sh
@@ -256,6 +285,8 @@ kraftwerk-lift --hex "48 8d 04 37 c3" --abi=sysv         # raw bytes
 kraftwerk-lift app --survey --resolve                    # what does not lift yet
 kraftwerk-dex --emit=smali|jir|jni|llvm app.apk          # other DEX views
 kraftwerk-js --deobfuscate --emit=jsir-ssa|vmir|libraries app.js
+kraftwerk-js --deobfuscate --extract-wasm=out/ bundle.js # unpack embedded .wasm
+kraftwerk-wasm --deobfuscate --run-start --emit=wat|ir|vmir|c|strings|libraries app.wasm
 ```
 
 Does a binary contain the fix for a CVE?
@@ -288,6 +319,9 @@ serves the UI; nothing leaves your machine.
   and deobfuscated views, `js` IR, functions and decoded strings panes,
   scope-checked renaming (`n`), comments (`;`), sandboxed expression
   evaluation and bundle/library fingerprinting.
+- WebAssembly modules (`.wasm`) with functions, WAT disassembly, pseudo C /
+  `wasm` IR / LLVM IR views, deobfuscation, MBA, `start`/constructor
+  emulation, VM devirtualization, strings and toolchain/crypto fingerprints.
 - An agent pane that talks to a local OpenAI-compatible endpoint (for
   example `llama-server` on `127.0.0.1:8080`) and uses the lifter's tools
   itself: it lifts, disassembles, searches and renames (functions, and the
@@ -337,10 +371,10 @@ build/bin/kraftwerk-difftest app --abi=sysv --resolve --func=foo:ptr,small
 ## How it works
 
 ```
-  binary / APK / JS · HTML
-       │  decode / parse (Zydis, LLVM MC, own DEX reader, own ES2024 parser)
+  binary / APK / JS · HTML / Wasm
+       │  decode / parse (Zydis, LLVM MC, own DEX / ES2024 / Wasm readers)
        ▼
-  mach / dex / js     SSA values, lazy flags, explicit memory / environments
+  mach / dex / js / wasm   SSA values, lazy flags, explicit memory / environments
        │  resolve indirect jumps (iterate lift + simplify), stack promotion,
        │  calling conventions, string decoding, unflattening, MBA (SiMBA++),
        │  devirtualization (vm)
@@ -364,6 +398,7 @@ that is not devirtualized, with the reason) instead of being guessed.
 - [`docs/vm-dialect.md`](docs/vm-dialect.md): VM devirtualization
 - [`docs/dex-design.md`](docs/dex-design.md): the Android DEX front end
 - [`docs/js-design.md`](docs/js-design.md): the JavaScript front end and deobfuscator
+- [`docs/wasm-design.md`](docs/wasm-design.md): the WebAssembly front end and deobfuscator
 - [`docs/webui.md`](docs/webui.md): Kraftwerk Studio
 - [`docs/security.md`](docs/security.md): security review (hostile
   binaries, the local server, the agent)

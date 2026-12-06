@@ -198,6 +198,125 @@ std::vector<LibraryMatch> kraftwerk::js::identifyLibraries(const AST &ast, const
         strFirst.count("__lodash_hash_undefined__") ? strFirst["__lodash_hash_undefined__"] : strFirst["[object Lodash]"],
         "Lodash utility library");
 
+  auto embedded = extractEmbeddedWasm(ast);
+  for (size_t i = 0; i < embedded.size(); ++i) {
+    add("wasm", "Embedded WebAssembly #" + std::to_string(i), embedded[i].offset,
+        embedded[i].encoding + ", " + std::to_string(embedded[i].bytes.size()) + " bytes");
+  }
+
   (void)scopes;
+  return out;
+}
+
+namespace {
+
+bool hasWasmHeader(const std::vector<uint8_t> &b) {
+  return b.size() >= 8 && b[0] == 0x00 && b[1] == 0x61 && b[2] == 0x73 && b[3] == 0x6D &&
+         b[4] == 0x01 && b[5] == 0x00 && b[6] == 0x00 && b[7] == 0x00;
+}
+
+std::optional<std::vector<uint8_t>> decodeBase64(llvm::StringRef s) {
+  static const int8_t T[128] = {
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+      52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
+      -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+      15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+      -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+      41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+  };
+  std::vector<uint8_t> out;
+  out.reserve((s.size() * 3) / 4);
+  uint32_t acc = 0;
+  int bits = 0;
+  for (unsigned char c : s) {
+    if (c == ' ' || c == '\n' || c == '\r' || c == '\t')
+      continue;
+    if (c >= 128)
+      return std::nullopt;
+    int8_t v = T[c];
+    if (v == -2) break; // '=' padding
+    if (v < 0) return std::nullopt;
+    acc = (acc << 6) | static_cast<uint32_t>(v);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFF));
+    }
+  }
+  return out;
+}
+
+std::optional<std::vector<uint8_t>> decodeHex(llvm::StringRef s) {
+  if (s.size() < 16 || (s.size() % 2) != 0)
+    return std::nullopt;
+  auto nib = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+  };
+  std::vector<uint8_t> out;
+  out.reserve(s.size() / 2);
+  for (size_t i = 0; i < s.size(); i += 2) {
+    int hi = nib(s[i]), lo = nib(s[i + 1]);
+    if (hi < 0 || lo < 0) return std::nullopt;
+    out.push_back(static_cast<uint8_t>((hi << 4) | lo));
+  }
+  return out;
+}
+
+} // namespace
+
+std::vector<EmbeddedWasm> kraftwerk::js::extractEmbeddedWasm(const AST &ast) {
+  std::vector<EmbeddedWasm> out;
+  std::function<void(const Node *)> walk = [&](const Node *n) {
+    if (!n) return;
+    if (n->is(NodeType::Literal) && n->literalKind() == LiteralKind::String) {
+      std::string utf8 = toUTF8(n->ustr);
+      if (utf8.size() >= 11) {
+        llvm::StringRef s(utf8);
+        // Strip optional data URI prefix (`data:application/wasm;base64,...`)
+        size_t b64Pos = s.find("base64,");
+        if (b64Pos != llvm::StringRef::npos)
+          s = s.drop_front(b64Pos + 7);
+        if (s.starts_with("AGFzbQE")) {
+          if (auto dec = decodeBase64(s); dec && hasWasmHeader(*dec))
+            out.push_back({"base64", n->start, std::move(*dec)});
+        } else if (s.starts_with_insensitive("0061736d01000000")) {
+          if (auto dec = decodeHex(s); dec && hasWasmHeader(*dec))
+            out.push_back({"hex", n->start, std::move(*dec)});
+        }
+      }
+    } else if (n->is(NodeType::ArrayExpression) && n->list.size() >= 8) {
+      // Check for `[0, 97, 115, 109, 1, 0, 0, 0, ...]` byte arrays
+      bool ok = true;
+      std::vector<uint8_t> bytes;
+      bytes.reserve(n->list.size());
+      for (const Node *el : n->list) {
+        if (!el || !el->is(NodeType::Literal) || el->literalKind() != LiteralKind::Number ||
+            el->num < 0 || el->num > 255 ||
+            el->num != static_cast<double>(static_cast<int>(el->num))) {
+          ok = false;
+          break;
+        }
+        bytes.push_back(static_cast<uint8_t>(static_cast<int>(el->num)));
+        if (bytes.size() == 8 && !hasWasmHeader(bytes)) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok && hasWasmHeader(bytes))
+        out.push_back({"bytes", n->start, std::move(bytes)});
+    }
+    for (const Node *c : {n->a, n->b, n->c, n->d})
+      walk(c);
+    for (const Node *c : n->list)
+      walk(c);
+    for (const Node *c : n->list2)
+      walk(c);
+  };
+  runWithLargeStack([&] { walk(ast.root); });
   return out;
 }

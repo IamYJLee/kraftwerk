@@ -10,6 +10,7 @@ import {
 } from '../store';
 import { dexContext, openMethod, refreshDexAnnotations, symLabel } from './DexPanes';
 import { gotoLine, jsContext, refreshJsView } from './JsPanes';
+import { refreshWasmFunctions, wasmContext } from './WasmPanes';
 
 // Addresses (native binaries) and DEX method symbols Lpkg/Cls;->name(args)Ret.
 const ADDR = /\b(0x[0-9a-fA-F]{3,16})\b|(L[\w/$]+;->[\w$<>-]+\([\w/$;\[]*\)[\w/$;\[]+)/g;
@@ -111,7 +112,7 @@ export async function askAgent(question: string, selection = '') {
   if (s.agentBusy || !question.trim()) return;
   const userMsg: ChatMessage = { role: 'user', content: question };
   setState({ chat: [...s.chat, userMsg], agentItems: [...s.agentItems, { kind: 'user', text: question }], agentBusy: true });
-  const context = s.session?.kind === 'js' ? { ...jsContext(), selection } : s.session?.kind === 'dex' ? { ...dexContext(), selection } : {
+  const context = s.session?.kind === 'wasm' ? { ...wasmContext(), selection } : s.session?.kind === 'js' ? { ...jsContext(), selection } : s.session?.kind === 'dex' ? { ...dexContext(), selection } : {
     function: s.func?.addr,
     cursor: s.cursor !== null ? hex(s.cursor) : undefined,
     abi: s.liftOptions.abi,
@@ -159,7 +160,8 @@ export async function askAgent(question: string, selection = '') {
           gotoLine(Number(e.data.line));
           break;
         case 'annotate':
-          if (getState().session?.kind === 'js') refreshJsView();
+          if (getState().session?.kind === 'wasm') refreshWasmFunctions();
+          else if (getState().session?.kind === 'js') refreshJsView();
           else if (getState().session?.kind === 'dex') refreshDexAnnotations();
           else if (e.data.vars) reloadLift();
           else refreshAnnotations().then(refreshFunctions);
@@ -212,6 +214,7 @@ export function AgentPane() {
 
   const isDex = session?.kind === 'dex';
   const isJs = session?.kind === 'js';
+  const isWasm = session?.kind === 'wasm';
   useEffect(() => { if (session) pollNaming(); }, [session?.path]);
 
   const send = () => {
@@ -221,7 +224,12 @@ export function AgentPane() {
     askAgent(q);
   };
 
-  const suggestions = isJs ? [
+  const suggestions = isWasm ? [
+    'What does the selected WebAssembly function do?',
+    'Lift and deobfuscate this function, then rename it cleanly.',
+    'Check libraries/crypto fingerprints and strings in this module.',
+    'Emulate this function on sample inputs and describe its output.',
+  ] : isJs ? [
     'What does the function at the cursor do?',
     'Give the variables of this function meaningful names.',
     'Which functions decode strings, and how?',
@@ -246,7 +254,7 @@ export function AgentPane() {
           {agent?.model || reach?.models?.[0] || 'default model'} @ {agent?.endpoint}
           {reach && !reach.local && <span style={{ color: 'var(--warn)' }}> (not local)</span>}
         </span>
-        {!isDex && <button className="btn small" disabled={!session || naming?.running}
+        {!isDex && !isWasm && <button className="btn small" disabled={!session || naming?.running}
                 title={isJs ? 'Let the model name functions and their variables (innermost first) from the formatted code'
                             : 'Let the model name every function (bottom-up, callees first) from its lifted code, strings and imports'}
                 onClick={() => setState({ dialog: { kind: 'nameAll' } })}>Name functions…</button>}

@@ -363,3 +363,13 @@ test/Inputs/wasm/                C/Wasm fixtures (built with clang --target=wasm
 2. **Proposals for v1:** Core 2.0 + sign-ext + non-trapping f2i + bulk-memory + multi-value + reference-types + tail-calls + fixed-width SIMD (`v128`); skip exception handling and WasmGC in v1.
 3. **No `.wasm` re-emission for now:** focus on decoding, WAT, MLIR lifting, deobfuscation, Pseudo C / LLVM IR, Studio integration, JS-embedded Wasm extraction, and VM devirtualization.
 4. **Same repository:** shared SiMBA++, Z3 provers, `vm` dialect, `PseudoC`, service layer, and Kraftwerk Studio.
+
+## Implementation status (W1–W5 complete)
+
+All five milestones are implemented and verified in `test/Wasm/`:
+
+- **W1 — Binary decoder & WAT:** `include/kraftwerk/Wasm/{Module,Decoder,WAT}.h`, `lib/Wasm/{Module,Decoder,WAT}.cpp`, `tools/kraftwerk-wasm/`. Covers Core 2.0, sign-ext, sat-f2i, bulk-memory, multi-value, reference-types, tail-calls, fixed-width `v128` SIMD, and `name`/custom sections. Fuzz-tested (`test/Wasm/errors.test`, `test/Wasm/decode.test`).
+- **W2 — `wasm` MLIR dialect, SSA lifter & LLVM/Pseudo C lowering:** `include/kraftwerk/Dialect/Wasm/`, `lib/Dialect/Wasm/`, `lib/Target/Wasm/LiftWasm.cpp`, `lib/Conversion/WasmToLLVM/WasmToLLVM.cpp`, `utils/kraftwerk-wasm-difftest`. Verified bit-for-bit against Node/V8 (`test/Wasm/difftest.test`).
+- **W3 — Wasm deobfuscation:** `lib/Target/Wasm/Deobfuscate.cpp` — full-CFG SSA shadow-stack promotion (`__stack_pointer`), `!wasm.mem` store-to-load & global forwarding, constant `data`-segment folding, immutable-table `call_indirect` resolution, `br_table`/`cf.cond_br` state-machine jump threading, SiMBA++ MBA simplification, and Z3 opaque-predicate proofs (`test/Wasm/deobfuscate.test`, V8 difftested).
+- **W4 — Sandboxed interpreter, fingerprinting, JS extraction & Studio:** `lib/Wasm/{Interpreter,Fingerprints}.cpp`, `lib/JS/Bundles.cpp` (`--extract-wasm=DIR` for base64, hex, and byte-array payloads), `lib/Service/{WasmSession,WasmTools}.cpp`, `/api/wasm/*` + agent tools in `kraftwerk-server`, and `web/src/components/WasmPanes.tsx` (`test/Wasm/{interp,studio,embedded-js}.test`).
+- **W5 — VM devirtualization via `vm` dialect:** `lib/Target/Wasm/VMDevirt.cpp` — symbolic partial evaluation over constant bytecode data segments with `vm.enter`/`vm.insn`/`vm.exit` trace emission and symbolic branch forking. Verified on stack (`br_table`), rolling-key XOR-encrypted, branching register (`JLT`), and `call_indirect` handler-table VMs, all difftested bit-for-bit against Node/V8 (`test/Wasm/vm-devirt.test`).

@@ -146,9 +146,10 @@ cmake -G Ninja -S "$root" -B "$build" \
   -DMLIR_DIR="$llvm/lib/cmake/mlir" \
   -DKRAFTWERK_WITH_UNICORN=$unicorn \
   ${simba_args[@]+"${simba_args[@]}"}
-cmake --build "$build" -j "$jobs" --target kraftwerk-server kraftwerk-lift kraftwerk-dex kraftwerk-js
+cmake --build "$build" -j "$jobs" --target kraftwerk-server kraftwerk-lift kraftwerk-dex kraftwerk-js kraftwerk-wasm
 "$build/bin/kraftwerk-lift" --version
 "$build/bin/kraftwerk-js" --version
+"$build/bin/kraftwerk-wasm" --version
 
 if [ $package = 1 ]; then
   version=${version:-$(sed -n 's/^project(kraftwerk VERSION \([0-9.]*\).*/\1/p' "$root/CMakeLists.txt")}

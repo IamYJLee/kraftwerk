@@ -1,0 +1,36 @@
+// REQUIRES: wasm-tools
+// RUN: %clang-wasm -O2 %S/../Inputs/wasm/init_crypto.c -o %t.wasm
+// RUN: rm -f %t.wasm.kraftwerk.db
+//
+// List functions via Studio server one-shot tool CLI:
+// RUN: kraftwerk-server %t.wasm --tool=list_functions | FileCheck %s --check-prefix=LIST
+// LIST-DAG: poly_eval
+// LIST-DAG: fnv1a_32
+//
+// Disassemble to WebAssembly text format
+// RUN: kraftwerk-server %t.wasm --tool=view_wat --tool-args='{"function":"poly_eval"}' | FileCheck %s --check-prefix=WAT
+// WAT: (func
+// WAT: i32.mul
+//
+// Lift to Pseudo C:
+// RUN: kraftwerk-server %t.wasm --tool=lift --tool-args='{"function":"poly_eval"}' | FileCheck %s --check-prefix=LIFT
+// LIFT: poly_eval
+// LIFT: return
+//
+// Emulate via agent tool:
+// RUN: kraftwerk-server %t.wasm --tool=emulate --tool-args='{"function":"poly_eval","args":[5,9]}' | FileCheck %s --check-prefix=EMU
+// EMU: poly_eval -> 73
+//
+// Strings after run_start:
+// RUN: kraftwerk-server %t.wasm --tool=strings --tool-args='{"run_start":true}' | FileCheck %s --check-prefix=STRS
+// STRS: kraftwerk-secret-token
+//
+// Libraries:
+// RUN: kraftwerk-server %t.wasm --tool=libraries | FileCheck %s --check-prefix=LIBS
+// LIBS: SHA-256
+//
+// Rename persists in sidecar SQLite database:
+// RUN: kraftwerk-server %t.wasm --tool=rename --tool-args='{"function":"poly_eval","name":"eval_linear"}'
+// RUN: kraftwerk-server %t.wasm --tool=list_functions | FileCheck %s --check-prefix=RENAMED
+// RENAMED: eval_linear
+// RUN: rm -f %t.wasm.kraftwerk.db

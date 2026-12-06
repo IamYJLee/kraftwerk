@@ -1,6 +1,7 @@
 add_mlir_library(KraftwerkTargetWasm
   LiftWasm.cpp
   Deobfuscate.cpp
+  VMDevirt.cpp
 
   LINK_LIBS PUBLIC
   KraftwerkWasm

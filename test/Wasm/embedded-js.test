@@ -1,0 +1,17 @@
+// REQUIRES: wasm-tools
+// RUN: %clang-wasm -O2 %S/../Inputs/wasm/ops.c -o %t.wasm
+// RUN: rm -rf %t.dir
+// RUN: python3 -c 'import base64, sys; raw = open(sys.argv[1], "rb").read(); b = base64.b64encode(raw).decode(); p1, p2 = b[:24], b[24:]; arr = ",".join(str(x) for x in raw); open(sys.argv[2], "w").write("const wasmB64 = \"" + p1 + "\" + \"" + p2 + "\";\nconst wasmArr = new Uint8Array([" + arr + "]);\nWebAssembly.instantiate(wasmArr);\n")' %t.wasm %t.js
+//
+// Deobfuscating folds the split base64 string and extracts both embedded .wasm modules:
+// RUN: kraftwerk-js %t.js --deobfuscate --extract-wasm=%t.dir | FileCheck %s --check-prefix=EXTRACT
+// EXTRACT: embedded_0.wasm{{.*}}base64
+// EXTRACT: embedded_1.wasm{{.*}}bytes
+//
+// Both extracted .wasm modules decode and lift cleanly with kraftwerk-wasm:
+// RUN: kraftwerk-wasm %t.dir/embedded_0.wasm --list-functions | FileCheck %s --check-prefix=SUMMARY
+// SUMMARY: add_u32
+//
+// RUN: kraftwerk-wasm %t.dir/embedded_1.wasm --func=add_u32 --emit=c | FileCheck %s --check-prefix=PSEUDO
+// PSEUDO: add_u32
+// PSEUDO: +

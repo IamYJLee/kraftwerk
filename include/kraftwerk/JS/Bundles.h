@@ -21,13 +21,20 @@
 namespace kraftwerk::js {
 
 struct LibraryMatch {
-  std::string kind;    // "bundle", "helper", "crypto", "library"
+  std::string kind;    // "bundle", "helper", "crypto", "library", "wasm"
   std::string name;    // e.g. "webpack", "SHA-256", "FNV-1a", "Babel _classCallCheck"
   uint32_t offset = 0; // byte offset in ast.source
   std::string detail;  // extra context (module count, matched signature)
 };
 
+struct EmbeddedWasm {
+  std::string encoding; // "base64", "hex", "bytes"
+  uint32_t offset = 0;  // byte offset in ast.source
+  std::vector<uint8_t> bytes;
+};
+
 std::vector<LibraryMatch> identifyLibraries(const AST &ast, const ScopeInfo &scopes);
+std::vector<EmbeddedWasm> extractEmbeddedWasm(const AST &ast);
 
 } // namespace kraftwerk::js
 

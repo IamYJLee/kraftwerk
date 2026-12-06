@@ -1,0 +1,52 @@
+// REQUIRES: wasm-tools, node
+// RUN: %clang-wasm -O2 %S/../Inputs/wasm/vm.c -o %t.wasm
+//
+// 1. Stack VM: emits vm.enter / vm.insn / vm.exit and collapses to straight-line C
+// RUN: kraftwerk-wasm %t.wasm --func=vm_mix --emit=vmir | FileCheck %s --check-prefix=VMIR-MIX
+// VMIR-MIX: func.func @vm_mix
+// VMIR-MIX: vm.enter
+// VMIR-MIX: vm.insn
+// VMIR-MIX: vm.exit
+//
+// RUN: kraftwerk-wasm %t.wasm --func=vm_mix --devirtualize --emit=c | FileCheck %s --check-prefix=C-MIX
+// C-MIX-LABEL: vm_mix(
+// C-MIX-NOT: while
+// C-MIX-NOT: switch
+// C-MIX: return
+//
+// 2. Rolling-key XOR-encrypted bytecode VM collapses cleanly
+// RUN: kraftwerk-wasm %t.wasm --func=vm_keyed --emit=vmir | FileCheck %s --check-prefix=VMIR-KEYED
+// VMIR-KEYED: vm.enter
+// VMIR-KEYED: vm.insn
+// VMIR-KEYED: vm.exit
+//
+// RUN: kraftwerk-wasm %t.wasm --func=vm_keyed --devirtualize --emit=c | FileCheck %s --check-prefix=C-KEYED
+// C-KEYED-LABEL: vm_keyed(
+// C-KEYED-NOT: while
+// C-KEYED: return
+//
+// 3. Branching register VM forks symbolic JLT cleanly
+// RUN: kraftwerk-wasm %t.wasm --func=vm_abs_diff --emit=vmir | FileCheck %s --check-prefix=VMIR-ABS
+// VMIR-ABS: vm.enter
+// VMIR-ABS: cf.cond_br
+// VMIR-ABS: vm.exit
+//
+// RUN: kraftwerk-wasm %t.wasm --func=vm_abs_diff --devirtualize --emit=c | FileCheck %s --check-prefix=C-ABS
+// C-ABS-LABEL: vm_abs_diff(
+// C-ABS-NOT: while
+// C-ABS: return
+//
+// 4. Indirect-call (call_indirect) handler-table VM collapses cleanly
+// RUN: kraftwerk-wasm %t.wasm --func=vm_table --emit=vmir | FileCheck %s --check-prefix=VMIR-TBL
+// VMIR-TBL: vm.enter
+// VMIR-TBL: vm.insn
+// VMIR-TBL: vm.exit
+//
+// RUN: kraftwerk-wasm %t.wasm --func=vm_table --devirtualize --emit=c | FileCheck %s --check-prefix=C-TBL
+// C-TBL-LABEL: vm_table(
+// C-TBL-NOT: while
+// C-TBL: return
+//
+// 5. Differential verification against V8 WebAssembly across all 4 devirtualized VMs!
+// RUN: %python %wasm-difftest kraftwerk-wasm %t.wasm --devirtualize --check 'vm_mix:i32,i32->i32' 'vm_keyed:i32,i32->i32' 'vm_abs_diff:i32,i32->i32' 'vm_table:i32,i32->i32' | FileCheck %s --check-prefix=DIFF
+// DIFF: PASS: all 4 functions matched V8 WebAssembly

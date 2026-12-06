@@ -1,0 +1,23 @@
+// REQUIRES: wasm-tools
+// RUN: %clang-wasm -O2 %S/../Inputs/wasm/init_crypto.c -o %t.wasm
+//
+// Before running constructors, the encrypted string is NOT in static data:
+// RUN: kraftwerk-wasm %t.wasm --emit=strings | FileCheck %s --check-prefix=STATIC
+// STATIC-NOT: kraftwerk-secret-token
+//
+// After --run-start executes __wasm_call_ctors, the decrypted string appears:
+// RUN: kraftwerk-wasm %t.wasm --run-start --emit=strings | FileCheck %s --check-prefix=DECRYPTED
+// DECRYPTED: kraftwerk-secret-token
+//
+// Emulate pure exported function: 5 * 7 + 9 * 3 + 11 = 73
+// RUN: kraftwerk-wasm %t.wasm --emulate='poly_eval(5,9)' | FileCheck %s --check-prefix=EMU1
+// EMU1: poly_eval -> 73
+//
+// Emulate reading decrypted memory after --run-start: secret_buf[0] == 'k' (107)
+// RUN: kraftwerk-wasm %t.wasm --run-start --emulate='secret_byte(0)' | FileCheck %s --check-prefix=EMU2
+// EMU2: secret_byte -> 107
+//
+// Crypto / compiler fingerprinting detects FNV-1a and SHA-256 constants:
+// RUN: kraftwerk-wasm %t.wasm --emit=libraries | FileCheck %s --check-prefix=LIBS
+// LIBS-DAG: crypto{{.*}}SHA-256
+// LIBS-DAG: crypto{{.*}}FNV-1a

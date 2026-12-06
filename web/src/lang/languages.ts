@@ -202,9 +202,40 @@ const cParser: StreamParser<unknown> = {
   languageData: { commentTokens: { line: '//' } },
 };
 
+const watKeywords = new Set([
+  'module', 'type', 'func', 'param', 'result', 'local', 'global', 'mut', 'memory',
+  'table', 'elem', 'data', 'import', 'export', 'start', 'block', 'loop', 'if', 'else',
+  'end', 'br', 'br_if', 'br_table', 'return', 'call', 'call_indirect', 'return_call',
+  'return_call_indirect', 'drop', 'select', 'unreachable', 'nop', 'offset', 'align',
+]);
+
+const watParser: StreamParser<unknown> = {
+  name: 'wat',
+  token(stream) {
+    if (stream.eatSpace()) return null;
+    if (stream.match(';;')) { stream.skipToEnd(); return 'comment'; }
+    if (stream.match(/^\(;.*?;?\)/)) return 'comment';
+    if (stream.match(/^"(?:[^"\\]|\\.)*"/)) return 'string';
+    if (stream.match(/^\$[\w.!#$%&'*+\-/:<=>?@\\^`|~]+/)) return 'variableName';
+    if (stream.match(/^(?:i32|i64|f32|f64|v128|funcref|externref)\b(?![.])/)) return 'typeName';
+    if (stream.match(/^-?0x[0-9a-fA-F_]+\b|^-?\d+(?:\.\d+)?(?:e[+-]?\d+)?\b/)) return 'number';
+    if (stream.match(/^[()=]/)) return 'punctuation';
+    const m = stream.match(/^[a-zA-Z_][\w.]*/) as RegExpMatchArray | null;
+    if (m) {
+      const w = m[0];
+      if (w.includes('.') || watKeywords.has(w)) return 'keyword';
+      return 'name';
+    }
+    stream.next();
+    return null;
+  },
+  languageData: { commentTokens: { line: ';;' } },
+};
+
 export const llvmLanguage = StreamLanguage.define(llvmParser);
 export const cLanguage = StreamLanguage.define(cParser);
 export const asmLanguage = StreamLanguage.define(asmParser);
+export const watLanguage = StreamLanguage.define(watParser);
 
 export const highlightStyle = HighlightStyle.define([
   { tag: t.comment, color: 'var(--comment)', fontStyle: 'italic' },

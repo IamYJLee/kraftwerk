@@ -570,6 +570,8 @@ void lowerWasmOps(ModuleOp mod, const Module &wasmMod) {
     } else if (auto tsz = dyn_cast<TableSizeOp>(op)) {
       tsz.replaceAllUsesWith(arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(0)).getResult());
       tsz.erase();
+    } else if (isa<kraftwerk::vm::EnterOp, kraftwerk::vm::InsnOp, kraftwerk::vm::ExitOp>(op)) {
+      op->erase();
     }
   }
   // Erase dead unrealized_conversion_cast ops left over from !wasm.mem stripping.

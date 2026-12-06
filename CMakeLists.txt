@@ -56,7 +56,7 @@ add_subdirectory(test)
 # Release layout (cmake --install): bin/ with the user-facing tools,
 # share/kraftwerk/web with the Studio frontend (build it first: npm run build
 # in web/). The server finds the frontend there relative to its executable.
-install(TARGETS kraftwerk-server kraftwerk-lift kraftwerk-dex kraftwerk-js
+install(TARGETS kraftwerk-server kraftwerk-lift kraftwerk-dex kraftwerk-js kraftwerk-wasm
         RUNTIME DESTINATION bin COMPONENT kraftwerk)
 install(DIRECTORY ${KRAFTWERK_SOURCE_DIR}/web/dist/
         DESTINATION share/kraftwerk/web COMPONENT kraftwerk OPTIONAL)

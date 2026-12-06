@@ -21,6 +21,7 @@
 #include "kraftwerk/Support/Copyright.h"
 
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/raw_ostream.h"
@@ -40,6 +41,7 @@ static cl::opt<bool> deobfuscateOpt("deobfuscate", cl::desc("deobfuscate (string
 static cl::opt<bool> removeConsoleDisableOpt("remove-console-disable", cl::desc("with --deobfuscate: also remove disableConsoleOutput wrappers"));
 static cl::opt<bool> statsOpt("deobfuscate-stats", cl::desc("with --deobfuscate: what changed, on stderr"));
 static cl::list<std::string> renameOpt("rename", cl::desc("LINE:COL=NAME: rename the binding at that position"));
+static cl::opt<std::string> extractWasmDir("extract-wasm", cl::desc("extract any embedded .wasm modules into this directory"));
 
 /// The byte offset of 1-based line:column (columns in bytes).
 static std::optional<uint32_t> offsetOf(StringRef src, unsigned line, unsigned col) {
@@ -135,6 +137,28 @@ int main(int argc, char **argv) {
         rc = 1;
         return;
       }
+    }
+    if (!extractWasmDir.empty()) {
+      auto embedded = extractEmbeddedWasm(a);
+      if (auto ec = sys::fs::create_directories(extractWasmDir)) {
+        errs() << "cannot create " << extractWasmDir << ": " << ec.message() << "\n";
+        rc = 1;
+        return;
+      }
+      for (size_t i = 0; i < embedded.size(); ++i) {
+        std::string p = extractWasmDir + "/embedded_" + std::to_string(i) + ".wasm";
+        std::error_code ec;
+        raw_fd_ostream os(p, ec, sys::fs::OF_None);
+        if (ec) {
+          errs() << "cannot write " << p << ": " << ec.message() << "\n";
+          rc = 1;
+          return;
+        }
+        os.write(reinterpret_cast<const char *>(embedded[i].bytes.data()),
+                 embedded[i].bytes.size());
+        outs() << p << "\t" << embedded[i].encoding << "\t" << embedded[i].bytes.size() << " bytes\n";
+      }
+      return;
     }
     if (emitOpt == "js") {
       PrintOptions popts;
