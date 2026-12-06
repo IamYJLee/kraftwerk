@@ -338,8 +338,9 @@ struct Survey {
 #ifdef KRAFTWERK_HAVE_SIMBA
     if (mbaSimplify) {
       ro.proveCondition = kraftwerk::mba::proveConstantCondition;
-        ro.mbaPass = [] { return kraftwerk::mba::createSimplifyMBAPass({}); };
-        ro.stack.proveStackOffset = kraftwerk::mba::proveStackOffset;
+      ro.proveConstantValue = kraftwerk::mba::proveConstantValue;
+      ro.mbaPass = [] { return kraftwerk::mba::createSimplifyMBAPass({}); };
+      ro.stack.proveStackOffset = kraftwerk::mba::proveStackOffset;
       ro.proveConditionUnder = kraftwerk::mba::proveConditionUnderCode;
     }
 #endif
@@ -676,6 +677,7 @@ int main(int argc, char **argv) {
 #ifdef KRAFTWERK_HAVE_SIMBA
       if (mbaSimplify) {
         ro.proveCondition = kraftwerk::mba::proveConstantCondition;
+        ro.proveConstantValue = kraftwerk::mba::proveConstantValue;
         ro.mbaPass = [] { return kraftwerk::mba::createSimplifyMBAPass({}); };
         ro.stack.proveStackOffset = kraftwerk::mba::proveStackOffset;
         ro.proveConditionUnder = kraftwerk::mba::proveConditionUnderCode;

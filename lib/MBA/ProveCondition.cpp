@@ -912,6 +912,59 @@ std::optional<bool> kraftwerk::mba::proveConstantCondition(Value cond) {
   return value;
 }
 
+std::optional<uint64_t> kraftwerk::mba::proveConstantValue(Value val,
+                                                           unsigned lowBits) {
+  unsigned w = widthOf(val);
+  if (!w || w > 64)
+    return std::nullopt;
+  unsigned checkBits = (lowBits && lowBits < w) ? lowBits : w;
+  if (auto k = constOf(val))
+    return k->trunc(checkBits).getZExtValue();
+  Cone c;
+  static unsigned maxOps = getenv("KRAFTWERK_PROVE_CONST_OPS")
+                               ? unsigned(atoi(getenv("KRAFTWERK_PROVE_CONST_OPS")))
+                               : 2000;
+  static unsigned maxLeaves =
+      getenv("KRAFTWERK_PROVE_CONST_LEAVES")
+          ? unsigned(atoi(getenv("KRAFTWERK_PROVE_CONST_LEAVES")))
+          : 12;
+  if (!build(val, c, maxOps, maxLeaves))
+    return std::nullopt;
+  if (c.ops.empty())
+    return std::nullopt;
+  std::vector<unsigned> widths;
+  for (Value l : c.leaves)
+    widths.push_back(widthOf(l));
+  std::optional<uint64_t> candidate;
+  for (auto &in : samples(widths)) {
+    auto v = evaluate(c, val, in);
+    if (!v)
+      return std::nullopt;
+    uint64_t cur = v->trunc(checkBits).getZExtValue();
+    if (candidate && *candidate != cur)
+      return std::nullopt;
+    candidate = cur;
+  }
+  if (!candidate)
+    return std::nullopt;
+  z3::context z;
+  std::vector<z3::expr> vars;
+  for (unsigned k = 0; k < widths.size(); ++k)
+    vars.push_back(z.bv_const(("v" + std::to_string(k)).c_str(), widths[k]));
+  auto e = encode(z, c, val, vars);
+  if (!e)
+    return std::nullopt;
+  z3::expr target = (checkBits < w) ? e->extract(checkBits - 1, 0) : *e;
+  z3::solver s(z);
+  z3::params p(z);
+  p.set("timeout", 2000u);
+  s.set(p);
+  s.add(target != z.bv_val(*candidate, checkBits));
+  if (s.check() != z3::unsat)
+    return std::nullopt;
+  return candidate;
+}
+
 kraftwerk::mba::PathValue kraftwerk::mba::proveConditionUnder(
     Value cond, llvm::ArrayRef<std::pair<Value, bool>> facts) {
   if (widthOf(cond) != 1)

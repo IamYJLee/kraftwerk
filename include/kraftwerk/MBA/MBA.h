@@ -54,6 +54,13 @@ proveStackOffset(mlir::Value v,
 /// by Z3. Returns that value, or nullopt if not proven.
 std::optional<bool> proveConstantCondition(mlir::Value cond);
 
+/// Whether the integer value `val` (or its low `lowBits` bits when
+/// `lowBits > 0`), computed by arith ops (expand mach ops first), equals
+/// the same constant for all inputs: evaluated on samples, then proven by
+/// Z3. Returns that constant (zero-extended), or nullopt if not proven.
+std::optional<uint64_t> proveConstantValue(mlir::Value val,
+                                           unsigned lowBits = 0);
+
 /// The value of the i1 `cond` on a path where every fact (an i1 value and
 /// the value it has there: the conditions of the branches the path took)
 /// holds, proven by Z3. Infeasible: the facts contradict each other.

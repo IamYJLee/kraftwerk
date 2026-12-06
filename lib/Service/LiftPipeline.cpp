@@ -3106,6 +3106,7 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
 #ifdef KRAFTWERK_HAVE_SIMBA
     if (req.mba) {
       ro.proveCondition = mba::proveConstantCondition;
+      ro.proveConstantValue = mba::proveConstantValue;
       ro.mbaPass = [] { return mba::createSimplifyMBAPass({}); };
       ro.stack.proveStackOffset = mba::proveStackOffset;
       ro.proveConditionUnder = mba::proveConditionUnderCode;
@@ -3213,11 +3214,23 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
         {0, "note", "MBA simplification needs a build with SiMBA"});
 #endif
   }
+  std::map<uint64_t, std::pair<unsigned, uint64_t>> pureConstants;
   if (cleanup) {
     pm.addNestedPass<func::FuncOp>(x86::createFoldImageLoadsPass(image));
     if (req.vectorize)
       pm.addPass(createMachVectorize());
     for (int r = 0; r < 3; ++r) {
+      if (req.mba && r < 2) {
+        x86::PureCallFoldOptions pco;
+        if (conv)
+          pco.convention = *conv;
+#ifdef KRAFTWERK_HAVE_SIMBA
+        pco.mbaPass = [] { return mba::createSimplifyMBAPass({}); };
+        pco.proveConstantValue = mba::proveConstantValue;
+#endif
+        pco.detectedConstants = &pureConstants;
+        pm.addNestedPass<func::FuncOp>(x86::createFoldPureCallsPass(image, pco));
+      }
       pm.addPass(createCanonicalizerPass());
       pm.addPass(createCSEPass());
       pm.addNestedPass<func::FuncOp>(x86::createFoldImageLoadsPass(image));
@@ -3231,6 +3244,12 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
       return false;
     }
   }
+  for (const auto &[addr, info] : pureConstants)
+    res.diagnostics.push_back(
+        {addr, "note",
+         llvm::formatv("mba: constant-returning pure callee {0:x} -> {1:x} (i{2})",
+                       addr, info.second, info.first)
+             .str()});
 #ifdef KRAFTWERK_HAVE_SIMBA
   res.mba.candidates = mbaPassStats.candidates;
   res.mba.simplified = mbaPassStats.simplified;

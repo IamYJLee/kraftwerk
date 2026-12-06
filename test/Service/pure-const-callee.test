@@ -1,0 +1,14 @@
+# Detecting and folding constant-returning MBA callees (Z3-proven) and
+# branchless bitmask (& 1) jump tables during resolution and C lifting.
+# REQUIRES: aarch64-cross, simba
+# RUN: rm -f %t.kraftwerk.db
+# RUN: %clang-a64 %S/../Inputs/aarch64/const_mba_callee.c -o %t
+# RUN: kraftwerk-lift %t --func=mba_dispatcher --resolve --mba --resolve-stats --abi=aapcs64 2>&1 >/dev/null | FileCheck %s --check-prefix=DISP
+# DISP: mba_dispatcher: {{[0-9]+}} iterations, 0 jump tables, 1 constant targets, 0 constant branches (0 proven opaque predicates, 0 revoked), 0 unresolved jumps
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"mba_dispatcher","view":"c","resolve":true,"mba":true}' | FileCheck %s --check-prefix=C
+# C-NOT: mba_const_index
+# C: return x1 - x0 + (x0 << 3);
+# RUN: kraftwerk-server %t --tool=lift_diagnostics --tool-args='{"addr":"mba_dispatcher","resolve":true,"mba":true}' | FileCheck %s --check-prefix=DIAG
+# DIAG: mba: constant-returning pure callee 0x{{[0-9a-f]+}} -> 0x2 (i64)
+# RUN: kraftwerk-lift %t --func=mask_table --resolve --resolve-stats --abi=aapcs64 2>&1 >/dev/null | FileCheck %s --check-prefix=MASK
+# MASK: mask_table: {{[0-9]+}} iterations, 1 jump tables, 0 constant targets, 0 constant branches (0 proven opaque predicates, 0 revoked), 0 unresolved jumps

@@ -52,7 +52,33 @@ struct ResolveOptions {
   /// encoded stack address `(a ^ b) + 2 * (a & b)` is `a + b`, which the
   /// promotion then tracks). Set by callers that have it (MBA.h).
   std::function<std::unique_ptr<mlir::Pass>()> mbaPass;
+  /// Proves that an integer value (or its low `lowBits` bits when > 0) equals
+  /// a single constant for all inputs (MBA.h: proveConstantValue). Used to
+  /// detect and fold constant-returning pure/MBA helper callees.
+  std::function<std::optional<uint64_t>(mlir::Value, unsigned lowBits)>
+      proveConstantValue;
+  /// Detect and fold pure constant-returning (and tiny pure leaf) callees
+  /// during resolution so helper-computed dispatcher constants resolve.
+  bool foldPureCalls = true;
 };
+
+struct PureCallFoldOptions {
+  Convention convention = Convention::None;
+  std::function<std::unique_ptr<mlir::Pass>()> mbaPass;
+  std::function<std::optional<uint64_t>(mlir::Value, unsigned lowBits)>
+      proveConstantValue;
+  /// Optional map filled with detected constant-returning pure callees:
+  /// calleeAddr -> {bitWidth (64/32/8), constantValue}.
+  std::map<uint64_t, std::pair<unsigned, uint64_t>> *detectedConstants = nullptr;
+};
+
+/// Detects pure constant-returning callees (including MBA functions proven
+/// constant by Z3) and tiny pure leaf helpers (e.g. byte S-box lookups), and
+/// folds/inlines direct constant-target `mach.call` sites. `image` must
+/// outlive the pass.
+std::unique_ptr<mlir::Pass>
+createFoldPureCallsPass(const BinaryImage &image,
+                        const PureCallFoldOptions &options = {});
 
 struct ResolveStats {
   unsigned iterations = 0;

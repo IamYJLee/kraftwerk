@@ -603,6 +603,40 @@ public:
           continue;
         }
       }
+      // Single- or two-bit constant masks (`x & K` with popcount(K) <= 2, e.g.
+      // `& 1`, `& 0x80`, `& 3`) and sign-bit extractions (`x >>> (w-1)`,
+      // `x >>s (w-1)`) over runtime values have exact small finite domains
+      // (used for branchless 2-way / 4-way table dispatches).
+      if (auto an = dyn_cast<arith::AndIOp>(op)) {
+        APInt mask;
+        Value other;
+        if (matchPattern(an.getRhs(), m_ConstantInt(&mask)))
+          other = an.getLhs();
+        else if (matchPattern(an.getLhs(), m_ConstantInt(&mask)))
+          other = an.getRhs();
+        if (other && mask.popcount() <= 2 && !operandsComputable(other)) {
+          maskLeaf[x] = mask;
+          continue;
+        }
+      }
+      if (auto sh = dyn_cast<arith::ShRUIOp>(op)) {
+        APInt amt;
+        unsigned w = x.getType().getIntOrFloatBitWidth();
+        if (matchPattern(sh.getRhs(), m_ConstantInt(&amt)) &&
+            amt == w - 1 && !operandsComputable(sh.getLhs())) {
+          maskLeaf[x] = APInt(w, 1);
+          continue;
+        }
+      }
+      if (auto sh = dyn_cast<arith::ShRSIOp>(op)) {
+        APInt amt;
+        unsigned w = x.getType().getIntOrFloatBitWidth();
+        if (matchPattern(sh.getRhs(), m_ConstantInt(&amt)) &&
+            amt == w - 1 && !operandsComputable(sh.getLhs())) {
+          signMaskLeaf.insert(x);
+          continue;
+        }
+      }
       for (Value o : op->getOperands())
         push(o, x);
     }
@@ -793,6 +827,8 @@ private:
   }
   llvm::DenseSet<Value> unknownLeaf; // partial mode: contributes nothing
   llvm::DenseSet<Value> boolLeaf;    // i1 leaf: exact domain {0, 1}
+  llvm::DenseMap<Value, APInt> maskLeaf; // exact submasks of K
+  llvm::DenseSet<Value> signMaskLeaf;    // exact {0, -1} (ashr by w-1)
   llvm::DenseSet<Value> failedOnce;
   llvm::DenseMap<Value, std::vector<APInt>> known;
 
@@ -924,6 +960,23 @@ public:
     if (boolLeaf.count(x)) {
       out.push_back(APInt(1, 0));
       out.push_back(APInt(1, 1));
+      return true;
+    }
+    if (auto it = maskLeaf.find(x); it != maskLeaf.end()) {
+      const APInt &mask = it->second;
+      APInt sub = mask;
+      for (;;) {
+        out.push_back(sub);
+        if (sub.isZero())
+          break;
+        sub = (sub - 1) & mask;
+      }
+      return out.size() <= maxValues;
+    }
+    if (signMaskLeaf.count(x)) {
+      unsigned w = x.getType().getIntOrFloatBitWidth();
+      out.push_back(APInt(w, 0));
+      out.push_back(APInt::getAllOnes(w));
       return true;
     }
     if (unknownLeaf.count(x))
@@ -1376,9 +1429,423 @@ struct CanonicalizeKeepCFGPass
   std::shared_ptr<FrozenRewritePatternSet> patterns;
 };
 
+struct PureCalleeInfo {
+  enum Kind { Impure, FullConst, LowBitsConst, InlineSmall };
+  Kind kind = Impure;
+  unsigned bits = 0;
+  uint64_t constVal = 0;
+  int64_t spDelta = 0;
+  llvm::BitVector preservedArgs;
+  OwningOpRef<ModuleOp> inlineMod;
+  func::FuncOp inlineFn;
+};
+
+using PureCalleeCache = std::map<uint64_t, PureCalleeInfo>;
+
+static common::Convention defaultConvForArch(common::Arch a) {
+  switch (a) {
+  case common::Arch::X86_64: return common::Convention::SysV;
+  case common::Arch::X86_32: return common::Convention::Cdecl;
+  case common::Arch::AArch64: return common::Convention::AAPCS64;
+  case common::Arch::ARM: return common::Convention::AAPCS;
+  }
+  return common::Convention::SysV;
+}
+
+static std::optional<int64_t> constantSpDelta(Value v, Value entrySp) {
+  if (v == entrySp)
+    return 0;
+  APInt k;
+  if (auto add = v.getDefiningOp<arith::AddIOp>()) {
+    if (add.getLhs() == entrySp && matchPattern(add.getRhs(), m_ConstantInt(&k)))
+      return k.getSExtValue();
+    if (add.getRhs() == entrySp && matchPattern(add.getLhs(), m_ConstantInt(&k)))
+      return k.getSExtValue();
+  }
+  if (auto sub = v.getDefiningOp<arith::SubIOp>()) {
+    if (sub.getLhs() == entrySp && matchPattern(sub.getRhs(), m_ConstantInt(&k)))
+      return -k.getSExtValue();
+  }
+  return std::nullopt;
+}
+
+static PureCalleeInfo analyzePureCallee(uint64_t calleeAddr, MLIRContext *ctx,
+                                        const BinaryImage &image,
+                                        const PureCallFoldOptions &opts,
+                                        const common::ArchInfo &callerArch) {
+  PureCalleeInfo out;
+  if (!image.isExecutable(calleeAddr) || image.importAt(calleeAddr))
+    return out;
+  ScopedDiagnosticHandler silence(ctx, [](Diagnostic &) { return success(); });
+  OwningOpRef<ModuleOp> mod = ModuleOp::create(UnknownLoc::get(ctx));
+  LiftOptions lopts;
+  lopts.maxInstructions = 512;
+  lopts.stubUntranslatable = true;
+  ResolveOptions ro;
+  ro.maxIterations = 6;
+  ro.foldPureCalls = false;
+  ro.stack.convention = opts.convention;
+  ro.mbaPass = opts.mbaPass;
+  auto fn = liftFunctionResolved(*mod, image, calleeAddr, "pure_callee", lopts,
+                                 ro);
+  if (failed(fn))
+    return out;
+  func::FuncOp calleeFn = *fn;
+  const common::ArchInfo *arch = common::archOf(calleeFn);
+  if (!arch || arch->arch != callerArch.arch || calleeFn.isExternal() ||
+      calleeFn.getNumArguments() != callerArch.numValues)
+    return out;
+
+  PassManager pm(ctx);
+  auto canon = [&] {
+    pm.addPass(createCanonicalizerPass());
+    pm.addPass(createCSEPass());
+  };
+  canon();
+  pm.addNestedPass<func::FuncOp>(createFoldImageLoadsPass(image));
+  PromoteStackOptions po;
+  po.convention = opts.convention;
+  if (opts.convention != Convention::None)
+    pm.addNestedPass<func::FuncOp>(createPruneStatePass(opts.convention));
+  pm.addNestedPass<func::FuncOp>(createPromoteStackPass(po));
+  canon();
+  pm.addNestedPass<func::FuncOp>(createFoldImageLoadsPass(image));
+  canon();
+  if (opts.mbaPass) {
+    pm.addNestedPass<func::FuncOp>(opts.mbaPass());
+    canon();
+    pm.addNestedPass<func::FuncOp>(createFoldImageLoadsPass(image));
+    canon();
+  }
+  if (failed(pm.run(*mod)))
+    return out;
+
+  bool hasLoad = false, hasImpure = false;
+  unsigned opCount = 0;
+  SmallVector<func::ReturnOp, 4> returns;
+  calleeFn.walk([&](Operation *op) {
+    if (op == calleeFn.getOperation())
+      return;
+    if (auto ret = dyn_cast<func::ReturnOp>(op)) {
+      returns.push_back(ret);
+      return;
+    }
+    if (isa<mach::LoadOp>(op)) {
+      hasLoad = true;
+      ++opCount;
+      return;
+    }
+    if (op->getDialect() && op->getDialect()->getNamespace() == "arith") {
+      ++opCount;
+      return;
+    }
+    if (isa<cf::BranchOp, cf::CondBranchOp, cf::SwitchOp, mach::SliceOp,
+            mach::InsertOp, mach::ConcatOp, mach::FlagOpOp, mach::UndefOp>(op)) {
+      ++opCount;
+      return;
+    }
+    hasImpure = true;
+  });
+  if (hasImpure || returns.empty())
+    return out;
+
+  Value entryMem = calleeFn.getArgument(arch->memIdx);
+  Value entrySp = calleeFn.getArgument(arch->spIdx);
+  std::optional<int64_t> spDelta;
+  out.preservedArgs.resize(arch->numValues, true);
+  for (func::ReturnOp ret : returns) {
+    if (ret.getNumOperands() != arch->numValues)
+      return out;
+    if (ret.getOperand(arch->memIdx) != entryMem)
+      return out;
+    auto d = constantSpDelta(ret.getOperand(arch->spIdx), entrySp);
+    if (!d || (spDelta && *spDelta != *d))
+      return out;
+    spDelta = d;
+    for (unsigned i = 0; i < arch->numValues; ++i)
+      if (ret.getOperand(i) != calleeFn.getArgument(i))
+        out.preservedArgs.reset(i);
+  }
+  out.spDelta = *spDelta;
+
+  common::ConventionInfo dci =
+      common::conventionInfo(defaultConvForArch(arch->arch), arch->arch);
+  if (dci.intRets.empty())
+    return out;
+  unsigned retIdx = dci.intRets[0];
+  unsigned retWidth =
+      calleeFn.getArgument(retIdx).getType().getIntOrFloatBitWidth();
+
+  // 1. Direct constant return across every path.
+  if (!hasLoad) {
+    std::optional<uint64_t> allConst;
+    bool ok = true;
+    for (func::ReturnOp ret : returns) {
+      APInt k;
+      if (!matchPattern(ret.getOperand(retIdx), m_ConstantInt(&k)) ||
+          k.getBitWidth() > 64) {
+        ok = false;
+        break;
+      }
+      uint64_t v = k.getZExtValue();
+      if (allConst && *allConst != v) {
+        ok = false;
+        break;
+      }
+      allConst = v;
+    }
+    if (ok && allConst) {
+      out.kind = PureCalleeInfo::FullConst;
+      out.bits = retWidth;
+      out.constVal = *allConst;
+      return out;
+    }
+  }
+
+  // 2. Z3-proven constant (full width, 32-bit, or 8-bit) on a pure MBA.
+  unsigned provenLowBits = 0;
+  uint64_t provenLowVal = 0;
+  if (!hasLoad && returns.size() == 1 && opts.proveConstantValue) {
+    OwningOpRef<ModuleOp> copy = ModuleOp::create(UnknownLoc::get(ctx));
+    auto clone = cast<func::FuncOp>(calleeFn->clone());
+    copy->push_back(clone);
+    RewritePatternSet pats(ctx);
+    populateMachExpandPatterns(pats);
+    GreedyRewriteConfig cfg;
+    cfg.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Disabled);
+    (void)applyPatternsGreedily(clone, std::move(pats), cfg);
+    func::ReturnOp cloneRet;
+    clone.walk([&](func::ReturnOp r) { cloneRet = r; });
+    if (cloneRet) {
+      Value rv = cloneRet.getOperand(retIdx);
+      if (auto c = opts.proveConstantValue(rv, 0)) {
+        out.kind = PureCalleeInfo::FullConst;
+        out.bits = retWidth;
+        out.constVal = *c;
+        return out;
+      }
+      if (retWidth > 32) {
+        if (auto c = opts.proveConstantValue(rv, 32)) {
+          provenLowBits = 32;
+          provenLowVal = *c;
+        }
+      }
+      if (!provenLowBits && retWidth > 8) {
+        if (auto c = opts.proveConstantValue(rv, 8)) {
+          provenLowBits = 8;
+          provenLowVal = *c;
+        }
+      }
+    }
+  }
+
+  // 3. Tiny single-block pure leaf (e.g. S-box helper or byte-const wrapper):
+  // inline its exact ops so constant args from the caller fold through.
+  if (calleeFn.getBody().hasOneBlock() && returns.size() == 1 &&
+      opCount <= 40) {
+    out.kind = PureCalleeInfo::InlineSmall;
+    out.bits = provenLowBits;
+    out.constVal = provenLowVal;
+    out.inlineMod = std::move(mod);
+    out.inlineFn = calleeFn;
+    return out;
+  }
+
+  // 4. Larger pure MBA whose low 32 or 8 bits are proven constant.
+  if (provenLowBits) {
+    out.kind = PureCalleeInfo::LowBitsConst;
+    out.bits = provenLowBits;
+    out.constVal = provenLowVal;
+    return out;
+  }
+
+  return out;
+}
+
+struct FoldPureCallsPass
+    : PassWrapper<FoldPureCallsPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FoldPureCallsPass)
+
+  FoldPureCallsPass(const BinaryImage &image, const PureCallFoldOptions &opts,
+                    std::shared_ptr<PureCalleeCache> cache)
+      : image(image), opts(opts), cache(std::move(cache)) {}
+
+  StringRef getArgument() const override { return "kraftwerk-fold-pure-calls"; }
+  StringRef getDescription() const override {
+    return "Fold pure constant-returning callees and inline tiny pure leaves";
+  }
+
+  void runOnOperation() override {
+    func::FuncOp fn = getOperation();
+    const common::ArchInfo *arch = common::archOf(fn);
+    if (fn.isExternal() || !arch)
+      return;
+    uint64_t selfEntry = 0;
+    if (auto ea = fn->getAttrOfType<IntegerAttr>("kraftwerk.entry"))
+      selfEntry = ea.getValue().getZExtValue();
+
+    common::ConventionInfo ci =
+        opts.convention != Convention::None
+            ? common::conventionInfo(opts.convention, arch->arch)
+            : common::conventionInfo(Convention::None, arch->arch);
+    common::ConventionInfo dci =
+        common::conventionInfo(defaultConvForArch(arch->arch), arch->arch);
+    if (dci.intRets.empty())
+      return;
+    unsigned retIdx = dci.intRets[0];
+
+    SmallVector<mach::CallOp, 8> calls;
+    fn.walk([&](mach::CallOp call) {
+      if (call.getArgs().size() != arch->numValues ||
+          call.getResults().size() != arch->numValues)
+        return;
+      if (call->hasAttr("kraftwerk.import"))
+        return;
+      APInt target;
+      if (!matchPattern(call.getTarget(), m_ConstantInt(&target)) ||
+          target.getBitWidth() > 64)
+        return;
+      uint64_t addr = target.getZExtValue();
+      if (addr == selfEntry)
+        return;
+      calls.push_back(call);
+    });
+
+    if (calls.empty())
+      return;
+
+    MLIRContext *ctx = fn.getContext();
+    OpBuilder b(ctx);
+    for (mach::CallOp call : calls) {
+      APInt target;
+      if (!matchPattern(call.getTarget(), m_ConstantInt(&target)))
+        continue;
+      uint64_t addr = target.getZExtValue();
+      auto it = cache->find(addr);
+      if (it == cache->end()) {
+        it = cache
+                 ->emplace(addr,
+                           analyzePureCallee(addr, ctx, image, opts, *arch))
+                 .first;
+      }
+      PureCalleeInfo &info = it->second;
+      if (info.kind == PureCalleeInfo::Impure)
+        continue;
+      if (info.bits && opts.detectedConstants)
+        (*opts.detectedConstants)[addr] = {info.bits, info.constVal};
+
+      b.setInsertionPoint(call);
+      Location loc = call.getLoc();
+      if (info.kind == PureCalleeInfo::InlineSmall) {
+        IRMapping map;
+        Block &calleeBlk = info.inlineFn.getBody().front();
+        for (unsigned i = 0; i < arch->numValues; ++i)
+          map.map(calleeBlk.getArgument(i), call.getArgs()[i]);
+        auto ret = cast<func::ReturnOp>(calleeBlk.getTerminator());
+        for (Operation &op : calleeBlk.without_terminator())
+          b.clone(op, map);
+        for (unsigned i = 0; i < arch->numValues; ++i)
+          call.getResult(i).replaceAllUsesWith(
+              map.lookupOrDefault(ret.getOperand(i)));
+        call.erase();
+        continue;
+      }
+
+      // Forward memory, SP (+ delta), every register the callee leaves
+      // untouched, and callee-saved regs (under ABI).
+      call.getResult(arch->memIdx).replaceAllUsesWith(call.getArgs()[arch->memIdx]);
+      Value spOut = call.getArgs()[arch->spIdx];
+      if (info.spDelta != 0) {
+        auto spTy = cast<IntegerType>(spOut.getType());
+        Value dc = arith::ConstantOp::create(
+            b, loc, b.getIntegerAttr(spTy, info.spDelta));
+        spOut = arith::AddIOp::create(b, loc, spOut, dc);
+      }
+      call.getResult(arch->spIdx).replaceAllUsesWith(spOut);
+      for (unsigned i = 0; i < arch->numValues; ++i) {
+        if (i == arch->memIdx || i == arch->spIdx || i == retIdx)
+          continue;
+        bool preserved =
+            i < info.preservedArgs.size() && info.preservedArgs.test(i);
+        bool saved = opts.convention != Convention::None &&
+                     ci.calleeSaved.test(i);
+        if (preserved || saved) {
+          call.getResult(i).replaceAllUsesWith(call.getArgs()[i]);
+        } else if (info.kind == PureCalleeInfo::FullConst &&
+                   opts.convention != Convention::None &&
+                   !call.getResult(i).use_empty()) {
+          Value u = mach::UndefOp::create(b, loc, call.getResult(i).getType());
+          call.getResult(i).replaceAllUsesWith(u);
+        }
+      }
+
+      if (info.kind == PureCalleeInfo::FullConst) {
+        auto retTy = cast<IntegerType>(call.getResult(retIdx).getType());
+        Value kc = arith::ConstantOp::create(
+            b, loc, b.getIntegerAttr(retTy, info.constVal));
+        call.getResult(retIdx).replaceAllUsesWith(kc);
+      } else if (info.kind == PureCalleeInfo::LowBitsConst) {
+        uint64_t lowMask =
+            info.bits >= 64 ? ~0ull : ((1ull << info.bits) - 1);
+        SmallVector<Operation *, 8> users(
+            call.getResult(retIdx).getUsers().begin(),
+            call.getResult(retIdx).getUsers().end());
+        for (Operation *u : users) {
+          if (auto sl = dyn_cast<mach::SliceOp>(u);
+              sl && sl.getOffset() == 0 &&
+              sl.getType().getIntOrFloatBitWidth() <= info.bits) {
+            auto ty = cast<IntegerType>(sl.getType());
+            b.setInsertionPoint(sl);
+            uint64_t m = ty.getWidth() >= 64 ? ~0ull
+                                             : ((1ull << ty.getWidth()) - 1);
+            Value kc = arith::ConstantOp::create(
+                b, sl.getLoc(), b.getIntegerAttr(ty, info.constVal & m));
+            sl.replaceAllUsesWith(kc);
+            sl.erase();
+          } else if (auto tr = dyn_cast<arith::TruncIOp>(u);
+                     tr && tr.getType().getIntOrFloatBitWidth() <= info.bits) {
+            auto ty = cast<IntegerType>(tr.getType());
+            b.setInsertionPoint(tr);
+            uint64_t m = ty.getWidth() >= 64 ? ~0ull
+                                             : ((1ull << ty.getWidth()) - 1);
+            Value kc = arith::ConstantOp::create(
+                b, tr.getLoc(), b.getIntegerAttr(ty, info.constVal & m));
+            tr.replaceAllUsesWith(kc);
+            tr.erase();
+          } else if (auto an = dyn_cast<arith::AndIOp>(u)) {
+            APInt mk;
+            if ((an.getLhs() == call.getResult(retIdx) &&
+                 matchPattern(an.getRhs(), m_ConstantInt(&mk))) ||
+                (an.getRhs() == call.getResult(retIdx) &&
+                 matchPattern(an.getLhs(), m_ConstantInt(&mk)))) {
+              if (mk.getBitWidth() <= 64 && (mk.getZExtValue() & ~lowMask) == 0) {
+                auto ty = cast<IntegerType>(an.getType());
+                b.setInsertionPoint(an);
+                Value kc = arith::ConstantOp::create(
+                    b, an.getLoc(),
+                    b.getIntegerAttr(ty, info.constVal & mk.getZExtValue()));
+                an.replaceAllUsesWith(kc);
+                an.erase();
+              }
+            }
+          }
+        }
+      }
+      if (call.use_empty())
+        call.erase();
+    }
+  }
+
+  const BinaryImage &image;
+  PureCallFoldOptions opts;
+  std::shared_ptr<PureCalleeCache> cache;
+};
+
 void addSimplify(OpPassManager &pm, const BinaryImage &image,
                  const PromoteStackOptions &stack,
-                 const std::function<std::unique_ptr<Pass>()> &mbaPass = {}) {
+                 const std::function<std::unique_ptr<Pass>()> &mbaPass = {},
+                 const PureCallFoldOptions *pureCalls = nullptr,
+                 std::shared_ptr<PureCalleeCache> pureCache = nullptr) {
   auto canon = [&] {
     pm.addNestedPass<func::FuncOp>(std::make_unique<CanonicalizeKeepCFGPass>());
     pm.addPass(createCSEPass());
@@ -1399,6 +1866,9 @@ void addSimplify(OpPassManager &pm, const BinaryImage &image,
     // Addresses that became constant through promotion (a table index
     // spilled to the stack and reloaded) can be read from the image now.
     pm.addNestedPass<func::FuncOp>(createFoldImageLoadsPass(image));
+    if (pureCalls && pureCache)
+      pm.addNestedPass<func::FuncOp>(
+          std::make_unique<FoldPureCallsPass>(image, *pureCalls, pureCache));
     canon();
   }
 }
@@ -1763,6 +2233,13 @@ static FailureOr<func::FuncOp> liftForArch(ModuleOp module,
   return kraftwerk::x86::liftForImage(module, image, entry, name, opts);
 }
 
+std::unique_ptr<Pass>
+kraftwerk::x86::createFoldPureCallsPass(const BinaryImage &image,
+                                        const PureCallFoldOptions &options) {
+  return std::make_unique<FoldPureCallsPass>(
+      image, options, std::make_shared<PureCalleeCache>());
+}
+
 FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
     ModuleOp module, const BinaryImage &image, uint64_t entry, StringRef name,
     const LiftOptions &options, const ResolveOptions &resolve,
@@ -1779,6 +2256,11 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
   bool converged = false;
   // Jumps whose target set was exact in the last iteration (ValueSets).
   std::set<uint64_t> complete;
+  auto pureCache = std::make_shared<PureCalleeCache>();
+  PureCallFoldOptions pureOpts;
+  pureOpts.convention = resolve.stack.convention;
+  pureOpts.mbaPass = resolve.mbaPass;
+  pureOpts.proveConstantValue = resolve.proveConstantValue;
 
   for (unsigned iter = 0; iter < resolve.maxIterations; ++iter) {
     if (resolve.cancel && resolve.cancel->load())
@@ -1800,7 +2282,9 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
     PassManager pm(ctx);
     if (getenv("KRAFTWERK_RESOLVE_TIMING"))
       pm.enableTiming();
-    addSimplify(pm, image, resolve.stack, resolve.mbaPass);
+    addSimplify(pm, image, resolve.stack, resolve.mbaPass,
+                resolve.foldPureCalls ? &pureOpts : nullptr,
+                resolve.foldPureCalls ? pureCache : nullptr);
     if (failed(pm.run(*scratch)))
       return failure();
     auto tAnalyze = std::chrono::steady_clock::now();
