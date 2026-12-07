@@ -1,5 +1,5 @@
 set(LLVM_LINK_COMPONENTS Core Support Demangle Passes AsmParser TransformUtils Target Object DebugInfoDWARF
-  native nativecodegen)
+  X86CodeGen X86Desc X86Info X86AsmParser)
 
 set(KRAFTWERK_SERVICE_MBA)
 if(KRAFTWERK_HAVE_SIMBA)
